@@ -1,0 +1,11 @@
+---
+router1:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.6
+router2:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.7

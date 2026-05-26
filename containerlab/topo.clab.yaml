@@ -1,0 +1,30 @@
+name: bgp-test
+
+topology:
+  nodes:
+    router1:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - clab-bgp-test/router1/frr.conf:/etc/frr/frr.conf
+        - clab-bgp-test/router1/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    router2:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - clab-bgp-test/router2/frr.conf:/etc/frr/frr.conf
+        - clab-bgp-test/router2/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+  links:
+    - endpoints: [router1:eth1, router2:eth1]
