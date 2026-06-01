@@ -6,7 +6,7 @@
       "prefix": "clab",
       "mgmt": {
         "network": "clab",
-        "bridge": "br-51a5489d9cb9",
+        "bridge": "br-732e1bf09216",
         "ipv4-subnet": "172.20.20.0/24",
         "ipv4-gw": "172.20.20.1",
         "ipv6-subnet": "3fff:172:20:20::/64",
@@ -28,13 +28,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.6",
+      "mgmt-ipv4-address": "172.20.20.3",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::6",
+      "mgmt-ipv6-address": "3fff:172:20:20::3",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-51a5489d9cb9",
+        "clab-mgmt-net-bridge": "br-732e1bf09216",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-bgp-test/router1",
@@ -59,13 +59,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.7",
+      "mgmt-ipv4-address": "172.20.20.2",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::7",
+      "mgmt-ipv6-address": "3fff:172:20:20::2",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-51a5489d9cb9",
+        "clab-mgmt-net-bridge": "br-732e1bf09216",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-bgp-test/router2",
@@ -86,13 +86,13 @@
         "a": {
           "node": "router1",
           "interface": "eth1",
-          "mac": "aa:c1:ab:ad:34:9e",
+          "mac": "aa:c1:ab:4a:67:69",
           "peer": "z"
         },
         "z": {
           "node": "router2",
           "interface": "eth1",
-          "mac": "aa:c1:ab:a3:b8:33",
+          "mac": "aa:c1:ab:e7:12:db",
           "peer": "a"
         }
       }

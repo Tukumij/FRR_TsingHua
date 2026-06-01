@@ -72,6 +72,9 @@
 #endif
 #include "bgpd/bgp_ls.h"
 
+// 自己注册的命令
+#include "bgpd/bgp_neighbor_store.h"
+
 FRR_CFG_DEFAULT_BOOL(BGP_IMPORT_CHECK,
 	{
 		.val_bool = false,
@@ -2000,6 +2003,36 @@ DEFPY (no_bgp_router_id,
 	bgp_router_id_static_set(bgp, router_id);
 
 	return CMD_SUCCESS;
+}
+
+DEFUN (bgp_neighbor_store_init_vty,
+       bgp_neighbor_store_init_cmd,
+       "bgp neighbor-store init max-peers (1-65535)",
+       BGP_STR
+       "Neighbor store\n"
+       "Initialize neighbor store\n"
+       "Maximum number of peers\n"
+       "Maximum peers count\n")
+{
+    VTY_DECLVAR_CONTEXT(bgp, bgp);
+    char ip_str[INET_ADDRSTRLEN];
+    int max_peers = atoi(argv[4]->arg);
+
+    inet_ntop(AF_INET, &bgp->router_id, ip_str, sizeof(ip_str));
+
+    if (bgp_neighbor_store_init() != 0) {
+        vty_out(vty, "%% neighbor-store: failed to open database\n");
+        return CMD_WARNING;
+    }
+
+    if (bgp_neighbor_store_init_self(ip_str, bgp->as, max_peers) != 0) {
+        vty_out(vty, "%% neighbor-store: failed to write self info\n");
+        return CMD_WARNING;
+    }
+
+    vty_out(vty, "neighbor-store initialized: ip=%s as=%u max-peers=%d\n",
+            ip_str, bgp->as, max_peers);
+    return CMD_SUCCESS;
 }
 
 DEFPY(bgp_community_alias, bgp_community_alias_cmd,
@@ -24630,6 +24663,7 @@ void bgp_vty_init(void)
 	install_element(BGP_NODE, &neighbor_ls_remote_link_id_cmd);
 	install_element(BGP_NODE, &no_neighbor_ls_remote_link_id_cmd);
 
+	install_element(BGP_NODE, &bgp_neighbor_store_init_cmd);
 	bgp_vty_if_init();
 }
 

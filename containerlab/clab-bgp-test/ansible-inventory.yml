@@ -8,6 +8,6 @@ all:
     linux:
       hosts:
         clab-bgp-test-router1:
-          ansible_host: 172.20.20.6
+          ansible_host: 172.20.20.3
         clab-bgp-test-router2:
-          ansible_host: 172.20.20.7
+          ansible_host: 172.20.20.2

@@ -2136,6 +2136,9 @@ if test "$enable_config_rollbacks" = "yes"; then
   ])
 fi
 
+dnl bgp-neighbor-store requires sqlite3 unconditionally
+PKG_CHECK_MODULES([SQLITE3], [sqlite3], [], [AC_MSG_ERROR([sqlite3 not found, required for bgp-neighbor-store])])
+
 dnl ---------------
 dnl sysrepo
 dnl ---------------

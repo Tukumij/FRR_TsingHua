@@ -102,4 +102,20 @@ struct frr_node_store {
     struct frr_peer_meta *peers;      /* 邻居列表数组 */
     int                  peer_count;  /* 当前邻居数量 */
 };
+
+
+
+
+
+
+
+
+
+/* 存储层初始化与释放 */
+int  bgp_neighbor_store_init(void);
+int  bgp_neighbor_store_init_self(const char *ip, uint32_t as_number,
+                                  int max_peers);
+const struct frr_self_info *bgp_neighbor_store_get_self(void);
+void bgp_neighbor_store_close(void);
+
 #endif /* BGP_NEIGHBOR_STORE_H */
