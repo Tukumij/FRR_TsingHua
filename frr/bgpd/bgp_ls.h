@@ -9,6 +9,7 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls_nlri.h"
+#include "bgpd/bgp_midr_node.h"
 
 struct bgp_ls {
 	/* Back-pointer to parent BGP instance */
@@ -33,6 +34,17 @@ struct bgp_ls {
 
 	/* BGP-fabric link-state instance ID */
 	uint64_t instance_id;
+
+	/* MIDR: known-node table */
+	struct midr_node_hash_head midr_nodes;
+
+	/* MIDR: local node identity advertised in TLV 1185 / TLV 1187 */
+	uint32_t midr_local_group_id;
+	uint32_t midr_local_capabilities;
+
+	/* MIDR: keepalive and expire-check timers */
+	struct event *t_midr_keepalive;
+	struct event *t_midr_expire_check;
 };
 
 /* Function prototypes */

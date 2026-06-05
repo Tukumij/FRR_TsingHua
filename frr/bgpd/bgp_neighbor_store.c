@@ -8,11 +8,15 @@
 
 #ifdef HAVE_SQLITE3
 
-/* self capability 的 owner 标识 */
+/* frr_capability 表中本节点的 owner 标识 */
 #define FRR_SELF_OWNER "self"
 
-/* 当前 schema 版本，每次改表结构时递增 */
-#define BGP_NEIGHBOR_SCHEMA_VERSION 1
+/*
+ * 当前 schema 版本，每次改表结构时递增。
+ * v1 → v2：移除所有"待定"字段（group_id、status、last_cap_seq、flags、
+ *           as_number、capability.type），只保留有持久化价值的字段。
+ */
+#define BGP_NEIGHBOR_SCHEMA_VERSION 2
 
 /* 模块初始化标志，避免重复建表 */
 static int g_store_initialized = 0;
@@ -62,26 +66,27 @@ static int create_tables(void)
 		    ");") != 0)
 		return -1;
 
-	/* 节点自身信息，全局只有一行 */
+	/*
+	 * 节点自身信息，全局只有一行。
+	 * 不存 as_number（已在 frr.conf）、group_id、flags（语义未定义）。
+	 */
 	if (db_execute(
 		    "CREATE TABLE IF NOT EXISTS frr_self ("
-		    "    ip          TEXT NOT NULL,"
-		    "    group_id    INTEGER,"  /* 待定 */
-		    "    max_peers   INTEGER,"
-		    "    flags       INTEGER,"  /* 待定 */
-		    "    as_number   INTEGER"   /* 待定 */
+		    "    ip        TEXT NOT NULL,"
+		    "    max_peers INTEGER"
 		    ");") != 0)
 		return -1;
 
-	/* 邻居列表，frr_link_perf 字段内联 */
+	/*
+	 * 邻居列表，frr_link_perf 字段内联存储。
+	 * 不存 group_id、status（运行时 FSM 负责）、last_cap_seq（运行时序号）。
+	 * last_seen 保留：记录历史上最后一次与该邻居通信的时间，用于可用性分析。
+	 */
 	if (db_execute(
 		    "CREATE TABLE IF NOT EXISTS frr_peer ("
 		    "    peer_ip        TEXT PRIMARY KEY,"
 		    "    peer_as        INTEGER,"
-		    "    group_id       INTEGER,"  /* 待定 */
-		    "    status         INTEGER,"
 		    "    last_seen      INTEGER,"
-		    "    last_cap_seq   INTEGER,"
 		    "    latency_ms     REAL,"
 		    "    bandwidth_mbps REAL,"
 		    "    loss_rate      REAL,"
@@ -89,13 +94,16 @@ static int create_tables(void)
 		    ");") != 0)
 		return -1;
 
-	/* 能力列表，self 和 peer 共用，owner = peer_ip 或 "self" */
+	/*
+	 * 能力列表，self 和 peer 共用。
+	 * owner = peer_ip 或 FRR_SELF_OWNER("self")。
+	 * 不存 type（静态/动态区分无持久化意义）。
+	 */
 	if (db_execute(
 		    "CREATE TABLE IF NOT EXISTS frr_capability ("
 		    "    owner  TEXT NOT NULL,"
 		    "    name   TEXT NOT NULL,"
 		    "    value  TEXT,"
-		    "    type   INTEGER,"
 		    "    PRIMARY KEY (owner, name)"
 		    ");") != 0)
 		return -1;
@@ -111,19 +119,29 @@ static int run_migrations(void)
 {
 	int version = schema_get_version();
 
-	/*
-	 * 每个 if 块对应一次 schema 变更。
-	 * 后续加字段时在这里追加，不要修改已有块。
-	 * 示例：
-	 *   if (version < 2) {
-	 *       db_execute("ALTER TABLE frr_peer ADD COLUMN jitter_ms REAL DEFAULT 0;");
-	 *       version = 2;
-	 *   }
-	 */
-
 	if (version == 0) {
-		/* 首次创建，无需迁移，直接写入版本号 */
+		/* 全新数据库，表已由 create_tables() 按最新 schema 建好，直接写版本号 */
 		schema_set_version(BGP_NEIGHBOR_SCHEMA_VERSION);
+		return 0;
+	}
+
+	/*
+	 * v1 → v2：移除了多个"待定"字段，SQLite 不支持 DROP COLUMN，
+	 * 采用先删表再重建的方式完成迁移（旧数据丢弃，重启后由 BGP 重新填充）。
+	 * 后续新增字段时在此追加新的 if 块，不要修改已有块。
+	 */
+	if (version < 2) {
+		if (db_execute(
+			    "DROP TABLE IF EXISTS frr_self;"
+			    "DROP TABLE IF EXISTS frr_peer;"
+			    "DROP TABLE IF EXISTS frr_capability;") != 0)
+			return -1;
+
+		if (create_tables() != 0)
+			return -1;
+
+		version = 2;
+		schema_set_version(version);
 	}
 
 	return 0;
@@ -162,12 +180,12 @@ int bgp_neighbor_store_init(void)
 /*
  * bgp_neighbor_store_init_self - 写入本节点自身信息
  *
- * 从 VTY 命令处理函数调用，此时 router-id 和 AS 已经确定。
+ * 从 VTY 命令处理函数调用，此时 router-id 已经确定。
  * 同时更新数据库和内存副本。
+ * as_number 不再存入数据库，运行时从 struct bgp 读取即可。
  * 返回 0 成功，-1 失败。
  */
-int bgp_neighbor_store_init_self(const char *ip, uint32_t as_number,
-				 int max_peers)
+int bgp_neighbor_store_init_self(const char *ip, int max_peers)
 {
 	struct sqlite3_stmt *ss;
 
@@ -179,13 +197,12 @@ int bgp_neighbor_store_init_self(const char *ip, uint32_t as_number,
 		return -1;
 
 	ss = db_prepare(
-		"INSERT INTO frr_self (ip, group_id, max_peers, flags, as_number)"
-		" VALUES (?, 0, ?, 0, ?);");
+		"INSERT INTO frr_self (ip, max_peers)"
+		" VALUES (?, ?);");
 	if (!ss)
 		return -1;
 
-	if (db_bindf(ss, "%s%i%i", ip, (int)strlen(ip),
-		     (uint32_t)max_peers, as_number) != 0) {
+	if (db_bindf(ss, "%s%i", ip, (int)strlen(ip), (uint32_t)max_peers) != 0) {
 		db_finalize(&ss);
 		return -1;
 	}
@@ -200,10 +217,7 @@ int bgp_neighbor_store_init_self(const char *ip, uint32_t as_number,
 	/* 同步内存副本 */
 	memset(&g_self_info, 0, sizeof(g_self_info));
 	strlcpy(g_self_info.ip, ip, sizeof(g_self_info.ip));
-	g_self_info.as_number = as_number;
 	g_self_info.max_peers = max_peers;
-	g_self_info.group_id  = 0;
-	g_self_info.flags     = 0;
 	g_self_info.caps      = NULL;
 	g_self_info.cap_count = 0;
 	g_self_initialized    = 1;

@@ -2025,13 +2025,13 @@ DEFUN (bgp_neighbor_store_init_vty,
         return CMD_WARNING;
     }
 
-    if (bgp_neighbor_store_init_self(ip_str, bgp->as, max_peers) != 0) {
+    if (bgp_neighbor_store_init_self(ip_str, max_peers) != 0) {
         vty_out(vty, "%% neighbor-store: failed to write self info\n");
         return CMD_WARNING;
     }
 
-    vty_out(vty, "neighbor-store initialized: ip=%s as=%u max-peers=%d\n",
-            ip_str, bgp->as, max_peers);
+    vty_out(vty, "neighbor-store initialized: ip=%s max-peers=%d\n",
+            ip_str, max_peers);
     return CMD_SUCCESS;
 }
 
