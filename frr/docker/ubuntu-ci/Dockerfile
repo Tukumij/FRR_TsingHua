@@ -228,5 +228,8 @@ RUN cd ~/frr && \
 
 RUN cd ~/frr && make check || true
 
+# 自己安装的包
+RUN sudo apt-get install -y vim sqlite3 python3-dev && rm -rf /var/lib/apt/lists/*
+
 COPY docker/ubuntu-ci/docker-start /usr/sbin/docker-start
 CMD ["/usr/sbin/docker-start"]
