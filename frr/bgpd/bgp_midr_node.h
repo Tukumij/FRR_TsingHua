@@ -14,9 +14,9 @@
 #include "bgpd/bgp_ls_nlri.h"
 
 /* Timer intervals (seconds) */
-#define MIDR_KEEPALIVE_INTERVAL    30 /* re-originate self Node NLRI */
-#define MIDR_NODE_EXPIRE_TIME      90 /* mark inactive after this long */
-#define MIDR_EXPIRE_CHECK_INTERVAL 15 /* scan period for expired nodes */
+#define MIDR_KEEPALIVE_INTERVAL     5 /* re-originate self Node NLRI */
+#define MIDR_NODE_EXPIRE_TIME      15 /* mark inactive after this long */
+#define MIDR_EXPIRE_CHECK_INTERVAL  5 /* scan period for expired nodes */
 
 /* Forward declarations */
 struct bgp;
@@ -70,6 +70,9 @@ extern void midr_local_node_update(struct bgp *bgp);
 
 /* Update local capabilities and re-originate Node NLRI immediately */
 extern void midr_update_capability(struct bgp *bgp, uint32_t new_caps);
+
+/* Update local group ID and re-originate Node NLRI immediately */
+extern void midr_update_group_id(struct bgp *bgp, uint32_t new_gid);
 
 /*
  * Timer management

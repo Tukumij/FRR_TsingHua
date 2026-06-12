@@ -1604,7 +1604,11 @@ enum zclient_send_status bgp_zebra_announce_actual(struct bgp_dest *dest,
 						   struct bgp_path_info *info, struct bgp *bgp)
 {
 	struct bgp_path_info *bpi_ultimate;
-	struct zapi_route api;
+	/* zapi_route with MULTIPATH_NUM=64 can exceed 50 KB — too large for the
+	 * stack when reached from a shallow call chain (e.g. the FRR event loop).
+	 * Declare static: the event loop is single-threaded so there is no
+	 * re-entrancy concern. */
+	static struct zapi_route api;
 	unsigned int valid_nh_count = 0;
 	bool allow_recursion = false;
 	uint8_t distance;

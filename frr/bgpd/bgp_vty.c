@@ -73,7 +73,6 @@
 #include "bgpd/bgp_ls.h"
 
 // 自己注册的命令
-#include "bgpd/bgp_neighbor_store.h"
 
 FRR_CFG_DEFAULT_BOOL(BGP_IMPORT_CHECK,
 	{
@@ -2005,35 +2004,6 @@ DEFPY (no_bgp_router_id,
 	return CMD_SUCCESS;
 }
 
-DEFUN (bgp_neighbor_store_init_vty,
-       bgp_neighbor_store_init_cmd,
-       "bgp neighbor-store init max-peers (1-65535)",
-       BGP_STR
-       "Neighbor store\n"
-       "Initialize neighbor store\n"
-       "Maximum number of peers\n"
-       "Maximum peers count\n")
-{
-    VTY_DECLVAR_CONTEXT(bgp, bgp);
-    char ip_str[INET_ADDRSTRLEN];
-    int max_peers = atoi(argv[4]->arg);
-
-    inet_ntop(AF_INET, &bgp->router_id, ip_str, sizeof(ip_str));
-
-    if (bgp_neighbor_store_init() != 0) {
-        vty_out(vty, "%% neighbor-store: failed to open database\n");
-        return CMD_WARNING;
-    }
-
-    if (bgp_neighbor_store_init_self(ip_str, max_peers) != 0) {
-        vty_out(vty, "%% neighbor-store: failed to write self info\n");
-        return CMD_WARNING;
-    }
-
-    vty_out(vty, "neighbor-store initialized: ip=%s max-peers=%d\n",
-            ip_str, max_peers);
-    return CMD_SUCCESS;
-}
 
 DEFPY(bgp_community_alias, bgp_community_alias_cmd,
       "[no$no] bgp community alias WORD$community ALIAS_NAME$alias_name",
@@ -20530,11 +20500,12 @@ DEFPY(bgp_ls_distribute_bgp_fabric,
 	bgp->ls_info->instance_id = instance_id;
 	bgp->ls_info->enable_distribution = true;
 
-	if (bgp_ls_export_bgp_topology(bgp) != 0) {
-		vty_out(vty, "%% Failed to export BGP topology\n");
-		return CMD_WARNING;
-	}
-
+	/*
+	 * Defer the actual export to the keepalive timer (fires within
+	 * MIDR_KEEPALIVE_INTERVAL seconds) to avoid a deep call-chain that
+	 * can overflow the stack when bgp_ls_export_bgp_topology() is invoked
+	 * synchronously during frr.conf loading or VTY processing.
+	 */
 	if (BGP_DEBUG(linkstate, LINKSTATE))
 		vty_out(vty,
 			"BGP-LS: BGP fabric topology export enabled (instance-id %" PRIu64 ")\n",
@@ -24663,7 +24634,6 @@ void bgp_vty_init(void)
 	install_element(BGP_NODE, &neighbor_ls_remote_link_id_cmd);
 	install_element(BGP_NODE, &no_neighbor_ls_remote_link_id_cmd);
 
-	install_element(BGP_NODE, &bgp_neighbor_store_init_cmd);
 	bgp_vty_if_init();
 }
 

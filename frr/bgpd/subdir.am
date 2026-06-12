@@ -55,6 +55,8 @@ bgpd_libbgp_a_SOURCES = \
 	bgpd/bgp_ls_nlri.c \
 	bgpd/bgp_ls_ted.c \
 	bgpd/bgp_midr_node.c \
+	bgpd/bgp_midr_ctrl.c \
+	bgpd/bgp_midr_vty.c \
 	bgpd/bgp_mac.c \
 	bgpd/bgp_memory.c \
 	bgpd/bgp_mpath.c \
@@ -145,6 +147,8 @@ noinst_HEADERS += \
 	bgpd/bgp_ls_nlri.h \
 	bgpd/bgp_ls_ted.h \
 	bgpd/bgp_midr_node.h \
+	bgpd/bgp_midr_ctrl.h \
+	bgpd/bgp_midr_vty.h \
 	bgpd/bgp_mac.h \
 	bgpd/bgp_memory.h \
 	bgpd/bgp_mpath.h \

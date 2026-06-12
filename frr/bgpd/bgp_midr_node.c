@@ -20,6 +20,7 @@
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_ls_nlri.h"
 #include "bgpd/bgp_midr_node.h"
+#include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_debug.h"
 
 DEFINE_MTYPE_STATIC(BGPD, BGP_MIDR_NODE, "MIDR node entry");
@@ -86,6 +87,8 @@ void midr_node_list_update(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 	entry->last_seen = monotime(NULL);
 	entry->is_active = true;
 	entry->is_self = IPV4_ADDR_SAME(&entry->router_id, &bgp->router_id);
+
+	// midr_ctrl_on_node_update(bgp, entry);
 }
 
 /*
@@ -170,6 +173,19 @@ void midr_update_capability(struct bgp *bgp, uint32_t new_caps)
 	bgp_ls_originate_bgp_node(bgp);
 }
 
+/*
+ * Update local group ID and immediately re-originate the Node NLRI.
+ * The new group ID will be carried in the next TLV 1185.
+ */
+void midr_update_group_id(struct bgp *bgp, uint32_t new_gid)
+{
+	if (!bgp || !bgp->ls_info)
+		return;
+
+	bgp->ls_info->midr_local_group_id = new_gid;
+	bgp_ls_originate_bgp_node(bgp);
+}
+
 /* ===========================================================================
  * Timers
  * =========================================================================*/
@@ -194,6 +210,7 @@ static void midr_expire_check_timer(struct event *t)
 				zlog_debug("MIDR: node %pI4 (group %u) expired",
 					   &entry->router_id,
 					   entry->group_id);
+			midr_ctrl_on_node_remove(bgp, entry);
 		}
 	}
 
@@ -213,7 +230,6 @@ static void midr_keepalive_timer(struct event *t)
 	struct bgp *bgp = EVENT_ARG(t);
 
 	bgp_ls_originate_bgp_node(bgp);
-	midr_local_node_update(bgp);
 
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL,
