@@ -20579,7 +20579,7 @@ DEFPY(neighbor_ls_local_link_id,
 
 	/* Re-originate with the new local link ID. */
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
-		bgp_ls_originate_bgp_link(bgp, peer);
+		bgp_ls_originate_bgp_link(bgp, peer, NULL);
 
 	return CMD_SUCCESS;
 }
@@ -20612,7 +20612,7 @@ DEFPY(no_neighbor_ls_local_link_id,
 
 	/* Re-originate using the fallback local link ID (ifindex). */
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
-		bgp_ls_originate_bgp_link(bgp, peer);
+		bgp_ls_originate_bgp_link(bgp, peer, NULL);
 
 	return CMD_SUCCESS;
 }
@@ -20646,7 +20646,7 @@ DEFPY(neighbor_ls_remote_link_id,
 
 	/* Re-originate with the new remote link ID. */
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
-		bgp_ls_originate_bgp_link(bgp, peer);
+		bgp_ls_originate_bgp_link(bgp, peer, NULL);
 
 	return CMD_SUCCESS;
 }
@@ -20679,7 +20679,7 @@ DEFPY(no_neighbor_ls_remote_link_id,
 
 	/* Re-originate using the fallback remote link ID (0). */
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
-		bgp_ls_originate_bgp_link(bgp, peer);
+		bgp_ls_originate_bgp_link(bgp, peer, NULL);
 
 	return CMD_SUCCESS;
 }

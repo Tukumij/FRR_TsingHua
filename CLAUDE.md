@@ -14,54 +14,75 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `containerlab/` —— 3 路由器 BGP 测试拓扑，用于运行验证
 - `NDS接口对接文档v1.md` —— NDS 子模块的接口设计草案
 
-## 架构
-
-### 基础层：BGP-LS（RFC 9552）
-
-非本项目原创，是 MIDR 依赖的承载层。
-
-- 文件：`frr/bgpd/bgp_ls.{c,h}`、`bgp_ls_nlri.{c,h}`、`bgp_ls_ted.{c,h}`（作者 Carmine Scarpitta）
-- 新增地址族：`AFI_BGP_LS=4` / `SAFI_BGP_LS=8`（定义于 `frr/lib/zebra.h`），CLI 形式为 `address-family link-state link-state`
-- 每个 BGP 实例的 BGP-LS 状态挂在 `bgp->ls_info`（`struct bgp_ls`，定义于 `bgp_ls.h`）：NLRI/属性哈希、TED，以及下文 MIDR 的节点表与定时器
-
-### 核心层：MIDR 特性（本项目主体）
-
-三个子模块，均已登记进 `frr/bgpd/subdir.am`：
-
-1. **节点表** `bgp_midr_node.{c,h}`
-   每个 BGP 实例一张以 `router_id` 为键的哈希表 `bgp->ls_info->midr_nodes`，由收到的 BGP-LS Node NLRI 填充（TLV 1185 = group-id，TLV 1187 = capabilities，带 seqno 防止能力回退）。两个定时器：keepalive（每 5s 重发本地 Node NLRI）、expire-check（>15s 未刷新则标记 inactive）。
-   关键函数：`midr_node_list_update/remove`、`midr_local_node_update`、`midr_update_capability/group_id`、`midr_keepalive_start/stop`。
-
-2. **控制层** `bgp_midr_ctrl.{c,h}`
-   策略引擎 `midr_policy_should_peer()`，按节点表事件驱动 `peer_remote_as()` / `peer_delete()` 自动建立/拆除 eBGP 会话（multihop + 激活 BGP-LS 地址族）。
-   注意：自动 peering 入口 `midr_ctrl_on_node_update()` 当前在 `bgp_midr_node.c:91` 被**注释掉**，自动建会话尚未启用。`midr_try_disconnect` 只拆除自己动态建立的会话（靠 `PEER_FLAG_CONFIG_NODE` 区分静态配置的邻居）。
-
-3. **VTY** `bgp_midr_vty.{c,h}`
-   命令：`midr group-id <N>`、`midr neighbor <IP> remote-as <ASN>`、`no midr neighbor <IP>`、`show midr neighbors`；由 `bgpd.c` 中的 `bgp_midr_vty_init()` 注册。
-
-### 关键挂接点（理解数据流必读，跨多个文件）
-
-- `bgp_ls.c:776` —— NLRI 解析路径调用 `midr_node_list_update()`（**收包入口**，远端 Node NLRI 进入节点表）
-- `bgp_ls.c:906` —— `bgp_ls_init()` 内调用 `midr_keepalive_start()`（启动两个定时器）
-- `bgp_ls.c:970` —— `bgp_ls_originate_bgp_node()`，keepalive 及能力/组变更时重新发起本地 Node NLRI（**发包出口**）
-- `bgpd.c:9378` —— `bgp_midr_vty_init()` 注册 CLI
-- `bgp_neighbor_store.{c,h}` —— 邻居信息存储辅助
-
-### NDS 子模块（设计中，多为 stub）
-
-`NDS接口对接文档v1.md` 描述 NDS 与 PM/CL 模块的接口（I-3/I-5、E-1、能力/链路状态更新、全局拓扑视图）。文档中的「当前代码缺口」「待讨论事项」表列出了尚未实现的函数（如 `midr_nds_on_link_update()`）。
-
-**改动 MIDR 相关代码前应先读此文档**，避免与尚未落地的接口约定冲突。
-
 ## 构建
 
 走 FRR 标准 autotools，在 `frr/` 目录下：
 
 ```bash
-./bootstrap.sh && ./configure … && make
+./bootstrap.sh && ./configure … && make        # 首次
+make -j$(nproc) bgpd/bgpd                        # 仅重建 bgpd
 ```
 
-新增或改动 `bgpd/*.c` 时，**必须同步在 `bgpd/subdir.am` 中登记**（MIDR 三组文件已登记）。
+新增或改动 `bgpd/*.c`、`bgpd/*.h` 时**必须同步登记进 `bgpd/subdir.am`**（SOURCES 与 HEADERS 两处）。改了 `subdir.am` 后直接 `make` 即可，构建系统会自动重生成 Makefile。
+
+## 架构
+
+### 基础层：BGP-LS（RFC 9552）
+
+非本项目原创，是 MIDR 依赖的承载层（作者 Carmine Scarpitta）。
+
+- 文件：`frr/bgpd/bgp_ls.{c,h}`、`bgp_ls_nlri.{c,h}`、`bgp_ls_ted.{c,h}`
+- 新增地址族 `AFI_BGP_LS=4` / `SAFI_BGP_LS=8`（定义于 `frr/lib/zebra.h`），CLI 形式 `address-family link-state link-state`
+- 每实例的 BGP-LS 状态挂在 `bgp->ls_info`（`struct bgp_ls`，`bgp_ls.h`）：NLRI/属性哈希、TED。**MIDR 状态已不在此处**（见下）。
+
+### 核心层：MIDR 特性（本项目主体）
+
+MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr.h`），与 `ls_info` 平级、互不嵌套。设计遵循 **NDS / PM / CL 三模块 + E-1 出口** 的接口划分。
+
+模块（均已登记进 `bgp_midr.h` 与 `subdir.am`）：
+
+1. **NDS 核心** `bgp_midr.{c,h}` —— 邻居发现与选择。持有 `global_view`（节点表 hash + 链路链表 + 群组映射）、本地身份（`local_group_id` / `local_capabilities`）、keepalive/expire 两个定时器。
+   - 节点表 `struct midr_node_entry` 以 `struct prefix node_id`（节点 IP）为键，由收到的 BGP-LS Node NLRI 填充（TLV 1185 group-id、TLV 1187 capabilities，带 cap_seqno 防回退）。keepalive 每 5s 重发本地 Node NLRI，expire-check 每 15s 阈值判失效并移除（触发 `NODE_CHANGE`）。
+   - 关键函数：`midr_nds_on_node_nlri`（收包入口）、`midr_nds_local_node_update`、`midr_nds_set_group_id/capability`、`midr_nds_on_link_update`(I-5)、`midr_nds_notify_cl`(I-3)、`midr_nds_on_cluster_decision`(I-7)、`midr_originate_group_update`、`bgp_midr_init/finish`。
+
+2. **PM 性能测量** `bgp_midr_pm.{c,h}` —— UDP 探测、EWMA/丢包/带宽统计（移植自 link-perf）。**当前为 stub**：`midr_pm_add_target`(I-1)、`midr_pm_remove_target`(I-2) 仅打日志，探测逻辑待落地。
+
+3. **CL 节点分群** `bgp_midr_cl.{c,h}` —— 聚类决策。**当前为 stub**：注册 I-3 回调 `midr_cl_on_global_view`，按 trigger 分支，决策逻辑（选代表/入群/分裂）待落地。
+
+4. **TLV setter** `bgp_midr_tlv.{c,h}` —— `midr_tlv_set_group_id/node_cap/link_perf`，只负责"填 `bgp_ls_attr` 字段 + 置 present_tlvs 位"，**不含 wire 编解码**（那层在 `bgp_ls_nlri.c`）。
+
+5. **控制层** `bgp_midr_ctrl.{c,h}` —— 按节点表事件自动建/拆 eBGP 会话（multihop + 激活 BGP-LS）。**不在 NDS/PM/CL 设计内、默认关闭**：自动 peering 入口在 `bgp_midr.c` 的 `midr_nds_on_node_nlri` 中被注释掉。`midr_try_disconnect` 只拆自己动态建的会话（靠 `PEER_FLAG_CONFIG_NODE` 区分静态邻居）。
+
+6. **VTY** `bgp_midr_vty.{c,h}` —— `midr group-id <N>`、`midr neighbor <IP> remote-as <ASN>`、`no midr neighbor <IP>`、`show midr neighbors`。
+
+7. **持久化** `bgp_neighbor_store.{c,h}` —— SQLite 缓存邻居能力/链路性能，跨重启加速重连（与上述模块正交）。
+
+### 内部/外部接口（来自接口设计文档）
+
+- I-1/I-2：NDS→PM，启动/停止探测（`midr_pm_add_target/remove_target`）
+- I-3：NDS→CL，全局视图递交（`midr_nds_notify_cl` → `cl_callback`）
+- I-5：PM→NDS，短期+长期链路状态（`midr_nds_on_link_update`）
+- I-7：CL→NDS，分群推荐与决策（`midr_nds_on_cluster_decision`）
+- E-1：NDS→BGP-LS 数据库，把短期指标 TLV 编码写入（`midr_e1_write_to_bgpls`，**TODO**：1186 链路性能的 Link NLRI origination 尚未接通）
+
+### 关键挂接点（理解数据流必读，跨多个文件）
+
+- `bgp_ls.c:777` —— NLRI 解析路径调用 `midr_nds_on_node_nlri()`（**收包入口**，远端 Node NLRI 进节点表）
+- `bgp_ls.c:962` —— `bgp_ls_originate_bgp_node()`，keepalive 及能力/组变更时重发本地 Node NLRI（**发包出口**，经 `midr_tlv_set_*` 读 `bgp->midr_info`，含 TLV 1185/1187）
+- `bgpd.c:3937` —— `bgp_create()` 内 `bgp_ls_init(bgp)` 之后调 `bgp_midr_init(bgp)`
+- `bgpd.c:4759` —— 清理路径 `bgp_ls_cleanup(bgp)` 之前调 `bgp_midr_finish(bgp)`
+- `bgpd.c:9381` —— `bgp_midr_vty_init()` 注册 CLI
+
+### MIDR 自定义 TLV（1185/1186/1187）
+
+字段定义于 `bgp_ls_nlri.h`（`struct bgp_ls_attr` 的 `midr_*` 成员 + `BGP_LS_ATTR_MIDR_*_BIT` present 位）；**wire 编解码已完整实现于 `bgp_ls_nlri.c`**（编码约 2875、解码约 4474、parse 分发约 5649，TLV 1186/1187 带 seqno 回退保护）。
+
+- 1185 group-id、1187 node-capability：挂在 **Node NLRI**，发包侧已接通。
+- 1186 link-performance（delay/loss/bw_score/seqno）：挂在 **Link NLRI**，wire codec 已就绪，但 origination（E-1 构造 Link NLRI）尚未接通——是当前的死代码/待办。
+
+### 现状说明
+
+MIDR 当前处于**骨架阶段**：NDS 节点表与定时器、收发包链路、CLI 已可运行；PM 探测与 CL 聚类为 stub（仅日志）。**改动 MIDR 相关代码前应先读接口设计/实现文档与 `NDS接口对接文档v1.md`**，避免与尚未落地的接口约定冲突。
 
 ## 测试 / 运行验证
 
@@ -73,9 +94,9 @@ clab deploy -t containerlab/topo.clab.yaml
 
 > 镜像 Dockerfile 不在本仓库内，需用户预先构建好 `frr-ubuntu20:latest`。
 
-`configs/router1/frr.conf` 已包含 `address-family link-state link-state` + `distribute bgp-fabric-link-state`，其中 `midr group-id` 一行被注释，可作为启用 MIDR 的样板。
+`configs/router1/frr.conf` 已含 `address-family link-state link-state` + `distribute bgp-fabric-link-state`，`midr group-id` 一行被注释，可作为启用 MIDR 的样板。
 
-验证 MIDR：进入容器执行 `vtysh`，运行 `show midr neighbors`，观察各节点是否互相学习到对端的 router-id / group-id / 能力。
+验证 MIDR：进容器执行 `vtysh`，运行 `show midr neighbors`，观察各节点是否互相学习到对端 router-id / group-id / 能力；开 `debug bgp linkstate` 可看到 PM/CL 的 stub 日志。
 
 ## ⛔ 提交红线
 

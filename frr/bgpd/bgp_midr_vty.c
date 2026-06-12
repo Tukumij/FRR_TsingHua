@@ -18,8 +18,9 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls.h"
-#include "bgpd/bgp_midr_node.h"
+#include "bgpd/bgp_midr.h"
 #include "bgpd/bgp_midr_vty.h"
+#include "monotime.h"
 
 /* ------------------------------------------------------------------ */
 /* midr group-id <N>                                                   */
@@ -34,13 +35,13 @@ DEFUN(midr_group_id,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->ls_info) {
-		vty_out(vty, "%% BGP-LS not initialized\n");
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
 	uint32_t gid = (uint32_t)atol(argv[2]->arg);
-	midr_update_group_id(bgp, gid);
+	midr_nds_set_group_id(bgp, gid);
 
 	vty_out(vty, "MIDR group-id set to %u\n", gid);
 	return CMD_SUCCESS;
@@ -148,14 +149,15 @@ DEFUN(show_midr_neighbors,
 	struct bgp *bgp = bgp_get_default();
 	struct midr_node_entry *entry;
 	char caps_buf[64];
+	time_t now = monotime(NULL);
 
 	if (!bgp) {
 		vty_out(vty, "%% No BGP instance found\n");
 		return CMD_WARNING;
 	}
 
-	if (!bgp->ls_info) {
-		vty_out(vty, "%% BGP-LS not initialized\n");
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
@@ -165,12 +167,15 @@ DEFUN(show_midr_neighbors,
 		"------------------", "--------", "----------",
 		"--------", "------------");
 
-	frr_each (midr_node_hash, &bgp->ls_info->midr_nodes, entry) {
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+		bool active = entry->is_self ||
+			      (now - entry->last_seen) <= MIDR_NODE_EXPIRE_TIME;
+
 		vty_out(vty, "%-18pI4 %-8u %-10u %-8s %s\n",
-			&entry->router_id,
+			&entry->node_id.u.prefix4,
 			entry->asn,
 			entry->group_id,
-			entry->is_active ? "active" : "expired",
+			active ? "active" : "expired",
 			midr_caps_str(entry->capabilities, caps_buf,
 				      sizeof(caps_buf)));
 	}

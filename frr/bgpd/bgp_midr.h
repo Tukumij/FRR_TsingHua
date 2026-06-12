@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * MIDR core (NDS - Neighbor Discovery & Selection)
+ *
+ * Central MIDR instance state hung off bgp->midr_info.  Owns the global
+ * view (node table + link table + group map), drives the internal
+ * interfaces (I-3 / I-5 / I-7) and the BGP-LS export (E-1).
+ *
+ * The node table is populated from BGP-LS Node NLRIs carrying TLV 1185 /
+ * TLV 1187; two timers (keepalive / expire-check) keep it fresh.
+ */
+
+#ifndef _FRR_BGP_MIDR_H
+#define _FRR_BGP_MIDR_H
+
+#include <time.h>
+
+#include "typesafe.h"
+#include "prefix.h"
+#include "frrevent.h"
+
+#include "bgpd/bgpd.h"
+#include "bgpd/bgp_ls_nlri.h"
+
+/* Timer intervals (seconds) */
+#define MIDR_KEEPALIVE_INTERVAL	    5  /* re-originate self Node NLRI */
+#define MIDR_NODE_EXPIRE_TIME	   15  /* mark gone after this long */
+#define MIDR_EXPIRE_CHECK_INTERVAL  5  /* scan period for expired nodes */
+#define MIDR_PERIODIC_SYNC_INTERVAL 30 /* CL periodic re-evaluation */
+
+/* Forward declarations */
+struct bgp;
+struct bgp_ls_nlri;
+struct bgp_ls_attr;
+
+/* ===========================================================================
+ * Core data structures (see 接口实现文档 §2)
+ * =========================================================================*/
+
+/* §2.1 Per-link metrics (short-term or long-term) */
+struct midr_link_metrics {
+	uint32_t rtt_us;     /* RTT (microseconds), EMA-smoothed */
+	uint32_t rtt_min_us; /* observation-window min RTT */
+	uint32_t rtt_max_us; /* observation-window max RTT */
+	double loss_rate;    /* loss rate (0.0~1.0) */
+	uint32_t bw_score;   /* bandwidth score */
+};
+
+enum midr_link_status {
+	MIDR_LINK_UP = 0,
+	MIDR_LINK_DEGRADED = 1,
+	MIDR_LINK_DOWN = 2,
+};
+
+/* §2.2 One probed link in the global view */
+struct midr_link_entry {
+	struct prefix remote_node_id; /* peer node IP */
+	enum midr_link_status status;
+	uint32_t consecutive_failures;
+	time_t last_probe_time;
+	struct midr_link_metrics short_term; /* second-level */
+	struct midr_link_metrics long_term;  /* day/week-level */
+};
+
+PREDECL_HASH(midr_node_hash);
+
+/*
+ * §2.3 One node in the global view.
+ * Key: node_id (the node IP — same identity the old code called router_id,
+ * here widened to struct prefix per the design doc).
+ */
+struct midr_node_entry {
+	struct prefix node_id;	/* node IP — hash key */
+	as_t asn;		/* AS number (needed for auto-peering) */
+	uint32_t group_id;	/* TLV 1185 */
+	uint32_t capabilities;	/* TLV 1187 */
+	uint64_t cap_seqno;	/* capability sequence number */
+	time_t last_seen;	/* last keepalive timestamp (local clock) */
+	bool is_group_rep;	/* node is a group representative */
+	bool is_self;		/* this entry describes the local node */
+
+	struct midr_node_hash_item hash_item;
+};
+
+extern unsigned int midr_node_hash_key(const struct midr_node_entry *e);
+extern int midr_node_hash_cmp(const struct midr_node_entry *a,
+			      const struct midr_node_entry *b);
+
+DECLARE_HASH(midr_node_hash, struct midr_node_entry, hash_item,
+	     midr_node_hash_cmp, midr_node_hash_key);
+
+/* §2.4 Complete global quality view (maintained by NDS) */
+struct midr_global_view {
+	struct midr_node_hash_head nodes; /* node table (keyed by node_id) */
+	struct list *links;		  /* list of struct midr_link_entry */
+	struct hash *groups;		  /* group_id -> list of prefix * */
+};
+
+/* §2.5 I-3 trigger event types */
+enum midr_trigger_type {
+	MIDR_TRIGGER_REP_PROBE_DONE = 1,    /* rep probe finished */
+	MIDR_TRIGGER_MEMBER_PROBE_DONE = 2, /* member probe finished */
+	MIDR_TRIGGER_CAPABILITY_UPDATE = 3, /* TLV 1187 capability update */
+	MIDR_TRIGGER_PERIODIC_SYNC = 4,	    /* periodic sync timer */
+	MIDR_TRIGGER_NODE_CHANGE = 5,	    /* node join/leave/expire */
+};
+
+/* §2.6 I-7 clustering decision */
+enum midr_decision_type {
+	MIDR_DECISION_RECOMMEND = 1,
+	MIDR_DECISION_JOIN = 2,
+	MIDR_DECISION_LEAVE = 3,
+	MIDR_DECISION_SPLIT = 4,
+	MIDR_DECISION_CREATE = 5,
+};
+
+struct midr_node_evidence {
+	struct prefix node_id;
+	struct midr_link_metrics metrics;
+};
+
+struct midr_cluster_decision {
+	enum midr_decision_type decision_type;
+	uint32_t new_group_id;
+	uint32_t old_group_id;
+	struct prefix recommended_rep; /* only for RECOMMEND */
+	struct list *evidence;	       /* list of struct midr_node_evidence */
+};
+
+/* §2.4 I-3 callback registered by the clustering (CL) module */
+typedef void (*midr_global_view_cb)(struct bgp *bgp,
+				    enum midr_trigger_type trigger,
+				    const struct midr_global_view *gv);
+
+/* §2.7 MIDR instance state, hung off bgp->midr_info */
+struct bgp_midr {
+	struct bgp *bgp; /* back-pointer */
+
+	/* === NDS === */
+	struct midr_global_view *global_view;
+
+	/* === PM === */
+	struct hash *probe_contexts; /* prefix -> midr_probe_ctx (PM owns) */
+
+	/* === CL === */
+	uint32_t local_group_id;     /* local group-id (TLV 1185) */
+	uint32_t local_capabilities; /* local capability bitmap (TLV 1187) */
+	struct list *group_reps;     /* list of struct prefix (group reps) */
+	midr_global_view_cb cl_callback;
+
+	/* === TLV sequence numbers === */
+	uint32_t perf_seqno; /* TLV 1186 seqno */
+	uint32_t cap_seqno;  /* TLV 1187 seqno */
+
+	/* === Timers === */
+	struct event *t_periodic_sync; /* CL periodic re-evaluation */
+	struct event *t_probe_timeout; /* PM probe timeout */
+	struct event *t_keepalive;     /* re-originate self Node NLRI */
+	struct event *t_expire_check;  /* scan for expired nodes */
+};
+
+/* ===========================================================================
+ * Module lifecycle
+ * =========================================================================*/
+
+extern void bgp_midr_init(struct bgp *bgp);
+extern void bgp_midr_finish(struct bgp *bgp);
+
+/* ===========================================================================
+ * NDS node table (migrated from the old bgp_midr_node.c)
+ * =========================================================================*/
+
+/* Receive entry: update/insert from a Node NLRI (called from bgp_ls.c) */
+extern void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
+				  struct bgp_ls_attr *ls_attr);
+
+/* Remove entry on a Node NLRI WITHDRAW */
+extern void midr_nds_on_node_withdraw(struct bgp *bgp,
+				      struct bgp_ls_nlri *nlri);
+
+/* Refresh the local self-entry after originating the local Node NLRI */
+extern void midr_nds_local_node_update(struct bgp *bgp);
+
+/* Update local capability / group-id and re-originate immediately */
+extern void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps);
+extern void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid);
+
+/* ===========================================================================
+ * Internal interfaces
+ * =========================================================================*/
+
+/* I-5: PM -> NDS, link state (short-term + long-term) update */
+extern void midr_nds_on_link_update(struct bgp *bgp,
+				    const struct prefix *node_id,
+				    enum midr_link_status status,
+				    uint32_t consecutive_failures,
+				    const struct midr_link_metrics *short_term,
+				    const struct midr_link_metrics *long_term);
+
+/* I-3: NDS -> CL, hand the global view to the clustering module */
+extern void midr_nds_notify_cl(struct bgp *bgp,
+			       enum midr_trigger_type trigger);
+
+/* I-7: CL -> NDS, apply a clustering decision */
+extern void midr_nds_on_cluster_decision(
+	struct bgp *bgp, const struct midr_cluster_decision *decision);
+
+/* Re-originate the local Node NLRI carrying a (new) group-id (TLV 1185) */
+extern void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
+					uint32_t old_group_id);
+
+#endif /* _FRR_BGP_MIDR_H */

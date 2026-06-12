@@ -14,7 +14,8 @@
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_ls_nlri.h"
 #include "bgpd/bgp_ls_ted.h"
-#include "bgpd/bgp_midr_node.h"
+#include "bgpd/bgp_midr.h"
+#include "bgpd/bgp_midr_tlv.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_attr.h"
 #include "bgpd/bgp_route.h"
@@ -773,7 +774,7 @@ int bgp_nlri_parse_ls(struct peer *peer, struct attr *attr, struct bgp_nlri *pac
 			    && attr->ls_attr
 			    && CHECK_FLAG(attr->ls_attr->present_tlvs,
 					  BGP_LS_ATTR_MIDR_GROUP_ID_BIT))
-				midr_node_list_update(peer->bgp, nlri, attr->ls_attr);
+				midr_nds_on_node_nlri(peer->bgp, nlri, attr->ls_attr);
 		} else
 			bgp_withdraw(peer, &p, 0, packet->afi, packet->safi, ZEBRA_ROUTE_BGP,
 				     BGP_ROUTE_NORMAL, NULL, NULL, 0);
@@ -901,10 +902,6 @@ void bgp_ls_init(struct bgp *bgp)
 
 	bgp->ls_info->ted = ls_ted_new(bgp->as, "BGP-LS TED", bgp->as);
 
-	/* MIDR: initialize node table and arm timers */
-	midr_node_hash_init(&bgp->ls_info->midr_nodes);
-	midr_keepalive_start(bgp);
-
 	zlog_info("BGP-LS: Module initialized for instance %s", bgp->name_pretty);
 }
 
@@ -938,11 +935,6 @@ void bgp_ls_cleanup(struct bgp *bgp)
 	bgp_ls_attr_hash_fini(&bgp->ls_info->ls_attr_hash);
 
 	ls_ted_del_all(&bgp->ls_info->ted);
-
-	/* MIDR: stop timers and free node table */
-	midr_keepalive_stop(bgp);
-	midr_node_list_clear(bgp);
-	midr_node_hash_fini(&bgp->ls_info->midr_nodes);
 
 	idalloc_destroy(bgp->ls_info->allocator);
 
@@ -999,14 +991,13 @@ int bgp_ls_originate_bgp_node(struct bgp *bgp)
 	ls_attr->node_name = XSTRDUP(MTYPE_BGP_LS_ATTR, bgp->peer_self->host);
 	SET_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_NODE_NAME_BIT);
 
-	/* TLV 1185: MIDR Group ID */
-	ls_attr->midr_group_id = bgp->ls_info->midr_local_group_id;
-	SET_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MIDR_GROUP_ID_BIT);
-
-	/* TLV 1187: MIDR Node Capability */
-	ls_attr->midr_node_caps = bgp->ls_info->midr_local_capabilities;
-	ls_attr->midr_cap_seqno = (uint64_t)monotime(NULL);
-	SET_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MIDR_NODE_CAPABILITY_BIT);
+	/* TLV 1185: MIDR Group ID / TLV 1187: MIDR Node Capability */
+	if (bgp->midr_info) {
+		midr_tlv_set_group_id(ls_attr, bgp->midr_info->local_group_id);
+		midr_tlv_set_node_cap(ls_attr,
+				      bgp->midr_info->local_capabilities,
+				      (uint64_t)monotime(NULL));
+	}
 
 	ret = bgp_ls_update(bgp, nlri, ls_attr);
 	if (ret != 0) {
@@ -1021,7 +1012,7 @@ int bgp_ls_originate_bgp_node(struct bgp *bgp)
 			   &bgp->router_id);
 
 	/* Keep the local self-entry in the MIDR node table up to date */
-	midr_local_node_update(bgp);
+	midr_nds_local_node_update(bgp);
 
 	bgp_ls_attr_free(ls_attr);
 	bgp_ls_nlri_free(nlri);
@@ -1071,7 +1062,8 @@ static struct interface *bgp_ls_get_ifp_from_connection(struct peer_connection *
  * @param peer - BGP peer (remote endpoint of the session)
  * @return 0 on success, -1 on error
  */
-int bgp_ls_originate_bgp_link(struct bgp *bgp, struct peer *peer)
+int bgp_ls_originate_bgp_link(struct bgp *bgp, struct peer *peer,
+			      struct bgp_ls_attr *ls_attr)
 {
 	struct bgp_ls_nlri *nlri;
 	struct peer_connection *connection;
@@ -1164,7 +1156,7 @@ int bgp_ls_originate_bgp_link(struct bgp *bgp, struct peer *peer)
 			 BGP_LS_LINK_DESC_IPV6_INTF_BIT);
 	}
 
-	ret = bgp_ls_update(bgp, nlri, NULL);
+	ret = bgp_ls_update(bgp, nlri, ls_attr);
 	if (ret != 0) {
 		zlog_err("BGP-LS: Failed to originate BGP link NLRI");
 		bgp_ls_nlri_free(nlri);
@@ -1313,7 +1305,7 @@ int bgp_ls_export_bgp_topology(struct bgp *bgp)
 		if (!peer->connection || peer->connection->status != Established)
 			continue;
 
-		if (bgp_ls_originate_bgp_link(bgp, peer) != 0)
+		if (bgp_ls_originate_bgp_link(bgp, peer, NULL) != 0)
 			zlog_warn("BGP-LS: Failed to originate link NLRI for peer %s", peer->host);
 		else
 			nlri_count++;
