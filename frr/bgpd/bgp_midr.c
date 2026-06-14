@@ -128,6 +128,7 @@ midr_global_view_find_link(struct midr_global_view *gv,
 /*
  * Update or insert a node entry from a received Node NLRI.
  * Called from bgp_nlri_parse_ls() for UPDATE messages (receive entry point).
+ 这是AI自己写的函数
  */
 void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 			   struct bgp_ls_attr *ls_attr)
