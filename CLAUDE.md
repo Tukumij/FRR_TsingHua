@@ -53,7 +53,7 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 
 5. **控制层** `bgp_midr_ctrl.{c,h}` —— 按节点表事件自动建/拆 eBGP 会话（multihop + 激活 BGP-LS）。**不在 NDS/PM/CL 设计内、默认关闭**：自动 peering 入口在 `bgp_midr.c` 的 `midr_nds_on_node_nlri` 中被注释掉。`midr_try_disconnect` 只拆自己动态建的会话（靠 `PEER_FLAG_CONFIG_NODE` 区分静态邻居）。
 
-6. **VTY** `bgp_midr_vty.{c,h}` —— `midr group-id <N>`、`midr neighbor <IP> remote-as <ASN>`、`no midr neighbor <IP>`、`show midr neighbors`。
+6. **VTY** `bgp_midr_vty.{c,h}` —— `midr group-id <N>`、`midr neighbor <IP> remote-as <ASN>`、`no midr neighbor <IP>`、`show midr nodes`。
 
 7. **持久化** `bgp_neighbor_store.{c,h}` —— SQLite 缓存邻居能力/链路性能，跨重启加速重连（与上述模块正交）。
 
@@ -96,7 +96,14 @@ clab deploy -t containerlab/topo.clab.yaml
 
 `configs/router1/frr.conf` 已含 `address-family link-state link-state` + `distribute bgp-fabric-link-state`，`midr group-id` 一行被注释，可作为启用 MIDR 的样板。
 
-验证 MIDR：进容器执行 `vtysh`，运行 `show midr neighbors`，观察各节点是否互相学习到对端 router-id / group-id / 能力；开 `debug bgp linkstate` 可看到 PM/CL 的 stub 日志。
+验证 MIDR：进容器执行 `vtysh`，运行 `show midr nodes`，观察各节点是否互相学习到对端 router-id / group-id / 能力；开 `debug bgp linkstate` 可看到 PM/CL 的 stub 日志。
+
+## 设计决策记录
+
+重要设计取舍记录在 `docs/decisions/`，每个决策一份 markdown（含候选方案、选择与理由），便于后续回顾。
+
+- `show-midr-neighbors.md` —— 新增 `show midr neighbors` 命令，选用方案 A（列所有激活了 BGP-LS 的 peer）。
+- `midr-help-command.md` —— 新增 `midr help [plain]` 命令（命令一览），用单词 token 而非 `-h`，默认彩色、`plain` 走纯文本。
 
 ## ⛔ 提交红线
 

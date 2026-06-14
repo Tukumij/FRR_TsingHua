@@ -1,0 +1,154 @@
+name: midr-join
+
+topology:
+  nodes:
+    g1a:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g1a/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g1a/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g1b:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g1b/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g1b/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g1c:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g1c/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g1c/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g2a:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g2a/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g2a/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g2b:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g2b/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g2b/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g2c:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g2c/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g2c/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g3a:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g3a/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g3a/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g3b:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g3b/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g3b/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    g3c:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g3c/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g3c/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+    newnode:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/newnode/frr.conf:/etc/frr/frr.conf
+        - configs-midr/newnode/daemons:/etc/frr/daemons
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - /usr/lib/frr/frrinit.sh start
+
+  links:
+    - endpoints: [g1a:eth1, g2a:eth1]
+    - endpoints: [g1a:eth2, g3a:eth1]
+    - endpoints: [g1a:eth3, g1b:eth1]
+    - endpoints: [g1a:eth4, newnode:eth1]
+    - endpoints: [g1b:eth2, g1c:eth1]
+    - endpoints: [g2a:eth2, g2b:eth1]
+    - endpoints: [g2b:eth2, g2c:eth1]
+    - endpoints: [g3a:eth2, g3b:eth1]
+    - endpoints: [g3b:eth2, g3c:eth1]

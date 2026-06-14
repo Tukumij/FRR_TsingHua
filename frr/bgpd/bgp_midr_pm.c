@@ -11,6 +11,7 @@
 
 #include "log.h"
 #include "prefix.h"
+#include "network.h" /* frr_weak_random */
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_midr.h"
@@ -20,16 +21,29 @@
 int midr_pm_add_target(struct bgp *bgp, const struct prefix *node_id,
 		       enum midr_node_source source, uint32_t capabilities)
 {
+	struct midr_link_metrics m = {};
+
 	if (!bgp || !bgp->midr_info || !node_id)
 		return -1;
 
 	/*
-	 * TODO(next phase): create a midr_probe_ctx, register it in
-	 * bgp->midr_info->probe_contexts, start the UDP probe timer, and
-	 * feed results back via midr_nds_on_link_update() (I-5).
+	 * Skeleton: real UDP probing (EWMA RTT / sliding-window loss /
+	 * bandwidth score, ported from link-perf) lands in a later phase.
+	 * For now synthesize a plausible measurement — random RTT, no loss,
+	 * constant bandwidth score — and feed it straight back to NDS via
+	 * I-5 so the join pipeline can proceed end to end.
 	 */
-	zlog_debug("MIDR PM I-1: add probe target %pFX src=%d caps=0x%x (stub)",
-		   node_id, source, capabilities);
+	m.rtt_us = 1000 + (uint32_t)(frr_weak_random() % 9000); /* 1-10 ms */
+	m.rtt_min_us = m.rtt_us > 500 ? m.rtt_us - 500 : m.rtt_us;
+	m.rtt_max_us = m.rtt_us + 500;
+	m.loss_rate = 0.0;
+	m.bw_score = 1000;
+
+	zlog_debug("MIDR PM I-1: probe %pFX src=%d caps=0x%x -> rtt=%uus (stub metrics)",
+		   node_id, source, capabilities, m.rtt_us);
+
+	/* I-5: push the (synthetic) short-term + long-term link state to NDS. */
+	midr_nds_on_link_update(bgp, node_id, MIDR_LINK_UP, 0, &m, &m);
 	return 0;
 }
 

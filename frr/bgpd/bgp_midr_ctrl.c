@@ -91,6 +91,7 @@ static void midr_try_disconnect(struct bgp *bgp,
 
 	/* Only tear down sessions we created dynamically.
 	 * Statically configured neighbors are left alone. */
+	// 静态配置的不删，只删动态配置的
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_CONFIG_NODE))
 		return;
 
@@ -112,4 +113,34 @@ void midr_ctrl_on_node_update(struct bgp *bgp, struct midr_node_entry *entry)
 void midr_ctrl_on_node_remove(struct bgp *bgp, struct midr_node_entry *entry)
 {
 	midr_try_disconnect(bgp, entry);
+}
+
+void midr_mark_topology(struct bgp *bgp, const struct midr_node_entry *entry)
+{
+	(void)bgp;
+	/* Stub: record a qualifying connection into the topology graph.
+	 * Real topology-graph bookkeeping lands in a later phase. */
+	zlog_debug("midr_ctrl: mark topology connection to %pFX (group %u) (stub)",
+		   &entry->node_id, entry->group_id);
+}
+
+int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id)
+{
+	struct midr_node_entry *entry;
+	int count = 0;
+
+	if (!bgp || !bgp->midr_info)
+		return 0;
+
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+		if (entry->is_self)
+			continue;
+		if (entry->group_id != group_id)
+			continue;
+		midr_try_connect(bgp, entry);
+		midr_mark_topology(bgp, entry);
+		count++;
+	}
+
+	return count;
 }

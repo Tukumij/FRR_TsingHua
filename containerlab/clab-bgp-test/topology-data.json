@@ -6,7 +6,7 @@
       "prefix": "clab",
       "mgmt": {
         "network": "clab",
-        "bridge": "br-2aa8c0381c3b",
+        "bridge": "br-044a924be51a",
         "ipv4-subnet": "172.20.20.0/24",
         "ipv4-gw": "172.20.20.1",
         "ipv6-subnet": "3fff:172:20:20::/64",
@@ -34,7 +34,7 @@
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-2aa8c0381c3b",
+        "clab-mgmt-net-bridge": "br-044a924be51a",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-bgp-test/router1",
@@ -65,7 +65,7 @@
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-2aa8c0381c3b",
+        "clab-mgmt-net-bridge": "br-044a924be51a",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-bgp-test/router2",
@@ -96,7 +96,7 @@
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-2aa8c0381c3b",
+        "clab-mgmt-net-bridge": "br-044a924be51a",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-bgp-test/router3",
@@ -117,13 +117,13 @@
         "a": {
           "node": "router1",
           "interface": "eth1",
-          "mac": "aa:c1:ab:dd:ad:9b",
+          "mac": "aa:c1:ab:c5:ab:64",
           "peer": "z"
         },
         "z": {
           "node": "router2",
           "interface": "eth1",
-          "mac": "aa:c1:ab:93:bc:37",
+          "mac": "aa:c1:ab:d7:91:de",
           "peer": "a"
         }
       }
@@ -133,13 +133,13 @@
         "a": {
           "node": "router1",
           "interface": "eth2",
-          "mac": "aa:c1:ab:01:a7:65",
+          "mac": "aa:c1:ab:3d:8d:a0",
           "peer": "z"
         },
         "z": {
           "node": "router3",
           "interface": "eth1",
-          "mac": "aa:c1:ab:5a:63:97",
+          "mac": "aa:c1:ab:59:d1:59",
           "peer": "a"
         }
       }

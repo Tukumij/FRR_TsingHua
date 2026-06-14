@@ -1,0 +1,477 @@
+{
+  "name": "midr-join",
+  "type": "clab",
+  "clab": {
+    "config": {
+      "prefix": "clab",
+      "mgmt": {
+        "network": "clab",
+        "bridge": "br-044a924be51a",
+        "ipv4-subnet": "172.20.20.0/24",
+        "ipv4-gw": "172.20.20.1",
+        "ipv6-subnet": "3fff:172:20:20::/64",
+        "ipv6-gw": "3fff:172:20:20::1",
+        "external-access": true
+      }
+    }
+  },
+  "ssh-pub-keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJXINxsQ+w/bxNhFRROChy4uokyMJJ7KeE2mt78a7qmx"],
+  "nodes": {
+    "g1a": {
+      "index": "0",
+      "shortname": "g1a",
+      "longname": "clab-midr-join-g1a",
+      "fqdn": "g1a.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1a",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.9",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::9",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1a",
+        "clab-node-longname": "clab-midr-join-g1a",
+        "clab-node-name": "g1a",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g1b": {
+      "index": "1",
+      "shortname": "g1b",
+      "longname": "clab-midr-join-g1b",
+      "fqdn": "g1b.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1b",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.11",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::b",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1b",
+        "clab-node-longname": "clab-midr-join-g1b",
+        "clab-node-name": "g1b",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g1c": {
+      "index": "2",
+      "shortname": "g1c",
+      "longname": "clab-midr-join-g1c",
+      "fqdn": "g1c.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1c",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.13",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::d",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1c",
+        "clab-node-longname": "clab-midr-join-g1c",
+        "clab-node-name": "g1c",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g2a": {
+      "index": "3",
+      "shortname": "g2a",
+      "longname": "clab-midr-join-g2a",
+      "fqdn": "g2a.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2a",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.12",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::c",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2a",
+        "clab-node-longname": "clab-midr-join-g2a",
+        "clab-node-name": "g2a",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g2b": {
+      "index": "4",
+      "shortname": "g2b",
+      "longname": "clab-midr-join-g2b",
+      "fqdn": "g2b.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2b",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.5",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::5",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2b",
+        "clab-node-longname": "clab-midr-join-g2b",
+        "clab-node-name": "g2b",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g2c": {
+      "index": "5",
+      "shortname": "g2c",
+      "longname": "clab-midr-join-g2c",
+      "fqdn": "g2c.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2c",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.7",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::7",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2c",
+        "clab-node-longname": "clab-midr-join-g2c",
+        "clab-node-name": "g2c",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g3a": {
+      "index": "6",
+      "shortname": "g3a",
+      "longname": "clab-midr-join-g3a",
+      "fqdn": "g3a.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3a",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.6",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::6",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3a",
+        "clab-node-longname": "clab-midr-join-g3a",
+        "clab-node-name": "g3a",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g3b": {
+      "index": "7",
+      "shortname": "g3b",
+      "longname": "clab-midr-join-g3b",
+      "fqdn": "g3b.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3b",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.14",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::e",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3b",
+        "clab-node-longname": "clab-midr-join-g3b",
+        "clab-node-name": "g3b",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "g3c": {
+      "index": "8",
+      "shortname": "g3c",
+      "longname": "clab-midr-join-g3c",
+      "fqdn": "g3c.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3c",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.8",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::8",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3c",
+        "clab-node-longname": "clab-midr-join-g3c",
+        "clab-node-name": "g3c",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    },
+    "newnode": {
+      "index": "9",
+      "shortname": "newnode",
+      "longname": "clab-midr-join-newnode",
+      "fqdn": "newnode.midr-join.io",
+      "group": "",
+      "labdir": "/home/scripts/TsingHua/containerlab/clab-midr-join/newnode",
+      "kind": "linux",
+      "image": "frr-ubuntu20:latest",
+      "mgmt-net": "",
+      "mgmt-intf": "",
+      "mgmt-ipv4-address": "172.20.20.10",
+      "mgmt-ipv4-prefix-length": 24,
+      "mgmt-ipv6-address": "3fff:172:20:20::a",
+      "mgmt-ipv6-prefix-length": 64,
+      "mac-address": "",
+      "labels": {
+        "clab-mgmt-net-bridge": "br-044a924be51a",
+        "clab-node-group": "",
+        "clab-node-kind": "linux",
+        "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/newnode",
+        "clab-node-longname": "clab-midr-join-newnode",
+        "clab-node-name": "newnode",
+        "clab-node-type": "",
+        "clab-owner": "root",
+        "clab-topo-file": "/home/scripts/TsingHua/containerlab/midr-join.clab.yaml",
+        "containerlab": "midr-join"
+      },
+      "port-bindings": [
+      ]
+    }
+  },
+  "links": [
+    {
+      "endpoints": {
+        "a": {
+          "node": "g1a",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:a9:89:0f",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g2a",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:a3:45:d0",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g1a",
+          "interface": "eth2",
+          "mac": "aa:c1:ab:95:ad:a7",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g3a",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:28:ef:33",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g1a",
+          "interface": "eth3",
+          "mac": "aa:c1:ab:81:62:b1",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g1b",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:a4:f8:06",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g1a",
+          "interface": "eth4",
+          "mac": "aa:c1:ab:6c:f2:03",
+          "peer": "z"
+        },
+        "z": {
+          "node": "newnode",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:33:bb:fb",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g1b",
+          "interface": "eth2",
+          "mac": "aa:c1:ab:f8:cb:0c",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g1c",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:f6:e6:4f",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g2a",
+          "interface": "eth2",
+          "mac": "aa:c1:ab:b6:da:55",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g2b",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:16:5a:4a",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g2b",
+          "interface": "eth2",
+          "mac": "aa:c1:ab:c1:70:b5",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g2c",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:55:21:67",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g3a",
+          "interface": "eth2",
+          "mac": "aa:c1:ab:38:76:dc",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g3b",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:fe:d0:cc",
+          "peer": "a"
+        }
+      }
+    },
+    {
+      "endpoints": {
+        "a": {
+          "node": "g3b",
+          "interface": "eth2",
+          "mac": "aa:c1:ab:c1:64:69",
+          "peer": "z"
+        },
+        "z": {
+          "node": "g3c",
+          "interface": "eth1",
+          "mac": "aa:c1:ab:9a:99:5d",
+          "peer": "a"
+        }
+      }
+    }
+  ]
+}

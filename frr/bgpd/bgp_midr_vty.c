@@ -6,7 +6,8 @@
  *   midr group-id <N>
  *   midr neighbor <IP> remote-as <ASN>
  *   no midr neighbor <IP>
- *   show midr neighbors
+ *   midr help [plain]
+ *   show midr nodes
  */
 
 #include "zebra.h"
@@ -15,11 +16,14 @@
 #include "vty.h"
 #include "log.h"
 #include "sockunion.h"
+#include "prefix.h"
+#include "linklist.h"
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_midr.h"
 #include "bgpd/bgp_midr_vty.h"
+#include "bgpd/bgp_debug.h"
 #include "monotime.h"
 
 /* ------------------------------------------------------------------ */
@@ -120,7 +124,85 @@ DEFUN(no_midr_neighbor,
 }
 
 /* ------------------------------------------------------------------ */
-/* show midr neighbors                                                 */
+/* midr role bootstrap / no midr role bootstrap                        */
+/* ------------------------------------------------------------------ */
+
+DEFUN(midr_role_bootstrap,
+      midr_role_bootstrap_cmd,
+      "midr role bootstrap",
+      "MIDR configuration\n"
+      "Set the local MIDR role\n"
+      "Act as a bootstrap node\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities |
+					     MIDR_CAP_BOOTSTRAP);
+	vty_out(vty, "MIDR role bootstrap set\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(no_midr_role_bootstrap,
+      no_midr_role_bootstrap_cmd,
+      "no midr role bootstrap",
+      NO_STR
+      "MIDR configuration\n"
+      "Set the local MIDR role\n"
+      "Act as a bootstrap node\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities &
+					     ~MIDR_CAP_BOOTSTRAP);
+	vty_out(vty, "MIDR role bootstrap cleared\n");
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* midr bootstrap <IP> remote-as <ASN>  (command O, run on a new node) */
+/* ------------------------------------------------------------------ */
+
+DEFUN(midr_bootstrap,
+      midr_bootstrap_cmd,
+      "midr bootstrap A.B.C.D remote-as (1-4294967295)",
+      "MIDR configuration\n"
+      "Join the network via a bootstrap node\n"
+      "Bootstrap node IP address\n"
+      "Remote AS\n"
+      "AS number\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	union sockunion su;
+	as_t asn = (as_t)atol(argv[4]->arg);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	if (str2sockunion(argv[2]->arg, &su) < 0) {
+		vty_out(vty, "%% Invalid IP address: %s\n", argv[2]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	vty_out(vty, "MIDR: joining via bootstrap %s AS %u ...\n", argv[2]->arg,
+		asn);
+	midr_join_via_bootstrap(bgp, &su, asn);
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* show midr nodes                                                     */
 /* ------------------------------------------------------------------ */
 
 static const char *midr_caps_str(uint32_t caps, char *buf, size_t len)
@@ -139,9 +221,9 @@ static const char *midr_caps_str(uint32_t caps, char *buf, size_t len)
 	return buf;
 }
 
-DEFUN(show_midr_neighbors,
-      show_midr_neighbors_cmd,
-      "show midr neighbors",
+DEFUN(show_midr_nodes,
+      show_midr_nodes_cmd,
+      "show midr nodes",
       SHOW_STR
       "MIDR information\n"
       "Show MIDR node table\n")
@@ -184,6 +266,183 @@ DEFUN(show_midr_neighbors,
 }
 
 /* ------------------------------------------------------------------ */
+/* show midr neighbors                                                 */
+/*                                                                     */
+/* Unlike `show midr nodes` (which lists every node learned from a     */
+/* BGP-LS Node NLRI — possibly relayed, not directly connected), this  */
+/* lists the BGP peers we have an actual MIDR session with, i.e. peers */
+/* with the BGP-LS address-family activated.  Group-id / capabilities  */
+/* are cross-referenced from the node table when available.            */
+/* ------------------------------------------------------------------ */
+
+DEFUN(show_midr_neighbors,
+      show_midr_neighbors_cmd,
+      "show midr neighbors",
+      SHOW_STR
+      "MIDR information\n"
+      "Show established MIDR (BGP-LS) sessions\n")
+{
+	struct bgp *bgp = bgp_get_default();
+	struct midr_node_hash_head *nodes;
+	struct peer *peer;
+	struct listnode *node;
+	char caps_buf[64];
+	bool any = false;
+
+	if (!bgp) {
+		vty_out(vty, "%% No BGP instance found\n");
+		return CMD_WARNING;
+	}
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	nodes = &bgp->midr_info->global_view->nodes;
+
+	vty_out(vty, "%-18s %-8s %-14s %-10s %s\n",
+		"Neighbor", "ASN", "State", "Group-ID", "Capabilities");
+	vty_out(vty, "%-18s %-8s %-14s %-10s %s\n",
+		"------------------", "--------", "--------------",
+		"----------", "------------");
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
+		struct midr_node_entry key = {};
+		struct midr_node_entry *ne = NULL;
+
+		/* Only peers carrying the BGP-LS AF are MIDR sessions. */
+		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
+			continue;
+
+		any = true;
+
+		/* Cross-reference the node table by the peer's IPv4 address
+		 * (the node-id key equals the remote bgp_router_id). */
+		if (sockunion_family(&peer->connection->su) == AF_INET) {
+			key.node_id.family = AF_INET;
+			key.node_id.prefixlen = IPV4_MAX_BITLEN;
+			key.node_id.u.prefix4 =
+				peer->connection->su.sin.sin_addr;
+			ne = midr_node_hash_find(nodes, &key);
+		}
+
+		vty_out(vty, "%-18s %-8u %-14s ", peer->host, peer->as,
+			lookup_msg(bgp_status_msg, peer->connection->status,
+				   NULL));
+
+		if (ne)
+			vty_out(vty, "%-10u %s\n", ne->group_id,
+				midr_caps_str(ne->capabilities, caps_buf,
+					      sizeof(caps_buf)));
+		else
+			vty_out(vty, "%-10s %s\n", "n/a", "n/a");
+	}
+
+	if (!any)
+		vty_out(vty, "%% No MIDR (BGP-LS) sessions\n");
+
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* show midr join                                                      */
+/* ------------------------------------------------------------------ */
+
+DEFUN(show_midr_join,
+      show_midr_join_cmd,
+      "show midr join",
+      SHOW_STR
+      "MIDR information\n"
+      "Show MIDR new-node join state\n")
+{
+	struct bgp *bgp = bgp_get_default();
+	struct bgp_midr *mi;
+
+	if (!bgp || !bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+	mi = bgp->midr_info;
+
+	if (!mi->bootstrap_set) {
+		vty_out(vty, "No bootstrap configured\n");
+		return CMD_SUCCESS;
+	}
+
+	vty_out(vty, "Bootstrap node : %pSU AS %u\n", &mi->bootstrap_su,
+		mi->bootstrap_asn);
+	vty_out(vty, "Join state     : %s\n",
+		mi->join_in_progress ? "in-progress" : "idle/done");
+	vty_out(vty, "Local group-id : %u\n", mi->local_group_id);
+	vty_out(vty, "Joined group   : %u\n", mi->join_group_id);
+	vty_out(vty, "Members linked : %u\n", mi->join_members);
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* midr help [plain]                                                   */
+/*                                                                     */
+/* 集中列出所有 MIDR 命令及其功能,仿 SYNLS -h 的分组样式。            */
+/* 默认 ANSI 彩色;带 plain -> 纯文本(开发期两套并存)。             */
+/* ------------------------------------------------------------------ */
+
+static void bgp_midr_print_help(struct vty *vty, bool color)
+{
+	/* ANSI 转义码:彩色时生效,纯文本时全部为空串。 */
+	const char *C_TITLE = color ? "\033[1;36m" : ""; /* 标题:青色加粗   */
+	const char *C_SEC = color ? "\033[1;33m" : "";	 /* 分组:黄色加粗   */
+	const char *C_CMD = color ? "\033[32m" : "";	 /* 命令名:绿色     */
+	const char *C_RST = color ? "\033[0m" : "";	 /* 复位            */
+
+	/* 标题 */
+	vty_out(vty, "%s📖 MIDR 命令一览:%s\n\n", C_TITLE, C_RST);
+
+	/* 配置命令组(命令缩进 4 空格,说明另起一行缩进 8 空格) */
+	vty_out(vty, "%s配置命令(router bgp 配置态):%s\n", C_SEC, C_RST);
+	vty_out(vty, "    %smidr group-id <0-4294967295>%s\n", C_CMD, C_RST);
+	vty_out(vty, "        设置本节点 MIDR 群组 ID\n");
+	vty_out(vty, "    %smidr neighbor <IP> remote-as <ASN>%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        手动添加 MIDR 邻居(eBGP multihop + 激活 BGP-LS 地址族)\n");
+	vty_out(vty, "    %sno midr neighbor <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty, "        删除指定的 MIDR 邻居\n");
+	vty_out(vty, "    %smidr role bootstrap%s\n", C_CMD, C_RST);
+	vty_out(vty, "        将本节点设为 bootstrap(引导)节点\n");
+	vty_out(vty, "    %sno midr role bootstrap%s\n", C_CMD, C_RST);
+	vty_out(vty, "        取消本节点的 bootstrap 角色\n");
+	vty_out(vty, "    %smidr bootstrap <IP> remote-as <ASN>%s\n", C_CMD,
+		C_RST);
+	vty_out(vty, "        作为新节点,经 bootstrap 节点入网(命令 O)\n");
+	vty_out(vty, "    %smidr help [plain]%s\n", C_CMD, C_RST);
+	vty_out(vty, "        显示本帮助(默认彩色,附加 plain 显示纯文本版)\n");
+
+	/* 查看命令组 */
+	vty_out(vty, "\n%s查看命令(任意模式):%s\n", C_SEC, C_RST);
+	vty_out(vty, "    %sshow midr nodes%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        显示 MIDR 节点表(由 BGP-LS Node NLRI 学到的所有节点)\n");
+	vty_out(vty, "    %sshow midr neighbors%s\n", C_CMD, C_RST);
+	vty_out(vty, "        显示已建立的 MIDR(BGP-LS)直连会话\n");
+	vty_out(vty, "    %sshow midr join%s\n", C_CMD, C_RST);
+	vty_out(vty, "        显示新节点入网状态\n");
+}
+
+DEFUN(midr_help,
+      midr_help_cmd,
+      "midr help [plain]",
+      "MIDR configuration\n"
+      "Show all MIDR commands and their functions\n"
+      "Use plain (no ANSI color) output\n")
+{
+	/* 默认彩色;附加 plain token 时输出纯文本。 */
+	bool color = !(argc > 2 && strmatch(argv[argc - 1]->text, "plain"));
+
+	bgp_midr_print_help(vty, color);
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* Registration                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -192,5 +451,11 @@ void bgp_midr_vty_init(void)
 	install_element(BGP_NODE, &midr_group_id_cmd);
 	install_element(BGP_NODE, &midr_neighbor_cmd);
 	install_element(BGP_NODE, &no_midr_neighbor_cmd);
+	install_element(BGP_NODE, &midr_role_bootstrap_cmd);
+	install_element(BGP_NODE, &no_midr_role_bootstrap_cmd);
+	install_element(BGP_NODE, &midr_bootstrap_cmd);
+	install_element(BGP_NODE, &midr_help_cmd);
+	install_element(VIEW_NODE, &show_midr_nodes_cmd);
 	install_element(VIEW_NODE, &show_midr_neighbors_cmd);
+	install_element(VIEW_NODE, &show_midr_join_cmd);
 }

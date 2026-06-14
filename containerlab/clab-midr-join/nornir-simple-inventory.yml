@@ -1,0 +1,51 @@
+---
+g1a:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.9
+g1b:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.11
+g1c:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.13
+g2a:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.12
+g2b:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.5
+g2c:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.7
+g3a:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.6
+g3b:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.14
+g3c:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.8
+newnode:
+    username: 
+    password: 
+    platform: linux
+    hostname: 172.20.20.10

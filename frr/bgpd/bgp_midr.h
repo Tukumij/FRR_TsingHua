@@ -17,6 +17,7 @@
 
 #include "typesafe.h"
 #include "prefix.h"
+#include "sockunion.h"
 #include "frrevent.h"
 
 #include "bgpd/bgpd.h"
@@ -157,6 +158,16 @@ struct bgp_midr {
 	struct event *t_probe_timeout; /* PM probe timeout */
 	struct event *t_keepalive;     /* re-originate self Node NLRI */
 	struct event *t_expire_check;  /* scan for expired nodes */
+
+	/* === New-node join (bootstrap) === */
+	union sockunion bootstrap_su; /* bootstrap node address */
+	as_t bootstrap_asn;	      /* bootstrap node ASN */
+	bool bootstrap_set;	      /* a bootstrap node is configured */
+	bool join_in_progress;	      /* guard: one JOIN decision per join run */
+	int join_retries;	      /* bootstrap readiness poll counter */
+	uint32_t join_group_id;	      /* group joined (for show midr join) */
+	uint32_t join_members;	      /* members we initiated sessions to */
+	struct event *t_bootstrap;    /* readiness poll -> midr_join_start */
 };
 
 /* ===========================================================================
@@ -208,5 +219,16 @@ extern void midr_nds_on_cluster_decision(
 /* Re-originate the local Node NLRI carrying a (new) group-id (TLV 1185) */
 extern void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 					uint32_t old_group_id);
+
+/* ===========================================================================
+ * New-node join (bootstrap)
+ * =========================================================================*/
+
+/*
+ * Command O: point this node at a bootstrap node, establish a BGP-LS session
+ * to it, and (once the node-list dump is in) auto-run the join orchestration.
+ */
+extern void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
+				    as_t asn);
 
 #endif /* _FRR_BGP_MIDR_H */

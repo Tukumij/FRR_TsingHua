@@ -26,6 +26,7 @@
 #include "bgpd/bgp_midr.h"
 #include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_cl.h"
+#include "bgpd/bgp_midr_pm.h"
 #include "bgpd/bgp_midr_tlv.h"
 #include "bgpd/bgp_debug.h"
 
@@ -194,7 +195,8 @@ void midr_nds_on_node_withdraw(struct bgp *bgp, struct bgp_ls_nlri *nlri)
 	entry = midr_node_hash_find(&gv->nodes, &key);
 	if (!entry)
 		return;
-
+	
+	// 注意下
 	midr_ctrl_on_node_remove(bgp, entry);
 	midr_node_hash_del(&gv->nodes, entry);
 	XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
@@ -463,6 +465,201 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 }
 
 /* ===========================================================================
+ * New-node join (bootstrap)
+ *
+ * Orchestration main line that ties the otherwise-isolated interfaces
+ * together so a freshly-booted node joins the network automatically:
+ *   coarse filter -> PM probe (I-1) -> CL (I-3) -> JOIN (I-7) -> connect
+ * members.  Triggered by `midr bootstrap <IP> remote-as <ASN>` (command O).
+ * =========================================================================*/
+
+/* Poll interval / cap while waiting for the bootstrap BGP-LS session. */
+#define MIDR_JOIN_POLL_INTERVAL 3 /* seconds */
+#define MIDR_JOIN_MAX_RETRIES	10
+
+/*
+ * Step 1: read the node list.  In the BGP-LS reuse model the list has
+ * already arrived — the bootstrap dumped its Node NLRIs into our node table
+ * when the BGP-LS session came up.  This just reports what is there; it is
+ * the seam where a custom "request node list" message would later plug in.
+ */
+static unsigned int midr_join_request_node_list(struct bgp *bgp)
+{
+	struct midr_node_entry *entry;
+	unsigned int n = 0;
+
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+		if (entry->is_self)
+			continue;
+		n++;
+	}
+
+	zlog_info("MIDR JOIN: node list ready via BGP-LS dump (%u nodes)", n);
+	return n;
+}
+
+/*
+ * Step 2: coarse policy filter (粗筛).  Skeleton: accept every non-self
+ * node.  Returns a newly allocated list of borrowed midr_node_entry *
+ * (caller list_delete()s the list; the entries stay owned by the hash).
+ */
+static struct list *midr_join_filter_candidates(struct bgp *bgp)
+{
+	struct list *candidates = list_new();
+	struct midr_node_entry *entry;
+
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+		if (entry->is_self)
+			continue;
+		/* TODO: real filtering (path crosses a tier-1 node, capability
+		 * match, dedup across groups, ...).  Skeleton accepts all. */
+		listnode_add(candidates, entry);
+	}
+
+	zlog_info("MIDR JOIN: coarse filter -> %d candidates",
+		  candidates->count);
+	return candidates;
+}
+
+/* Step 7: tell the bootstrap we joined so it can gossip (stub). */
+static void midr_join_notify_bootstrap(struct bgp *bgp)
+{
+	(void)bgp;
+	zlog_info("MIDR JOIN: notify bootstrap + gossip (stub, not implemented)");
+}
+
+/*
+ * The join orchestration main line.  Runs to completion inside one event
+ * callback (never yields), so the borrowed node pointers in the candidate
+ * list stay valid throughout.
+ */
+static void midr_join_start(struct bgp *bgp)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+	struct list *candidates;
+	struct listnode *node;
+	struct midr_node_entry *cand;
+
+	zlog_info("MIDR JOIN: starting join via bootstrap %pSU",
+		  &mi->bootstrap_su);
+
+	/* 1. node list (already delivered by the BGP-LS dump) */
+	if (midr_join_request_node_list(bgp) == 0) {
+		zlog_info("MIDR JOIN: no nodes learned yet, aborting");
+		return;
+	}
+
+	/* 2. coarse filter */
+	candidates = midr_join_filter_candidates(bgp);
+	if (list_isempty(candidates)) {
+		list_delete(&candidates);
+		return;
+	}
+
+	/* 3. performance measurement (I-1); the PM stub synthesizes metrics
+	 * and feeds them back via I-5, populating the global view's links. */
+	mi->join_in_progress = true;
+	for (ALL_LIST_ELEMENTS_RO(candidates, node, cand))
+		midr_pm_add_target(bgp, &cand->node_id, MIDR_SRC_BOOTSTRAP,
+				   cand->capabilities);
+	zlog_info("MIDR JOIN: I-1 probe started for %d candidates",
+		  candidates->count);
+
+	/* 4. hand the populated view to CL (I-3).  CL picks a group and
+	 * produces a JOIN/CREATE decision through I-7 synchronously, which
+	 * sets mi->local_group_id. */
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_MEMBER_PROBE_DONE);
+	mi->join_group_id = mi->local_group_id;
+
+	/* 6. connect to every member of the joined group */
+	mi->join_members = midr_ctrl_connect_group(bgp, mi->join_group_id);
+	zlog_info("MIDR JOIN: connecting to %u members of group %u",
+		  mi->join_members, mi->join_group_id);
+
+	/* 7. notify bootstrap / gossip (stub) */
+	midr_join_notify_bootstrap(bgp);
+
+	mi->join_in_progress = false;
+	list_delete(&candidates);
+
+	zlog_info("MIDR JOIN: done (group %u, %u members)", mi->join_group_id,
+		  mi->join_members);
+}
+
+/*
+ * Readiness poll.  Building the BGP session to the bootstrap and receiving
+ * its node-table dump is asynchronous (takes a few seconds), so we cannot
+ * run the join the instant the command returns — the node table is still
+ * empty.  This timer polls until the BGP-LS session is up before starting.
+ */
+static void midr_bootstrap_timer(struct event *t)
+{
+	struct bgp *bgp = EVENT_ARG(t);
+	struct bgp_midr *mi = bgp->midr_info;
+	struct peer *peer;
+
+	peer = peer_lookup(bgp, &mi->bootstrap_su);
+	if (peer && peer->connection->status == Established &&
+	    peer->afc_nego[AFI_BGP_LS][SAFI_BGP_LS]) {
+		zlog_info("MIDR JOIN: bootstrap %pSU ready (BGP-LS up), starting join",
+			  &mi->bootstrap_su);
+		midr_join_start(bgp);
+		return; /* one-shot: do not re-arm */
+	}
+
+	if (++mi->join_retries > MIDR_JOIN_MAX_RETRIES) {
+		zlog_warn("MIDR JOIN: bootstrap %pSU not ready after %d tries, giving up",
+			  &mi->bootstrap_su, mi->join_retries);
+		return;
+	}
+
+	zlog_info("MIDR JOIN: waiting for bootstrap %pSU BGP-LS session (try %d)",
+		  &mi->bootstrap_su, mi->join_retries);
+	event_add_timer(bm->master, midr_bootstrap_timer, bgp,
+			MIDR_JOIN_POLL_INTERVAL, &mi->t_bootstrap);
+}
+
+void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
+			     as_t asn)
+{
+	struct bgp_midr *mi;
+	as_t remote_as = asn;
+	struct peer *peer;
+	int ret;
+
+	if (!bgp || !bgp->midr_info || !su)
+		return;
+
+	mi = bgp->midr_info;
+	mi->bootstrap_su = *su;
+	mi->bootstrap_asn = asn;
+	mi->bootstrap_set = true;
+	mi->join_retries = 0;
+
+	/* Establish a BGP-LS session directly to the bootstrap node. */
+	ret = peer_remote_as(bgp, (union sockunion *)su, NULL, &remote_as,
+			     AS_EXTERNAL, NULL);
+	if (ret != 0) {
+		zlog_warn("MIDR JOIN: peer_remote_as(bootstrap %pSU AS %u) failed: %d",
+			  su, asn, ret);
+		return;
+	}
+
+	peer = peer_lookup(bgp, (union sockunion *)su);
+	if (peer) {
+		peer_ebgp_multihop_set(peer, MAXTTL);
+		peer_activate(peer, AFI_BGP_LS, SAFI_BGP_LS);
+	}
+
+	zlog_info("MIDR JOIN: bootstrap %pSU AS %u configured, waiting for BGP-LS",
+		  su, asn);
+
+	/* Poll until the BGP-LS session is up + table dumped, then join. */
+	event_add_timer(bm->master, midr_bootstrap_timer, bgp,
+			MIDR_JOIN_POLL_INTERVAL, &mi->t_bootstrap);
+}
+
+/* ===========================================================================
  * Module lifecycle
  * =========================================================================*/
 
@@ -511,6 +708,7 @@ void bgp_midr_finish(struct bgp *bgp)
 	event_cancel(&mi->t_expire_check);
 	event_cancel(&mi->t_periodic_sync);
 	event_cancel(&mi->t_probe_timeout);
+	event_cancel(&mi->t_bootstrap);
 
 	midr_global_view_free(mi->global_view);
 	if (mi->group_reps)
