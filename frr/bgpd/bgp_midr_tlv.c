@@ -33,3 +33,10 @@ void midr_tlv_set_link_perf(struct bgp_ls_attr *ls_attr, uint32_t delay_us,
 	ls_attr->midr_perf_seqno = seqno;
 	SET_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MIDR_LINK_PERF_BIT);
 }
+
+void midr_tlv_set_transport_addr(struct bgp_ls_attr *ls_attr,
+				 struct in_addr addr)
+{
+	ls_attr->midr_transport_addr = addr;
+	SET_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT);
+}

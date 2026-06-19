@@ -775,9 +775,16 @@ int bgp_nlri_parse_ls(struct peer *peer, struct attr *attr, struct bgp_nlri *pac
 			    && CHECK_FLAG(attr->ls_attr->present_tlvs,
 					  BGP_LS_ATTR_MIDR_GROUP_ID_BIT))
 				midr_nds_on_node_nlri(peer->bgp, nlri, attr->ls_attr);
-		} else
+		} else {
 			bgp_withdraw(peer, &p, 0, packet->afi, packet->safi, ZEBRA_ROUTE_BGP,
 				     BGP_ROUTE_NORMAL, NULL, NULL, 0);
+
+			/* MIDR: graceful departure — a withdrawn Node NLRI means
+			 * that node left; remove it now instead of waiting for the
+			 * expire timer. */
+			if (nlri->nlri_type == BGP_LS_NLRI_TYPE_NODE)
+				midr_nds_on_node_withdraw(peer->bgp, nlri);
+		}
 
 		if (BGP_DEBUG(linkstate, LINKSTATE))
 			zlog_debug("%s processed BGP-LS %s NLRI type=%u", peer->host,
@@ -991,12 +998,16 @@ int bgp_ls_originate_bgp_node(struct bgp *bgp)
 	ls_attr->node_name = XSTRDUP(MTYPE_BGP_LS_ATTR, bgp->peer_self->host);
 	SET_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_NODE_NAME_BIT);
 
-	/* TLV 1185: MIDR Group ID / TLV 1187: MIDR Node Capability */
+	/* TLV 1185: MIDR Group ID / TLV 1187: MIDR Node Capability /
+	 * TLV 1188: MIDR Transport Address */
 	if (bgp->midr_info) {
 		midr_tlv_set_group_id(ls_attr, bgp->midr_info->local_group_id);
 		midr_tlv_set_node_cap(ls_attr,
 				      bgp->midr_info->local_capabilities,
 				      (uint64_t)monotime(NULL));
+		if (bgp->midr_info->transport_addr_set)
+			midr_tlv_set_transport_addr(
+				ls_attr, bgp->midr_info->local_transport_addr);
 	}
 
 	ret = bgp_ls_update(bgp, nlri, ls_attr);
@@ -1515,6 +1526,41 @@ int bgp_ls_withdraw_bgp_link(struct bgp *bgp, struct peer *peer)
 		return 0;
 
 	return bgp_ls_withdraw(bgp, nlri);
+}
+
+/*
+ * Withdraw the locally originated BGP Node NLRI (graceful MIDR shutdown).
+ * Builds the same Node descriptor as bgp_ls_originate_bgp_node() so the
+ * withdraw matches the originated route, then frees the transient NLRI.
+ */
+int bgp_ls_withdraw_bgp_node(struct bgp *bgp)
+{
+	struct bgp_ls_nlri *nlri;
+	int ret;
+
+	if (!bgp || !bgp->ls_info)
+		return 0;
+
+	nlri = bgp_ls_nlri_alloc();
+	nlri->nlri_type = BGP_LS_NLRI_TYPE_NODE;
+	nlri->nlri_data.node.protocol_id = BGP_LS_PROTO_BGP;
+	nlri->nlri_data.node.identifier = bgp->ls_info->instance_id;
+
+	nlri->nlri_data.node.local_node.asn = bgp->as;
+	SET_FLAG(nlri->nlri_data.node.local_node.present_tlvs, BGP_LS_NODE_DESC_AS_BIT);
+
+	nlri->nlri_data.node.local_node.bgp_router_id = bgp->router_id;
+	SET_FLAG(nlri->nlri_data.node.local_node.present_tlvs,
+		 BGP_LS_NODE_DESC_BGP_ROUTER_ID_BIT);
+
+	ret = bgp_ls_withdraw(bgp, nlri);
+
+	if (BGP_DEBUG(linkstate, LINKSTATE))
+		zlog_debug("BGP-LS: Withdrew local BGP Node NLRI (Router-ID %pI4)",
+			   &bgp->router_id);
+
+	bgp_ls_nlri_free(nlri);
+	return ret;
 }
 
 int bgp_ls_withdraw_bgp_prefix(struct bgp *bgp, afi_t afi, safi_t safi, struct bgp_dest *dest,

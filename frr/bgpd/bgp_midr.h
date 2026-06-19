@@ -71,11 +71,26 @@ PREDECL_HASH(midr_node_hash);
  * here widened to struct prefix per the design doc).
  */
 struct midr_node_entry {
-	struct prefix node_id;	/* node IP — hash key */
+	/*
+	 * Hash key = node router-id (from the Node NLRI node descriptor).
+	 * This MUST be the NLRI identity, because a BGP-LS WITHDRAW (MP_UNREACH)
+	 * carries only the NLRI — not attributes — so the transport address
+	 * (an attribute, TLV 1188) is unavailable at withdraw time and cannot
+	 * serve as the key.
+	 */
+	struct prefix node_id;
 	as_t asn;		/* AS number (needed for auto-peering) */
 	uint32_t group_id;	/* TLV 1185 */
 	uint32_t capabilities;	/* TLV 1187 */
 	uint64_t cap_seqno;	/* capability sequence number */
+	/*
+	 * Real reachable address (locator, TLV 1188): what we peer with /
+	 * probe / display.  Falls back to node_id (router-id) when the node
+	 * does not advertise one.  Kept separate from the key so the address
+	 * can change without changing identity.
+	 */
+	struct in_addr transport_addr;
+	bool has_transport_addr;
 	time_t last_seen;	/* last keepalive timestamp (local clock) */
 	bool is_group_rep;	/* node is a group representative */
 	bool is_self;		/* this entry describes the local node */
@@ -149,6 +164,11 @@ struct bgp_midr {
 	struct list *group_reps;     /* list of struct prefix (group reps) */
 	midr_global_view_cb cl_callback;
 
+	/* === Local transport address (TLV 1188) + graceful shutdown === */
+	struct in_addr local_transport_addr; /* our reachable locator */
+	bool transport_addr_set;	     /* operator configured one */
+	bool shutdown;			     /* graceful shutdown: stop advertising self */
+
 	/* === TLV sequence numbers === */
 	uint32_t perf_seqno; /* TLV 1186 seqno */
 	uint32_t cap_seqno;  /* TLV 1187 seqno */
@@ -191,6 +211,10 @@ extern void midr_nds_on_node_withdraw(struct bgp *bgp,
 
 /* Refresh the local self-entry after originating the local Node NLRI */
 extern void midr_nds_local_node_update(struct bgp *bgp);
+
+/* Effective locator (real reachable addr, TLV 1188; falls back to node_id) */
+extern void midr_node_get_locator(const struct midr_node_entry *e,
+				  struct prefix *out);
 
 /* Update local capability / group-id and re-originate immediately */
 extern void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps);

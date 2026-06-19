@@ -12,6 +12,7 @@
 #define _FRR_BGP_MIDR_TLV_H
 
 #include <stdint.h>
+#include <netinet/in.h>
 
 struct bgp_ls_attr;
 
@@ -27,5 +28,9 @@ extern void midr_tlv_set_node_cap(struct bgp_ls_attr *ls_attr, uint32_t caps,
 extern void midr_tlv_set_link_perf(struct bgp_ls_attr *ls_attr,
 				   uint32_t delay_us, uint32_t loss_rate,
 				   uint32_t bw_score, uint64_t seqno);
+
+/* TLV 1188: Transport address (node's reachable IP, peering/probe target) */
+extern void midr_tlv_set_transport_addr(struct bgp_ls_attr *ls_attr,
+					struct in_addr addr);
 
 #endif /* _FRR_BGP_MIDR_TLV_H */

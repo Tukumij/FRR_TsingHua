@@ -202,6 +202,106 @@ DEFUN(midr_bootstrap,
 }
 
 /* ------------------------------------------------------------------ */
+/* midr transport-address A.B.C.D   (node's real reachable locator)    */
+/* ------------------------------------------------------------------ */
+
+DEFUN(midr_transport_address,
+      midr_transport_address_cmd,
+      "midr transport-address A.B.C.D",
+      "MIDR configuration\n"
+      "Set the local reachable address others use to peer with / probe us\n"
+      "IPv4 address\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	struct in_addr addr;
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	if (inet_pton(AF_INET, argv[2]->arg, &addr) != 1) {
+		vty_out(vty, "%% Invalid IPv4 address: %s\n", argv[2]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	bgp->midr_info->local_transport_addr = addr;
+	bgp->midr_info->transport_addr_set = true;
+	bgp_ls_originate_bgp_node(bgp); /* re-advertise with TLV 1188 */
+
+	vty_out(vty, "MIDR transport-address set to %s\n", argv[2]->arg);
+	return CMD_SUCCESS;
+}
+
+DEFUN(no_midr_transport_address,
+      no_midr_transport_address_cmd,
+      "no midr transport-address [A.B.C.D]",
+      NO_STR
+      "MIDR configuration\n"
+      "Clear the local reachable address\n"
+      "IPv4 address\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	bgp->midr_info->transport_addr_set = false;
+	bgp->midr_info->local_transport_addr.s_addr = INADDR_ANY;
+	bgp_ls_originate_bgp_node(bgp); /* re-advertise without TLV 1188 */
+
+	vty_out(vty, "MIDR transport-address cleared\n");
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* midr shutdown   (graceful departure: withdraw self + stop keepalive) */
+/* ------------------------------------------------------------------ */
+
+DEFUN(midr_shutdown,
+      midr_shutdown_cmd,
+      "midr shutdown",
+      "MIDR configuration\n"
+      "Gracefully leave MIDR: withdraw our Node NLRI and stop advertising\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	bgp->midr_info->shutdown = true; /* keepalive will stop re-originating */
+	bgp_ls_withdraw_bgp_node(bgp);	 /* tell everyone we are leaving now */
+
+	vty_out(vty, "MIDR: gracefully shut down (Node NLRI withdrawn)\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(no_midr_shutdown,
+      no_midr_shutdown_cmd,
+      "no midr shutdown",
+      NO_STR
+      "MIDR configuration\n"
+      "Rejoin MIDR: resume advertising our Node NLRI\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	bgp->midr_info->shutdown = false;
+	bgp_ls_originate_bgp_node(bgp); /* re-announce ourselves */
+
+	vty_out(vty, "MIDR: resumed (Node NLRI re-originated)\n");
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* show midr nodes                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -243,18 +343,27 @@ DEFUN(show_midr_nodes,
 		return CMD_WARNING;
 	}
 
-	vty_out(vty, "%-18s %-8s %-10s %-8s %s\n",
-		"Router-ID", "ASN", "Group-ID", "Status", "Capabilities");
-	vty_out(vty, "%-18s %-8s %-10s %-8s %s\n",
-		"------------------", "--------", "----------",
-		"--------", "------------");
+	vty_out(vty, "%-18s %-18s %-8s %-10s %-8s %s\n",
+		"Router-ID", "Transport-Addr", "ASN", "Group-ID", "Status",
+		"Capabilities");
+	vty_out(vty, "%-18s %-18s %-8s %-10s %-8s %s\n",
+		"------------------", "------------------", "--------",
+		"----------", "--------", "------------");
 
 	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
 		bool active = entry->is_self ||
 			      (now - entry->last_seen) <= MIDR_NODE_EXPIRE_TIME;
+		char taddr[INET_ADDRSTRLEN];
 
-		vty_out(vty, "%-18pI4 %-8u %-10u %-8s %s\n",
+		if (entry->has_transport_addr)
+			inet_ntop(AF_INET, &entry->transport_addr, taddr,
+				  sizeof(taddr));
+		else
+			snprintf(taddr, sizeof(taddr), "-");
+
+		vty_out(vty, "%-18pI4 %-18s %-8u %-10u %-8s %s\n",
 			&entry->node_id.u.prefix4,
+			taddr,
 			entry->asn,
 			entry->group_id,
 			active ? "active" : "expired",
@@ -308,8 +417,8 @@ DEFUN(show_midr_neighbors,
 		"----------", "------------");
 
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
-		struct midr_node_entry key = {};
 		struct midr_node_entry *ne = NULL;
+		struct midr_node_entry *it;
 
 		/* Only peers carrying the BGP-LS AF are MIDR sessions. */
 		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
@@ -317,14 +426,26 @@ DEFUN(show_midr_neighbors,
 
 		any = true;
 
-		/* Cross-reference the node table by the peer's IPv4 address
-		 * (the node-id key equals the remote bgp_router_id). */
+		/*
+		 * Cross-reference the node table by matching the peer's IPv4
+		 * address against each node's locator (transport addr, or
+		 * router-id when none) — the table is keyed by router-id, but
+		 * we peer by the locator, so a hash lookup by peer address
+		 * would miss.
+		 */
 		if (sockunion_family(&peer->connection->su) == AF_INET) {
-			key.node_id.family = AF_INET;
-			key.node_id.prefixlen = IPV4_MAX_BITLEN;
-			key.node_id.u.prefix4 =
-				peer->connection->su.sin.sin_addr;
-			ne = midr_node_hash_find(nodes, &key);
+			struct in_addr pa = peer->connection->su.sin.sin_addr;
+
+			frr_each (midr_node_hash, nodes, it) {
+				struct prefix loc;
+
+				midr_node_get_locator(it, &loc);
+				if (loc.family == AF_INET &&
+				    IPV4_ADDR_SAME(&loc.u.prefix4, &pa)) {
+					ne = it;
+					break;
+				}
+			}
 		}
 
 		vty_out(vty, "%-18s %-8u %-14s ", peer->host, peer->as,
@@ -454,6 +575,10 @@ void bgp_midr_vty_init(void)
 	install_element(BGP_NODE, &midr_role_bootstrap_cmd);
 	install_element(BGP_NODE, &no_midr_role_bootstrap_cmd);
 	install_element(BGP_NODE, &midr_bootstrap_cmd);
+	install_element(BGP_NODE, &midr_transport_address_cmd);
+	install_element(BGP_NODE, &no_midr_transport_address_cmd);
+	install_element(BGP_NODE, &midr_shutdown_cmd);
+	install_element(BGP_NODE, &no_midr_shutdown_cmd);
 	install_element(BGP_NODE, &midr_help_cmd);
 	install_element(VIEW_NODE, &show_midr_nodes_cmd);
 	install_element(VIEW_NODE, &show_midr_neighbors_cmd);

@@ -258,6 +258,7 @@ enum bgp_ls_attr_tlv {
 	BGP_LS_ATTR_MIDR_GROUP_ID = 1185,	   /* Group ID - MIDR 节点分群标识 */
 	BGP_LS_ATTR_MIDR_LINK_PERF = 1186,	   /* Link Performance - MIDR 链路性能度量 */
 	BGP_LS_ATTR_MIDR_NODE_CAPABILITY = 1187,   /* Node Capability - MIDR 节点能力宣告 */
+	BGP_LS_ATTR_MIDR_TRANSPORT_ADDR = 1188,	   /* Transport Address - MIDR 节点可达地址(建连/探测目标) */
 };
 
 /*
@@ -367,6 +368,7 @@ enum bgp_ls_attr_tlv {
 #define BGP_LS_MIDR_GROUP_ID_SIZE  4  /* group-id: 4 bytes uint32 */
 #define BGP_LS_MIDR_LINK_PERF_SIZE 20 /* delay(4)+loss(4)+bw_score(4)+seqno(8) */
 #define BGP_LS_MIDR_NODE_CAP_SIZE  12 /* caps(4)+seqno(8) */
+#define BGP_LS_MIDR_TRANSPORT_ADDR_SIZE 4 /* transport addr: 4 bytes IPv4 */
 
 /* MIDR capability bits */
 #define MIDR_CAP_SRV6	   (1U << 0)
@@ -426,6 +428,7 @@ enum bgp_ls_attr_tlv {
 #define BGP_LS_ATTR_MIDR_GROUP_ID_BIT		(1ULL << 45)
 #define BGP_LS_ATTR_MIDR_LINK_PERF_BIT		(1ULL << 46)
 #define BGP_LS_ATTR_MIDR_NODE_CAPABILITY_BIT	(1ULL << 47)
+#define BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT	(1ULL << 48)
 
 /*
  * Node Flag Bits (TLV 1024)
@@ -829,6 +832,9 @@ struct bgp_ls_attr {
 	/* MIDR: Node Capability (TLV 1187) */
 	uint32_t midr_node_caps;  /* 能力位图 */
 	uint64_t midr_cap_seqno;  /* 能力序列号 */
+
+	/* MIDR: Transport Address (TLV 1188) — 节点真实可达地址(建连/探测目标) */
+	struct in_addr midr_transport_addr;
 
 	unsigned long refcnt; /* Reference count */
 

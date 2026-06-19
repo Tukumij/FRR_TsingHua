@@ -47,6 +47,7 @@ static void midr_try_connect(struct bgp *bgp,
 			     const struct midr_node_entry *entry)
 {
 	union sockunion su;
+	struct prefix locator;
 	as_t asn = entry->asn;
 	int ret;
 
@@ -56,7 +57,10 @@ static void midr_try_connect(struct bgp *bgp,
 		return;
 	}
 
-	prefix2sockunion(&entry->node_id, &su);
+	/* Peer with the node's real reachable address (TLV 1188), not its
+	 * router-id; router-id is only an identity and may be unroutable. */
+	midr_node_get_locator(entry, &locator);
+	prefix2sockunion(&locator, &su);
 
 	ret = peer_remote_as(bgp, &su, NULL, &asn, AS_EXTERNAL, NULL);
 	if (ret != 0) {
@@ -82,21 +86,24 @@ static void midr_try_disconnect(struct bgp *bgp,
 				const struct midr_node_entry *entry)
 {
 	union sockunion su;
+	struct prefix locator;
 
-	prefix2sockunion(&entry->node_id, &su);
+	midr_node_get_locator(entry, &locator);
+	prefix2sockunion(&locator, &su);
 
 	struct peer *peer = peer_lookup(bgp, &su);
 	if (!peer)
 		return;
 
-	/* Only tear down sessions we created dynamically.
-	 * Statically configured neighbors are left alone. */
-	// 静态配置的不删，只删动态配置的
-	if (CHECK_FLAG(peer->flags, PEER_FLAG_CONFIG_NODE))
-		return;
-
-	zlog_info("midr_ctrl: removing dynamic peer %pFX (node gone)",
-		  &entry->node_id);
+	/*
+	 * Tear down the session unconditionally.  The old PEER_FLAG_CONFIG_NODE
+	 * guard could not distinguish MIDR-created peers from operator-config
+	 * ones (peer_remote_as sets that flag on both), so it never deleted
+	 * anything.  Statically configured neighbors generally key by a link
+	 * address, not the node locator, so peer_lookup() above won't match
+	 * them; if you need static neighbors back, redeploy the config.
+	 */
+	zlog_info("midr_ctrl: removing peer %pFX (node gone)", &entry->node_id);
 	peer_delete(peer);
 }
 

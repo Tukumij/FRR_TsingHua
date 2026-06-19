@@ -69,6 +69,19 @@ static bool midr_prefix_is_self(struct bgp *bgp, const struct prefix *p)
 	       IPV4_ADDR_SAME(&p->u.prefix4, &bgp->router_id);
 }
 
+/*
+ * Effective locator for an entry: the real reachable address used to peer
+ * with / probe / display the node.  Uses the advertised transport address
+ * (TLV 1188) when present, otherwise falls back to node_id (router-id).
+ */
+void midr_node_get_locator(const struct midr_node_entry *e, struct prefix *out)
+{
+	if (e->has_transport_addr)
+		midr_prefix_from_in_addr(out, e->transport_addr);
+	else
+		prefix_copy(out, &e->node_id);
+}
+
 /* ===========================================================================
  * Global view lifecycle
  * =========================================================================*/
@@ -169,6 +182,13 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 		}
 	}
 
+	/* Transport Address (TLV 1188) — locator for peering/probe/display */
+	if (CHECK_FLAG(ls_attr->present_tlvs,
+		       BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT)) {
+		entry->transport_addr = ls_attr->midr_transport_addr;
+		entry->has_transport_addr = true;
+	}
+
 	entry->last_seen = monotime(NULL);
 	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
 
@@ -196,11 +216,19 @@ void midr_nds_on_node_withdraw(struct bgp *bgp, struct bgp_ls_nlri *nlri)
 	entry = midr_node_hash_find(&gv->nodes, &key);
 	if (!entry)
 		return;
-	
-	// 注意下
+
+	/* I-2: tell PM to stop probing this node (uses its locator). */
+	struct prefix locator;
+
+	midr_node_get_locator(entry, &locator);
+	midr_pm_remove_target(bgp, &locator, MIDR_STOP_GRACEFUL_SHUTDOWN);
+
 	midr_ctrl_on_node_remove(bgp, entry);
 	midr_node_hash_del(&gv->nodes, entry);
 	XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
+
+	/* I-3: node membership changed */
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
 }
 
 /*
@@ -230,6 +258,10 @@ void midr_nds_local_node_update(struct bgp *bgp)
 	entry->asn = bgp->as;
 	entry->group_id = bgp->midr_info->local_group_id;
 	entry->capabilities = bgp->midr_info->local_capabilities;
+	if (bgp->midr_info->transport_addr_set) {
+		entry->transport_addr = bgp->midr_info->local_transport_addr;
+		entry->has_transport_addr = true;
+	}
 	entry->last_seen = monotime(NULL);
 	entry->is_self = true;
 }
@@ -272,9 +304,15 @@ static void midr_expire_check_timer(struct event *t)
 		if (entry->is_self)
 			continue;
 		if (now - entry->last_seen > MIDR_NODE_EXPIRE_TIME) {
+			struct prefix locator;
+
 			if (BGP_DEBUG(linkstate, LINKSTATE))
 				zlog_debug("MIDR: node %pFX (group %u) expired",
 					   &entry->node_id, entry->group_id);
+			/* I-2: stop probing the expired node (by its locator). */
+			midr_node_get_locator(entry, &locator);
+			midr_pm_remove_target(bgp, &locator,
+					      MIDR_STOP_KEEPALIVE_TIMEOUT);
 			midr_ctrl_on_node_remove(bgp, entry);
 			midr_node_hash_del(&mi->global_view->nodes, entry);
 			XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
@@ -296,10 +334,28 @@ static void midr_keepalive_timer(struct event *t)
 	struct bgp *bgp = EVENT_ARG(t);
 	struct bgp_midr *mi = bgp->midr_info;
 
-	bgp_ls_originate_bgp_node(bgp);
+	/* While gracefully shut down, do not re-advertise ourselves (otherwise
+	 * the withdraw from `midr shutdown` would be undone every 5s). */
+	if (!mi->shutdown)
+		bgp_ls_originate_bgp_node(bgp);
 
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
+}
+
+/*
+ * Periodic-sync timer: hand the global view to CL for a full re-evaluation
+ * on a fixed cadence (independent of probe/membership events).
+ */
+static void midr_periodic_sync_timer(struct event *t)
+{
+	struct bgp *bgp = EVENT_ARG(t);
+	struct bgp_midr *mi = bgp->midr_info;
+
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_PERIODIC_SYNC);
+
+	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
+			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
 }
 
 /* ===========================================================================
@@ -558,11 +614,16 @@ static void midr_join_start(struct bgp *bgp)
 	}
 
 	/* 3. performance measurement (I-1); the PM stub synthesizes metrics
-	 * and feeds them back via I-5, populating the global view's links. */
+	 * and feeds them back via I-5, populating the global view's links.
+	 * Probe the node's real reachable address (TLV 1188), not router-id. */
 	mi->join_in_progress = true;
-	for (ALL_LIST_ELEMENTS_RO(candidates, node, cand))
-		midr_pm_add_target(bgp, &cand->node_id, MIDR_SRC_BOOTSTRAP,
+	for (ALL_LIST_ELEMENTS_RO(candidates, node, cand)) {
+		struct prefix locator;
+
+		midr_node_get_locator(cand, &locator);
+		midr_pm_add_target(bgp, &locator, MIDR_SRC_BOOTSTRAP,
 				   cand->capabilities);
+	}
 	zlog_info("MIDR JOIN: I-1 probe started for %d candidates",
 		  candidates->count);
 
@@ -686,11 +747,13 @@ void bgp_midr_init(struct bgp *bgp)
 	/* CL registers its global-view callback */
 	midr_cl_init(bgp);
 
-	/* Arm node-table keepalive / expire-check timers */
+	/* Arm node-table keepalive / expire-check + CL periodic-sync timers */
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
 	event_add_timer(bm->master, midr_expire_check_timer, bgp,
 			MIDR_EXPIRE_CHECK_INTERVAL, &mi->t_expire_check);
+	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
+			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
 
 	zlog_info("MIDR: module initialized for instance %s",
 		  bgp->name_pretty);

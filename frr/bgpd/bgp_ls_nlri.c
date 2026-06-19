@@ -2899,6 +2899,15 @@ int bgp_ls_encode_attr(struct stream *s, const struct bgp_ls_attr *attr)
 		stream_putq(s, attr->midr_cap_seqno);
 	}
 
+	/* MIDR: Transport Address (TLV 1188) */
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT)) {
+		if (STREAM_WRITEABLE(s) < BGP_LS_TLV_HDR_SIZE + BGP_LS_MIDR_TRANSPORT_ADDR_SIZE)
+			return -1;
+		stream_putw(s, BGP_LS_ATTR_MIDR_TRANSPORT_ADDR);
+		stream_putw(s, BGP_LS_MIDR_TRANSPORT_ADDR_SIZE);
+		stream_put_in_addr(s, &attr->midr_transport_addr);
+	}
+
 	return stream_get_endp(s) - start_pos;
 }
 
@@ -4515,6 +4524,28 @@ static int parse_midr_node_cap(struct stream *s, uint16_t length, struct bgp_ls_
 }
 
 /*
+ * Parse MIDR Transport Address TLV (TLV 1188)
+ */
+static int parse_midr_transport_addr(struct stream *s, uint16_t length,
+				     struct bgp_ls_attr *attr)
+{
+	if (length != BGP_LS_MIDR_TRANSPORT_ADDR_SIZE) {
+		flog_warn(EC_BGP_UPDATE_RCV,
+			  "BGP-LS: Invalid MIDR Transport Address length (%u)",
+			  length);
+		return -1;
+	}
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT)) {
+		flog_warn(EC_BGP_UPDATE_RCV,
+			  "BGP-LS: duplicate MIDR Transport Address TLV");
+		return -1;
+	}
+	attr->midr_transport_addr.s_addr = stream_get_ipv4(s);
+	SET_FLAG(attr->present_tlvs, BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT);
+	return 0;
+}
+
+/*
  * Parse Link Name TLV (TLV 1098)
  * RFC 9552 Section 5.3.2.7
  */
@@ -5658,6 +5689,11 @@ int bgp_ls_parse_attr(struct stream *s, uint16_t total_length, struct bgp_ls_att
 
 		case BGP_LS_ATTR_MIDR_NODE_CAPABILITY:
 			if (parse_midr_node_cap(s, length, attr) < 0)
+				return -1;
+			break;
+
+		case BGP_LS_ATTR_MIDR_TRANSPORT_ADDR:
+			if (parse_midr_transport_addr(s, length, attr) < 0)
 				return -1;
 			break;
 
