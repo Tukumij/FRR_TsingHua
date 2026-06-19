@@ -188,6 +188,15 @@ struct bgp_midr {
 	uint32_t join_group_id;	      /* group joined (for show midr join) */
 	uint32_t join_members;	      /* members we initiated sessions to */
 	struct event *t_bootstrap;    /* readiness poll -> midr_join_start */
+
+	/* === Control channel (peer-request UDP) — independent of PM ===
+	 * Own socket / port / message format; PM has its own.  See
+	 * bgp_midr_ctrl.{c,h}.
+	 */
+	int ctrl_sock;		   /* UDP socket fd, -1 when closed */
+	struct event *t_ctrl_read; /* read event on ctrl_sock */
+	struct list *ctrl_pending; /* struct midr_ctrl_pending (retransmit) */
+	struct event *t_ctrl_retx; /* PEER_REQUEST retransmit timer */
 };
 
 /* ===========================================================================

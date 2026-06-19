@@ -747,6 +747,9 @@ void bgp_midr_init(struct bgp *bgp)
 	/* CL registers its global-view callback */
 	midr_cl_init(bgp);
 
+	/* Open the peer-request UDP control channel (bidirectional build-up) */
+	midr_ctrl_init(bgp);
+
 	/* Arm node-table keepalive / expire-check + CL periodic-sync timers */
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
@@ -773,6 +776,9 @@ void bgp_midr_finish(struct bgp *bgp)
 	event_cancel(&mi->t_periodic_sync);
 	event_cancel(&mi->t_probe_timeout);
 	event_cancel(&mi->t_bootstrap);
+
+	/* Close the peer-request UDP control channel */
+	midr_ctrl_finish(bgp);
 
 	midr_global_view_free(mi->global_view);
 	if (mi->group_reps)

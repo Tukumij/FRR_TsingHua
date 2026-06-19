@@ -11,9 +11,41 @@
 #define _FRR_BGP_MIDR_CTRL_H
 
 #include <stdint.h>
+#include <netinet/in.h>
 
 struct bgp;
 struct midr_node_entry;
+
+/* ===========================================================================
+ * Peer-request UDP control channel
+ *
+ * A new node, after picking its group, unicasts a PEER_REQUEST to each group
+ * member's transport address; the member then peers back (bidirectional).
+ * This channel is INDEPENDENT of the PM probe channel (own socket / port /
+ * format) so PM's design can change without affecting it.
+ * =========================================================================*/
+
+#define MIDR_CTRL_UDP_PORT    5859 /* control channel only (distinct from PM) */
+#define MIDR_CTRL_MSG_VERSION 1
+
+enum midr_ctrl_msg_type {
+	MIDR_CTRL_PEER_REQUEST = 1, /* "please peer back with me" */
+};
+
+/* Wire format, fixed 20 bytes, network byte order. */
+struct midr_ctrl_msg {
+	uint8_t version;
+	uint8_t type;
+	uint16_t reserved;
+	struct in_addr requester_rid;	    /* router-id (identity) */
+	struct in_addr requester_transport; /* reachable locator to peer back */
+	uint32_t requester_asn;
+	uint32_t target_group;		    /* group the requester joined */
+};
+
+/* Open / close the control-channel UDP socket (called from bgp_midr_init/finish). */
+extern void midr_ctrl_init(struct bgp *bgp);
+extern void midr_ctrl_finish(struct bgp *bgp);
 
 /*
  * Called by bgp_midr.c (NDS) after a node entry is inserted or updated.

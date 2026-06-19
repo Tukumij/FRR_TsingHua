@@ -200,7 +200,8 @@ graph LR
 
 - 引导节点 g1a 经 BGP-LS 泛洪学到**全部 9 个节点**（group 1/2/3 各 3 个，自身带 Bootstrap 能力）；
 - 新节点 newnode **开机自动入网**：连引导节点 → 拿到 9 个节点列表 → 随机落到某个群
-  （多次运行分别落到 group 2 / group 3，验证随机选群）→ 向该群 3 个成员发起 BGP 会话；
+  （多次运行分别落到 group 1/2/3，验证随机选群）→ 向该群 3 个成员发起 BGP 会话，
+  并经 UDP 控制通道通知成员**反向建连**，双向会话最终 **Established**（见下）；
 - 全程 bgpd **无崩溃**。
 
 **附带的工程修复**：定位并修复了 FRR fork 里 **4 处 `struct zapi_route`（约 50KB）栈分配**
@@ -209,12 +210,25 @@ graph LR
 就会从浅事件栈进去 memset 大结构而 SIGSEGV；全部改成 `static`（单线程事件循环无重入）。
 这是对整个项目都有益的根因修复。
 
-**骨架现状与限制（均为预期，非缺陷）**：
+**双向建连已打通（原"会话停在 Active"限制已解决）**：
 
-- 性能测量、分群、粗筛、标记拓扑、Gossip 均为最简 stub 占位；
-- join 后向群成员发起的会话停在 Active 状态（成员侧未配动态邻居接受、且多跳成员的
-  router-id 暂无 IP 可达路由）——本实验展示的是「发起建连」的框架，完整建连留待后续
-  （Gossip / 双向 peering）；
+之前向群成员发起的会话停在 Active，根因有二：①成员 peering 地址回退到不可达的 router-id；
+②成员未配置接受新节点入连。现已解决：
+
+- **可达的 locator**：每个节点配 loopback `10.99.0.X/32` + `midr transport-address 10.99.0.X`
+  （X = router-id 末段），经 `redistribute connected` 全网可达，peering 改用此地址而非 router-id；
+- **反向建连（双向 peering）**：新增**控制层独立 UDP 通道**（`bgp_midr_ctrl.c`，端口 5859，
+  与 PM 解耦）。新节点选群后对每个群成员单播 `PEER_REQUEST`（携带本机 rid / transport-addr /
+  ASN / 目标群号），成员按「目标群号 == 本机群」过滤后**反向 `peer_remote_as` 回连**，两端
+  互配 → 多跳 eBGP 会话建立。`midr_try_connect` 内聚「locator 去重 → 配 peer →
+  设 update-source=loopback → 发 PEER_REQUEST」，去重终止 A↔B 通知回环；UDP 丢包做有限重传。
+- **关键坑**：多跳 loopback 对等必须把 BGP 的 update-source 设为本机 loopback，否则 SYN
+  以出接口地址为源、对端邻居不匹配而拒绝，会话卡 Active。
+
+**仍为 stub / 待办（预期，非缺陷）**：
+
+- 性能测量、分群、粗筛、标记拓扑、Gossip(notify bootstrap) 均为最简 stub 占位；
+- UDP 控制消息**暂无鉴权**，研究骨架可接受，后续加校验 / 认证（TODO）；
 - `midr` 系列命令执行即生效，但暂未实现 config-write 回调，故不回显在 `show running-config`。
 
 ---
