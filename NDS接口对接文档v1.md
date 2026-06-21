@@ -92,4 +92,4 @@ CL 通过 I-3 推送获取；其他需要拓扑的模块（如 Phase 4 路径计
 |---|---|
 | `midr_nds_should_notify_cl()` 触发条件 | PM/CL 队友 |
 | E-1 中 Link NLRI 描述符由哪方构建 | PM/CL 队 |
-|                                        |            |
+| **BGP-LS 传播范围契约**：连通拓扑内，是否保证每个 MIDR 节点最终都能收到其它任意节点的 Node NLRI（TLV 1185/1187/1188）？答 YES → 视图天然完整，无需周期发现；答 NO（按 scope 洪泛）→ 需对 Node NLRI 放宽或在代表层做跨群对账 | 洪泛控制模块（④）队友 |

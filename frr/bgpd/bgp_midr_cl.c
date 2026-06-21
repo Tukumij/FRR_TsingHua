@@ -100,6 +100,14 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 		zlog_debug("MIDR CL: PERIODIC_SYNC — periodic evaluate (stub)");
 		break;
 	case MIDR_TRIGGER_NODE_CHANGE:
+		/*
+		 * Fired when the global view's membership changes: a node was
+		 * discovered (midr_nds_on_node_discovered), withdrawn, expired,
+		 * or had its group/capability change.  Real clustering decides
+		 * here whether OUR own group should change and, if so, hands an
+		 * I-7 decision back via midr_nds_on_cluster_decision() (which
+		 * re-originates us through midr_propagate_self).  Stub for now.
+		 */
 		zlog_debug("MIDR CL: NODE_CHANGE — update evaluation (stub)");
 		break;
 	}

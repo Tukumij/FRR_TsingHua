@@ -28,9 +28,11 @@
 #define MIDR_NODE_EXPIRE_TIME	   15  /* mark gone after this long */
 #define MIDR_EXPIRE_CHECK_INTERVAL  5  /* scan period for expired nodes */
 #define MIDR_PERIODIC_SYNC_INTERVAL 30 /* CL periodic re-evaluation */
+#define MIDR_PM_PROBE_INTERVAL	    10 /* periodic PM probe of connected nodes */
 
 /* Forward declarations */
 struct bgp;
+struct peer;
 struct bgp_ls_nlri;
 struct bgp_ls_attr;
 
@@ -178,6 +180,7 @@ struct bgp_midr {
 	struct event *t_probe_timeout; /* PM probe timeout */
 	struct event *t_keepalive;     /* re-originate self Node NLRI */
 	struct event *t_expire_check;  /* scan for expired nodes */
+	struct event *t_pm_probe;      /* periodic PM probe of connected nodes */
 
 	/* === New-node join (bootstrap) === */
 	union sockunion bootstrap_su; /* bootstrap node address */
@@ -229,6 +232,25 @@ extern void midr_node_get_locator(const struct midr_node_entry *e,
 extern void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps);
 extern void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid);
 
+/*
+ * Single entry point for advertising/withdrawing our own Node NLRI to the
+ * fabric.  Centralises the shutdown guard and debug logging that were
+ * previously scattered across every bgp_ls_originate_bgp_node() call site.
+ * The reason only drives logging (and future differentiation); it does not
+ * change semantics, except LEAVE -> withdraw and everything else -> originate.
+ */
+enum midr_origin_reason {
+	MIDR_ORIGIN_INIT,
+	MIDR_ORIGIN_KEEPALIVE,
+	MIDR_ORIGIN_GROUP_UPDATE,
+	MIDR_ORIGIN_CAP_UPDATE,
+	MIDR_ORIGIN_TRANSPORT_UPDATE,
+	MIDR_ORIGIN_REJOIN,	/* re-advertise after `no midr shutdown` */
+	MIDR_ORIGIN_LEAVE,	/* withdraw (graceful shutdown / leave) */
+	/* reserved for the future node-failure-forwarding module */
+};
+extern void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason);
+
 /* ===========================================================================
  * Internal interfaces
  * =========================================================================*/
@@ -244,6 +266,11 @@ extern void midr_nds_on_link_update(struct bgp *bgp,
 /* I-3: NDS -> CL, hand the global view to the clustering module */
 extern void midr_nds_notify_cl(struct bgp *bgp,
 			       enum midr_trigger_type trigger);
+
+/* Find the Established BGP peer whose router-id matches node_id; NULL if none.
+ * Shared by E-1 (Link NLRI origination) and the periodic PM probe. */
+extern struct peer *midr_node_established_peer(struct bgp *bgp,
+					      const struct prefix *node_id);
 
 /* I-7: CL -> NDS, apply a clustering decision */
 extern void midr_nds_on_cluster_decision(

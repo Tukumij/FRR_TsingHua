@@ -227,7 +227,7 @@ DEFUN(midr_transport_address,
 
 	bgp->midr_info->local_transport_addr = addr;
 	bgp->midr_info->transport_addr_set = true;
-	bgp_ls_originate_bgp_node(bgp); /* re-advertise with TLV 1188 */
+	midr_propagate_self(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* +TLV 1188 */
 
 	vty_out(vty, "MIDR transport-address set to %s\n", argv[2]->arg);
 	return CMD_SUCCESS;
@@ -250,7 +250,7 @@ DEFUN(no_midr_transport_address,
 
 	bgp->midr_info->transport_addr_set = false;
 	bgp->midr_info->local_transport_addr.s_addr = INADDR_ANY;
-	bgp_ls_originate_bgp_node(bgp); /* re-advertise without TLV 1188 */
+	midr_propagate_self(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* -TLV 1188 */
 
 	vty_out(vty, "MIDR transport-address cleared\n");
 	return CMD_SUCCESS;
@@ -274,7 +274,7 @@ DEFUN(midr_shutdown,
 	}
 
 	bgp->midr_info->shutdown = true; /* keepalive will stop re-originating */
-	bgp_ls_withdraw_bgp_node(bgp);	 /* tell everyone we are leaving now */
+	midr_propagate_self(bgp, MIDR_ORIGIN_LEAVE); /* withdraw: we are leaving */
 
 	vty_out(vty, "MIDR: gracefully shut down (Node NLRI withdrawn)\n");
 	return CMD_SUCCESS;
@@ -295,7 +295,7 @@ DEFUN(no_midr_shutdown,
 	}
 
 	bgp->midr_info->shutdown = false;
-	bgp_ls_originate_bgp_node(bgp); /* re-announce ourselves */
+	midr_propagate_self(bgp, MIDR_ORIGIN_REJOIN); /* re-announce ourselves */
 
 	vty_out(vty, "MIDR: resumed (Node NLRI re-originated)\n");
 	return CMD_SUCCESS;

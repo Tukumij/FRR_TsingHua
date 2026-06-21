@@ -104,6 +104,7 @@ clab deploy -t containerlab/topo.clab.yaml
 
 - `show-midr-neighbors.md` —— 新增 `show midr neighbors` 命令，选用方案 A（列所有激活了 BGP-LS 的 peer）。
 - `midr-help-command.md` —— 新增 `midr help [plain]` 命令（命令一览），用单词 token 而非 `-h`，默认彩色、`plain` 走纯文本。
+- `midr-periodic-discovery.md` —— 现阶段不引入周期性节点发现：现有 keepalive(自通告)+BGP-LS 传递转发已刷新可达视图，群外可见性是传播范围契约/代表层(待 CL)问题，不是定时器问题。
 
 ## ⛔ 提交红线
 

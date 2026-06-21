@@ -58,4 +58,10 @@ extern int midr_pm_add_target(struct bgp *bgp, const struct prefix *node_id,
 extern int midr_pm_remove_target(struct bgp *bgp, const struct prefix *node_id,
 				 enum midr_stop_reason reason);
 
+/* Module lifecycle: arm/cancel the periodic probe-of-connected-nodes timer
+ * (the time-sequence diagram's `loop [持续探测]`).  Called from
+ * bgp_midr_init() / bgp_midr_finish(). */
+extern void midr_pm_init(struct bgp *bgp);
+extern void midr_pm_finish(struct bgp *bgp);
+
 #endif /* _FRR_BGP_MIDR_PM_H */

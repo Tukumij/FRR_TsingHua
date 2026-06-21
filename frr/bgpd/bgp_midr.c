@@ -139,6 +139,80 @@ midr_global_view_find_link(struct midr_global_view *gv,
  * =========================================================================*/
 
 /*
+ * Coarse pre-filter for a freshly discovered remote node: decide whether it is
+ * even worth probing.  Skeleton accepts every non-self node; real policy (path
+ * crosses a tier-1 node, capability match, cross-group dedup, ...) lands later.
+ * Note: this only gates whether we PROBE — the connect decision is separate.
+ */
+static bool midr_discovery_filter(struct bgp *bgp, struct midr_node_entry *entry)
+{
+	(void)bgp;
+	if (entry->is_self)
+		return false;
+	/* TODO: real coarse-filter rules. */
+	return true;
+}
+
+/*
+ * Receive-side reaction for a node we just learned about via the BGP-LS flood
+ * (the mirror image of the bootstrap join orchestration, but for a single
+ * incoming node):
+ *
+ *   1. coarse filter  -> is it worth probing at all?
+ *   2. I-1 PM probe   -> measure the link to its locator (TLV 1188)
+ *   3. read back the metrics
+ *   4. decide to peer -> metrics + its group-id vs ours
+ *   5. connect        -> midr_ctrl_on_node_update()
+ *   6. I-3 notify CL  -> let clustering re-evaluate (incl. our own group-id)
+ *
+ * Runs synchronously: the PM stub feeds its (synthetic) result straight back
+ * through I-5 into the global view, so the link metrics are already present
+ * right after midr_pm_add_target() returns.  When real (asynchronous) PM
+ * lands, steps 3-6 move into an I-5 continuation.
+ */
+static void midr_nds_on_node_discovered(struct bgp *bgp,
+					struct midr_node_entry *entry)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+	struct midr_link_entry *link;
+	struct prefix locator;
+	bool peer = false;
+
+	/* 1. coarse filter */
+	if (!midr_discovery_filter(bgp, entry))
+		return;
+
+	/* 2. I-1: probe the real reachable address, not the (unroutable) RID. */
+	midr_node_get_locator(entry, &locator);
+	midr_pm_add_target(bgp, &locator, MIDR_SRC_GOSSIP, entry->capabilities);
+
+	/* 3. read back the measurement the PM stub just pushed via I-5. */
+	link = midr_global_view_find_link(mi->global_view, &locator);
+
+	/*
+	 * 4. decide whether to peer.  Skeleton policy: only auto-peer nodes in
+	 * our own group (a natural throttle so a newcomer is not dialled by every
+	 * cross-group node).  Real metric thresholds + cross-group rules land
+	 * with PM/CL; cross-group peering stays a clustering decision.
+	 */
+	if (link && link->status == MIDR_LINK_UP && entry->group_id != 0 &&
+	    entry->group_id == mi->local_group_id)
+		peer = true;
+
+	if (BGP_DEBUG(linkstate, LINKSTATE))
+		zlog_debug("MIDR discovery: node %pFX group %u (local %u) -> %s",
+			   &entry->node_id, entry->group_id, mi->local_group_id,
+			   peer ? "peer" : "view-only");
+
+	/* 5. connect if decided (midr_ctrl_on_node_update applies its own policy). */
+	if (peer)
+		midr_ctrl_on_node_update(bgp, entry);
+
+	/* 6. I-3: let CL re-evaluate, including whether OUR group should change. */
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+}
+
+/*
  * Update or insert a node entry from a received Node NLRI.
  * Called from bgp_nlri_parse_ls() for UPDATE messages (receive entry point).
  这是AI自己写的函数
@@ -149,6 +223,8 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 	struct midr_global_view *gv;
 	struct midr_node_entry key = {};
 	struct midr_node_entry *entry;
+	bool is_new = false;
+	bool changed = false;
 
 	if (!bgp || !bgp->midr_info || !nlri || !ls_attr)
 		return;
@@ -162,6 +238,7 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
 		entry->node_id = key.node_id;
 		midr_node_hash_add(&gv->nodes, entry);
+		is_new = true;
 	}
 
 	/* ASN from Node Descriptor (TLV 512) if present */
@@ -170,13 +247,18 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 		entry->asn = nlri->nlri_data.node.local_node.asn;
 
 	/* Group ID (TLV 1185) */
-	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MIDR_GROUP_ID_BIT))
+	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MIDR_GROUP_ID_BIT)) {
+		if (entry->group_id != ls_attr->midr_group_id)
+			changed = true;
 		entry->group_id = ls_attr->midr_group_id;
+	}
 
 	/* Node Capability (TLV 1187) — only accept newer seqno */
 	if (CHECK_FLAG(ls_attr->present_tlvs,
 		       BGP_LS_ATTR_MIDR_NODE_CAPABILITY_BIT)) {
 		if (ls_attr->midr_cap_seqno > entry->cap_seqno) {
+			if (entry->capabilities != ls_attr->midr_node_caps)
+				changed = true;
 			entry->capabilities = ls_attr->midr_node_caps;
 			entry->cap_seqno = ls_attr->midr_cap_seqno;
 		}
@@ -193,10 +275,17 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
 
 	/*
-	 * Auto-peering hook (bgp_midr_ctrl).  Disabled by default — enabling
-	 * this makes the control layer establish eBGP sessions automatically.
+	 * Receive-side reaction.  A keepalive refresh of an already-known node
+	 * (neither new nor changed) only bumps last_seen above and is ignored
+	 * here, so the reaction chain is not re-run every 5s.  Our own NLRI
+	 * (looped back) is skipped too.
 	 */
-	/* midr_ctrl_on_node_update(bgp, entry); */
+	if (!entry->is_self) {
+		if (is_new)
+			midr_nds_on_node_discovered(bgp, entry);
+		else if (changed)
+			midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+	}
 }
 
 /* Remove a node entry on a Node NLRI WITHDRAW. */
@@ -272,7 +361,7 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 		return;
 
 	bgp->midr_info->local_capabilities = new_caps;
-	bgp_ls_originate_bgp_node(bgp);
+	midr_propagate_self(bgp, MIDR_ORIGIN_CAP_UPDATE);
 }
 
 void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
@@ -281,7 +370,60 @@ void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 		return;
 
 	bgp->midr_info->local_group_id = new_gid;
-	bgp_ls_originate_bgp_node(bgp);
+	midr_propagate_self(bgp, MIDR_ORIGIN_GROUP_UPDATE);
+}
+
+static const char *midr_origin_reason_str(enum midr_origin_reason reason)
+{
+	switch (reason) {
+	case MIDR_ORIGIN_INIT:
+		return "init";
+	case MIDR_ORIGIN_KEEPALIVE:
+		return "keepalive";
+	case MIDR_ORIGIN_GROUP_UPDATE:
+		return "group-update";
+	case MIDR_ORIGIN_CAP_UPDATE:
+		return "cap-update";
+	case MIDR_ORIGIN_TRANSPORT_UPDATE:
+		return "transport-update";
+	case MIDR_ORIGIN_REJOIN:
+		return "rejoin";
+	case MIDR_ORIGIN_LEAVE:
+		return "leave";
+	}
+	return "unknown";
+}
+
+/*
+ * Advertise (or, for LEAVE, withdraw) our own Node NLRI.  The single MIDR
+ * egress point: every self-origination flows through here so the shutdown
+ * guard and logging live in one place.  A withdraw is always honoured; a
+ * re-origination is suppressed while gracefully shut down (otherwise a later
+ * cap/group/transport change would silently undo a `midr shutdown`).
+ */
+void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
+{
+	struct bgp_midr *mi;
+
+	if (!bgp || !bgp->midr_info)
+		return;
+	mi = bgp->midr_info;
+
+	if (reason == MIDR_ORIGIN_LEAVE) {
+		bgp_ls_withdraw_bgp_node(bgp);
+	} else {
+		if (mi->shutdown) {
+			if (BGP_DEBUG(linkstate, LINKSTATE))
+				zlog_debug("MIDR: propagate-self (%s) suppressed while shut down",
+					   midr_origin_reason_str(reason));
+			return;
+		}
+		bgp_ls_originate_bgp_node(bgp);
+	}
+
+	if (BGP_DEBUG(linkstate, LINKSTATE))
+		zlog_debug("MIDR: propagate-self reason=%s",
+			   midr_origin_reason_str(reason));
 }
 
 /* ===========================================================================
@@ -334,10 +476,9 @@ static void midr_keepalive_timer(struct event *t)
 	struct bgp *bgp = EVENT_ARG(t);
 	struct bgp_midr *mi = bgp->midr_info;
 
-	/* While gracefully shut down, do not re-advertise ourselves (otherwise
-	 * the withdraw from `midr shutdown` would be undone every 5s). */
-	if (!mi->shutdown)
-		bgp_ls_originate_bgp_node(bgp);
+	/* The shutdown guard lives in midr_propagate_self() now, so a graceful
+	 * `midr shutdown` is not undone by this 5s refresh. */
+	midr_propagate_self(bgp, MIDR_ORIGIN_KEEPALIVE);
 
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
@@ -371,11 +512,11 @@ static void midr_periodic_sync_timer(struct event *t)
  * loss_rate (double 0.0-1.0) is scaled to micro-units (×10^6) for the
  * uint32_t wire field, matching RFC 7471 millionths-of-loss convention.
  */
-static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link)
+struct peer *midr_node_established_peer(struct bgp *bgp,
+				       const struct prefix *node_id)
 {
-	struct peer *peer = NULL;
+	struct peer *peer;
 	struct listnode *node;
-	struct bgp_ls_attr *ls_attr;
 
 	/* Locate the BGP peer by its advertised router-id (TLV 516). */
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
@@ -383,11 +524,19 @@ static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link
 			continue;
 		if (peer->connection->status != Established)
 			continue;
-		if (peer->remote_id.s_addr == link->remote_node_id.u.prefix4.s_addr)
-			break;
-		peer = NULL;
+		if (peer->remote_id.s_addr == node_id->u.prefix4.s_addr)
+			return peer;
 	}
 
+	return NULL;
+}
+
+static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link)
+{
+	struct peer *peer;
+	struct bgp_ls_attr *ls_attr;
+
+	peer = midr_node_established_peer(bgp, &link->remote_node_id);
 	if (!peer) {
 		if (BGP_DEBUG(linkstate, LINKSTATE))
 			zlog_debug(
@@ -477,7 +626,7 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 	bgp->midr_info->local_group_id = new_group_id;
 
 	/* Re-originate the local Node NLRI carrying the new TLV 1185 */
-	bgp_ls_originate_bgp_node(bgp);
+	midr_propagate_self(bgp, MIDR_ORIGIN_GROUP_UPDATE);
 
 	if (BGP_DEBUG(linkstate, LINKSTATE))
 		zlog_debug("MIDR: group-id %u -> %u re-originated", old_group_id,
@@ -750,6 +899,9 @@ void bgp_midr_init(struct bgp *bgp)
 	/* Open the peer-request UDP control channel (bidirectional build-up) */
 	midr_ctrl_init(bgp);
 
+	/* PM arms its periodic probe-of-connected-nodes timer (I-1 loop) */
+	midr_pm_init(bgp);
+
 	/* Arm node-table keepalive / expire-check + CL periodic-sync timers */
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
@@ -776,6 +928,9 @@ void bgp_midr_finish(struct bgp *bgp)
 	event_cancel(&mi->t_periodic_sync);
 	event_cancel(&mi->t_probe_timeout);
 	event_cancel(&mi->t_bootstrap);
+
+	/* Stop PM periodic probe timer */
+	midr_pm_finish(bgp);
 
 	/* Close the peer-request UDP control channel */
 	midr_ctrl_finish(bgp);
