@@ -551,6 +551,18 @@ int bgp_ls_attr_cmp(const struct bgp_ls_attr *attr1, const struct bgp_ls_attr *a
 			return numcmp(attr1->midr_group_id, attr2->midr_group_id);
 	}
 
+	/* MIDR Transport Address (TLV 1188) — must be part of attribute
+	 * identity.  Otherwise two Node NLRIs from different nodes that differ
+	 * only in transport address compare equal, get interned to the same
+	 * struct attr (keeping a single transport) and are packed into one
+	 * UPDATE, corrupting the per-node locator across the fabric. */
+	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT)) {
+		ret = IPV4_ADDR_CMP(&attr1->midr_transport_addr,
+				    &attr2->midr_transport_addr);
+		if (ret != 0)
+			return ret;
+	}
+
 	/* MIDR Link Performance */
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_MIDR_LINK_PERF_BIT)) {
 		if (attr1->midr_delay_us != attr2->midr_delay_us)
@@ -1544,6 +1556,8 @@ unsigned int bgp_ls_attr_hash_key(const struct bgp_ls_attr *attr)
 
 	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MIDR_GROUP_ID_BIT))
 		key = jhash_1word(attr->midr_group_id, key);
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT))
+		key = jhash_1word(attr->midr_transport_addr.s_addr, key);
 	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MIDR_LINK_PERF_BIT))
 		key = jhash_2words(attr->midr_delay_us, attr->midr_loss_rate, key);
 	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MIDR_NODE_CAPABILITY_BIT))
