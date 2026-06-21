@@ -169,6 +169,51 @@ DEFUN(no_midr_role_bootstrap,
 }
 
 /* ------------------------------------------------------------------ */
+/* midr role group-rep / no midr role group-rep                        */
+/* ------------------------------------------------------------------ */
+
+DEFUN(midr_role_group_rep,
+      midr_role_group_rep_cmd,
+      "midr role group-rep",
+      "MIDR configuration\n"
+      "Set the local MIDR role\n"
+      "Act as a group representative\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities |
+					     MIDR_CAP_GROUP_REP);
+	vty_out(vty, "MIDR role group-rep set\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN(no_midr_role_group_rep,
+      no_midr_role_group_rep_cmd,
+      "no midr role group-rep",
+      NO_STR
+      "MIDR configuration\n"
+      "Set the local MIDR role\n"
+      "Act as a group representative\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities &
+					     ~MIDR_CAP_GROUP_REP);
+	vty_out(vty, "MIDR role group-rep cleared\n");
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* midr bootstrap <IP> remote-as <ASN>  (command O, run on a new node) */
 /* ------------------------------------------------------------------ */
 
@@ -317,7 +362,9 @@ static const char *midr_caps_str(uint32_t caps, char *buf, size_t len)
 	if (caps & MIDR_CAP_ROUTING)
 		strlcat(buf, "Routing ", len);
 	if (caps & MIDR_CAP_BOOTSTRAP)
-		strlcat(buf, "Bootstrap", len);
+		strlcat(buf, "Bootstrap ", len);
+	if (caps & MIDR_CAP_GROUP_REP)
+		strlcat(buf, "GroupRep", len);
 	return buf;
 }
 
@@ -574,6 +621,8 @@ void bgp_midr_vty_init(void)
 	install_element(BGP_NODE, &no_midr_neighbor_cmd);
 	install_element(BGP_NODE, &midr_role_bootstrap_cmd);
 	install_element(BGP_NODE, &no_midr_role_bootstrap_cmd);
+	install_element(BGP_NODE, &midr_role_group_rep_cmd);
+	install_element(BGP_NODE, &no_midr_role_group_rep_cmd);
 	install_element(BGP_NODE, &midr_bootstrap_cmd);
 	install_element(BGP_NODE, &midr_transport_address_cmd);
 	install_element(BGP_NODE, &no_midr_transport_address_cmd);

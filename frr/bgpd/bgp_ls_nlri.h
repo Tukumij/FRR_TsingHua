@@ -374,6 +374,7 @@ enum bgp_ls_attr_tlv {
 #define MIDR_CAP_SRV6	   (1U << 0)
 #define MIDR_CAP_ROUTING   (1U << 1)
 #define MIDR_CAP_BOOTSTRAP (1U << 2) /* 引导节点 */
+#define MIDR_CAP_GROUP_REP (1U << 3) /* 群代表 */
 
 /*
  * Bit positions for attribute presence bitmasks
