@@ -44,7 +44,7 @@ int midr_pm_add_target(struct bgp *bgp, const struct prefix *node_id,
 
 	midr_pm_fake_metrics(&m);
 
-	zlog_debug("MIDR PM I-1: probe %pFX src=%d caps=0x%x -> rtt=%uus (stub metrics)",
+	MIDR_LOG("MIDR PM I-1: probe %pFX src=%d caps=0x%x -> rtt=%uus (stub metrics)",
 		   node_id, source, capabilities, m.rtt_us);
 
 	/* I-5: push the (synthetic) short-term + long-term link state to NDS. */
@@ -59,7 +59,7 @@ int midr_pm_remove_target(struct bgp *bgp, const struct prefix *node_id,
 	if (!bgp || !bgp->midr_info || !node_id)
 		return -1;
 
-	zlog_debug("MIDR PM I-2: remove probe target %pFX reason=%d (stub)",
+	MIDR_LOG("MIDR PM I-2: remove probe target %pFX reason=%d (stub)",
 		   node_id, reason);
 	return 0;
 }
@@ -90,7 +90,7 @@ static void midr_pm_probe_timer(struct event *t)
 
 		midr_pm_fake_metrics(&m);
 
-		zlog_debug("MIDR PM loop: probe %pFX -> rtt=%uus (stub metrics)",
+		MIDR_LOG("MIDR PM loop: probe %pFX -> rtt=%uus (stub metrics)",
 			   &entry->node_id, m.rtt_us);
 
 		/* I-5: report short-term + long-term link state to NDS. */

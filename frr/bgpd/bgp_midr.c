@@ -200,7 +200,7 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
 	    entry->group_id == mi->local_group_id)
 		peer = true;
 
-	if (BGP_DEBUG(linkstate, LINKSTATE))
+	if (BGP_DEBUG(midr, MIDR))
 		zlog_debug("MIDR discovery: node %pFX group %u (local %u) -> %s",
 			   &entry->node_id, entry->group_id, mi->local_group_id,
 			   peer ? "peer" : "view-only");
@@ -414,7 +414,7 @@ void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 		bgp_ls_withdraw_bgp_node(bgp);
 	} else {
 		if (mi->shutdown) {
-			if (BGP_DEBUG(linkstate, LINKSTATE))
+			if (BGP_DEBUG(midr, MIDR))
 				zlog_debug("MIDR: propagate-self (%s) suppressed while shut down",
 					   midr_origin_reason_str(reason));
 			return;
@@ -422,7 +422,7 @@ void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 		bgp_ls_originate_bgp_node(bgp);
 	}
 
-	if (BGP_DEBUG(linkstate, LINKSTATE))
+	if (BGP_DEBUG(midr, MIDR))
 		zlog_debug("MIDR: propagate-self reason=%s",
 			   midr_origin_reason_str(reason));
 }
@@ -449,7 +449,7 @@ static void midr_expire_check_timer(struct event *t)
 		if (now - entry->last_seen > MIDR_NODE_EXPIRE_TIME) {
 			struct prefix locator;
 
-			if (BGP_DEBUG(linkstate, LINKSTATE))
+			if (BGP_DEBUG(midr, MIDR))
 				zlog_debug("MIDR: node %pFX (group %u) expired",
 					   &entry->node_id, entry->group_id);
 			/* I-2: stop probing the expired node (by its locator). */
@@ -539,7 +539,7 @@ static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link
 
 	peer = midr_node_established_peer(bgp, &link->remote_node_id);
 	if (!peer) {
-		if (BGP_DEBUG(linkstate, LINKSTATE))
+		if (BGP_DEBUG(midr, MIDR))
 			zlog_debug(
 				"MIDR E-1: no established peer for node %pFX, skipping",
 				&link->remote_node_id);
@@ -556,7 +556,7 @@ static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link
 	bgp_ls_originate_bgp_link(bgp, peer, ls_attr);
 	bgp_ls_attr_free(ls_attr);
 
-	if (BGP_DEBUG(linkstate, LINKSTATE))
+	if (BGP_DEBUG(midr, MIDR))
 		zlog_debug(
 			"MIDR E-1: exported TLV 1186 for link to %pFX (rtt=%uus loss=%.4f bw=%u seqno=%u)",
 			&link->remote_node_id, link->short_term.rtt_us,
@@ -629,7 +629,7 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 	/* Re-originate the local Node NLRI carrying the new TLV 1185 */
 	midr_propagate_self(bgp, MIDR_ORIGIN_GROUP_UPDATE);
 
-	if (BGP_DEBUG(linkstate, LINKSTATE))
+	if (BGP_DEBUG(midr, MIDR))
 		zlog_debug("MIDR: group-id %u -> %u re-originated", old_group_id,
 			   new_group_id);
 }
@@ -647,7 +647,7 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 	switch (decision->decision_type) {
 	case MIDR_DECISION_RECOMMEND:
 		/* TODO: request member list + probe via PM (I-1) */
-		zlog_debug("MIDR I-7: RECOMMEND rep %pFX (stub)",
+		MIDR_LOG("MIDR I-7: RECOMMEND rep %pFX (stub)",
 			   &decision->recommended_rep);
 		break;
 	case MIDR_DECISION_JOIN:
@@ -657,7 +657,7 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		break;
 	case MIDR_DECISION_LEAVE:
 		/* TODO: withdraw group-id, stop related probes (I-2) */
-		zlog_debug("MIDR I-7: LEAVE group %u (stub)",
+		MIDR_LOG("MIDR I-7: LEAVE group %u (stub)",
 			   decision->old_group_id);
 		break;
 	case MIDR_DECISION_SPLIT:
@@ -814,7 +814,7 @@ void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 
 	/* Ask the bootstrap for its representative directory over UDP. */
 	midr_ctrl_send_rep_request(bgp, su->sin.sin_addr);
-	zlog_info("MIDR JOIN: sent REP_LIST_REQ to bootstrap %pSU (UDP discovery)",
+	MIDR_FLOW_LOG("MIDR JOIN: sent REP_LIST_REQ to bootstrap %pSU (UDP discovery)",
 		  su);
 }
 
@@ -829,7 +829,7 @@ void midr_join_on_rep_list(struct bgp *bgp)
 	mi = bgp->midr_info;
 
 	if (!mi->rep_dir || list_isempty(mi->rep_dir)) {
-		zlog_info("MIDR JOIN: rep list empty, aborting join");
+		MIDR_FLOW_LOG("MIDR JOIN: rep list empty, aborting join");
 		return;
 	}
 
@@ -847,7 +847,7 @@ void midr_join_on_rep_list(struct bgp *bgp)
 	/* Group selection (skeleton: take the first representative's group;
 	 * real CL-based "select best rep" lands later). */
 	chosen = listgetdata(listhead(mi->rep_dir));
-	zlog_info("MIDR JOIN: selected group %u via rep %pI4 (of %d reps)",
+	MIDR_FLOW_LOG("MIDR JOIN: selected group %u via rep %pI4 (of %d reps)",
 		  chosen->group_id, &chosen->rep_transport, mi->rep_dir->count);
 
 	midr_originate_group_update(bgp, chosen->group_id, mi->local_group_id);
@@ -899,7 +899,7 @@ void bgp_midr_init(struct bgp *bgp)
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
 			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
 
-	zlog_info("MIDR: module initialized for instance %s",
+	MIDR_LOG("MIDR: module initialized for instance %s",
 		  bgp->name_pretty);
 }
 
@@ -932,6 +932,6 @@ void bgp_midr_finish(struct bgp *bgp)
 	XFREE(MTYPE_BGP_MIDR, mi);
 	bgp->midr_info = NULL;
 
-	zlog_info("MIDR: module terminated for instance %s",
+	MIDR_LOG("MIDR: module terminated for instance %s",
 		  bgp->name_pretty);
 }

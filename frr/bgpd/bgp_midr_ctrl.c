@@ -164,7 +164,7 @@ void midr_ctrl_send_rep_request(struct bgp *bgp,
 		return;
 	midr_ctrl_enqueue_request(bgp, bootstrap_transport,
 				  MIDR_CTRL_REP_LIST_REQ, 0);
-	zlog_info("midr_ctrl: sent REP_LIST_REQ to %pI4", &bootstrap_transport);
+	MIDR_FLOW_LOG("midr_ctrl: sent REP_LIST_REQ to %pI4", &bootstrap_transport);
 }
 
 /* New node -> representative: request the group's member list (table A). */
@@ -175,7 +175,7 @@ void midr_ctrl_send_member_request(struct bgp *bgp, struct in_addr rep_transport
 		return;
 	midr_ctrl_enqueue_request(bgp, rep_transport, MIDR_CTRL_MEMBER_LIST_REQ,
 				  group_id);
-	zlog_info("midr_ctrl: sent MEMBER_LIST_REQ to %pI4 (group %u)",
+	MIDR_FLOW_LOG("midr_ctrl: sent MEMBER_LIST_REQ to %pI4 (group %u)",
 		  &rep_transport, group_id);
 }
 
@@ -208,7 +208,7 @@ static void midr_ctrl_send_peer_request(struct bgp *bgp,
 
 	midr_ctrl_enqueue_request(bgp, locator.u.prefix4,
 				  MIDR_CTRL_PEER_REQUEST, mi->local_group_id);
-	zlog_info("midr_ctrl: sent PEER_REQUEST to %pI4 (group %u)",
+	MIDR_FLOW_LOG("midr_ctrl: sent PEER_REQUEST to %pI4 (group %u)",
 		  &locator.u.prefix4, mi->local_group_id);
 }
 
@@ -239,7 +239,7 @@ static void midr_ctrl_retx_timer(struct event *t)
 			}
 		}
 		if (--p->retries_left <= 0) {
-			zlog_info("midr_ctrl: giving up request type %u retransmit to %pI4",
+			MIDR_FLOW_LOG("midr_ctrl: giving up request type %u retransmit to %pI4",
 				  p->type, &p->target_transport);
 			list_delete_node(mi->ctrl_pending, node);
 			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
@@ -294,7 +294,7 @@ static void midr_ctrl_send_rep_list(struct bgp_midr *mi, struct in_addr dst)
 		zlog_warn("midr_ctrl: REP_LIST_RESP sendto %pI4 failed: %s",
 			  &dst, safe_strerror(errno));
 	else
-		zlog_info("midr_ctrl: sent REP_LIST_RESP (%u reps) to %pI4",
+		MIDR_FLOW_LOG("midr_ctrl: sent REP_LIST_RESP (%u reps) to %pI4",
 			  count, &dst);
 }
 
@@ -360,7 +360,7 @@ static void midr_ctrl_send_member_list(struct bgp *bgp, struct in_addr dst,
 		zlog_warn("midr_ctrl: MEMBER_LIST_RESP sendto %pI4 failed: %s",
 			  &dst, safe_strerror(errno));
 	else
-		zlog_info("midr_ctrl: sent MEMBER_LIST_RESP (%u members) for group %u to %pI4",
+		MIDR_FLOW_LOG("midr_ctrl: sent MEMBER_LIST_RESP (%u members) for group %u to %pI4",
 			  count, group_id, &dst);
 }
 
@@ -390,7 +390,7 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 				 (as_t)ntohl(items[i].rep_asn));
 
 	midr_ctrl_drop_pending(mi, MIDR_CTRL_REP_LIST_REQ);
-	zlog_info("midr_ctrl: REP_LIST_RESP with %u reps — starting join", count);
+	MIDR_FLOW_LOG("midr_ctrl: REP_LIST_RESP with %u reps — starting join", count);
 	midr_join_on_rep_list(bgp);
 }
 
@@ -436,7 +436,7 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 	mi->join_members = connected;
 	mi->join_in_progress = false;
 	midr_ctrl_drop_pending(mi, MIDR_CTRL_MEMBER_LIST_REQ);
-	zlog_info("midr_ctrl: MEMBER_LIST_RESP — connecting %u members of group %u",
+	MIDR_FLOW_LOG("midr_ctrl: MEMBER_LIST_RESP — connecting %u members of group %u",
 		  connected, mi->join_group_id);
 }
 
@@ -478,7 +478,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 		 * group; unrelated nodes ignore it (this is what makes the
 		 * unavoidable broadcast harmless and the connect targeted). */
 		if (target_group == 0 || target_group != mi->local_group_id) {
-			zlog_debug("midr_ctrl: ignoring PEER_REQUEST from %pI4 (target group %u, ours %u)",
+			MIDR_LOG("midr_ctrl: ignoring PEER_REQUEST from %pI4 (target group %u, ours %u)",
 				   &msg.requester_rid, target_group,
 				   mi->local_group_id);
 			return;
@@ -494,7 +494,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 		req.transport_addr = msg.requester_transport;
 		req.has_transport_addr = true;
 
-		zlog_info("midr_ctrl: PEER_REQUEST from rid %pI4 transport %pI4 AS %u group %u — peering back",
+		MIDR_FLOW_LOG("midr_ctrl: PEER_REQUEST from rid %pI4 transport %pI4 AS %u group %u — peering back",
 			  &msg.requester_rid, &msg.requester_transport,
 			  (unsigned int)req.asn, target_group);
 
@@ -505,7 +505,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 		if (n < (ssize_t)sizeof(msg))
 			return;
 		memcpy(&msg, buf, sizeof(msg));
-		zlog_info("midr_ctrl: REP_LIST_REQ from %pI4 — replying with rep directory",
+		MIDR_FLOW_LOG("midr_ctrl: REP_LIST_REQ from %pI4 — replying with rep directory",
 			  &msg.requester_transport);
 		midr_ctrl_send_rep_list(mi, msg.requester_transport);
 		break;
@@ -520,12 +520,12 @@ static void midr_ctrl_udp_recv(struct event *t)
 		/* Only a representative of this group answers. */
 		if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP) ||
 		    group != mi->local_group_id) {
-			zlog_debug("midr_ctrl: ignoring MEMBER_LIST_REQ for group %u (caps 0x%x our-group %u)",
+			MIDR_LOG("midr_ctrl: ignoring MEMBER_LIST_REQ for group %u (caps 0x%x our-group %u)",
 				   group, mi->local_capabilities,
 				   mi->local_group_id);
 			return;
 		}
-		zlog_info("midr_ctrl: MEMBER_LIST_REQ for group %u from %pI4 — replying",
+		MIDR_FLOW_LOG("midr_ctrl: MEMBER_LIST_REQ for group %u from %pI4 — replying",
 			  group, &msg.requester_transport);
 		midr_ctrl_send_member_list(bgp, msg.requester_transport, group);
 		break;
@@ -575,7 +575,7 @@ void midr_ctrl_init(struct bgp *bgp)
 	event_add_read(bm->master, midr_ctrl_udp_recv, bgp, sock,
 		       &mi->t_ctrl_read);
 
-	zlog_info("midr_ctrl: peer-request UDP channel on :%u",
+	MIDR_LOG("midr_ctrl: peer-request UDP channel on :%u",
 		  MIDR_CTRL_UDP_PORT);
 }
 
@@ -641,7 +641,7 @@ static void midr_try_connect(struct bgp *bgp,
 		return;
 	}
 
-	zlog_info("midr_ctrl: peering initiated with %pFX AS %u",
+	MIDR_FLOW_LOG("midr_ctrl: peering initiated with %pFX AS %u",
 		  &entry->node_id, asn);
 
 	/* MIDR peers may not be directly connected — allow multi-hop eBGP. */
@@ -698,7 +698,7 @@ static void midr_try_disconnect(struct bgp *bgp,
 	 * address, not the node locator, so peer_lookup() above won't match
 	 * them; if you need static neighbors back, redeploy the config.
 	 */
-	zlog_info("midr_ctrl: removing peer %pFX (node gone)", &entry->node_id);
+	MIDR_LOG("midr_ctrl: removing peer %pFX (node gone)", &entry->node_id);
 	peer_delete(peer);
 }
 
@@ -722,7 +722,7 @@ void midr_mark_topology(struct bgp *bgp, const struct midr_node_entry *entry)
 	(void)bgp;
 	/* Stub: record a qualifying connection into the topology graph.
 	 * Real topology-graph bookkeeping lands in a later phase. */
-	zlog_debug("midr_ctrl: mark topology connection to %pFX (group %u) (stub)",
+	MIDR_LOG("midr_ctrl: mark topology connection to %pFX (group %u) (stub)",
 		   &entry->node_id, entry->group_id);
 }
 

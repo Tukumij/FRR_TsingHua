@@ -60,7 +60,7 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 
 	switch (trigger) {
 	case MIDR_TRIGGER_REP_PROBE_DONE:
-		zlog_debug("MIDR CL: REP_PROBE_DONE — select best rep (stub)");
+		MIDR_LOG("MIDR CL: REP_PROBE_DONE — select best rep (stub)");
 		break;
 	case MIDR_TRIGGER_MEMBER_PROBE_DONE: {
 		uint32_t groups[MIDR_CL_MAX_GROUPS];
@@ -69,7 +69,7 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 
 		/* Only act as part of an in-progress new-node join. */
 		if (!mi || !mi->join_in_progress) {
-			zlog_debug("MIDR CL: MEMBER_PROBE_DONE — no join in progress (stub)");
+			MIDR_LOG("MIDR CL: MEMBER_PROBE_DONE — no join in progress (stub)");
 			break;
 		}
 
@@ -80,13 +80,13 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 			/* Skeleton: pick a random known group to join. */
 			d.decision_type = MIDR_DECISION_JOIN;
 			d.new_group_id = groups[frr_weak_random() % ng];
-			zlog_info("MIDR CL: MEMBER_PROBE_DONE — randomly joining group %u (of %u known)",
+			MIDR_LOG("MIDR CL: MEMBER_PROBE_DONE — randomly joining group %u (of %u known)",
 				  d.new_group_id, ng);
 		} else {
 			/* No known group: create a fresh one. */
 			d.decision_type = MIDR_DECISION_CREATE;
 			d.new_group_id = bgp->as;
-			zlog_info("MIDR CL: MEMBER_PROBE_DONE — no known group, creating group %u",
+			MIDR_LOG("MIDR CL: MEMBER_PROBE_DONE — no known group, creating group %u",
 				  d.new_group_id);
 		}
 
@@ -94,10 +94,10 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 		break;
 	}
 	case MIDR_TRIGGER_CAPABILITY_UPDATE:
-		zlog_debug("MIDR CL: CAPABILITY_UPDATE — re-evaluate (stub)");
+		MIDR_LOG("MIDR CL: CAPABILITY_UPDATE — re-evaluate (stub)");
 		break;
 	case MIDR_TRIGGER_PERIODIC_SYNC:
-		zlog_debug("MIDR CL: PERIODIC_SYNC — periodic evaluate (stub)");
+		MIDR_LOG("MIDR CL: PERIODIC_SYNC — periodic evaluate (stub)");
 		break;
 	case MIDR_TRIGGER_NODE_CHANGE:
 		/*
@@ -108,7 +108,7 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 		 * I-7 decision back via midr_nds_on_cluster_decision() (which
 		 * re-originates us through midr_propagate_self).  Stub for now.
 		 */
-		zlog_debug("MIDR CL: NODE_CHANGE — update evaluation (stub)");
+		MIDR_LOG("MIDR CL: NODE_CHANGE — update evaluation (stub)");
 		break;
 	}
 }

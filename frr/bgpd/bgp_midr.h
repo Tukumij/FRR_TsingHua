@@ -22,6 +22,27 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls_nlri.h"
+#include "bgpd/bgp_debug.h"
+
+/*
+ * MIDR debug logging helpers, gated by `debug bgp midr [discovery]`.
+ *   MIDR_FLOW_LOG — hierarchical-discovery + peering flow (REP_LIST/MEMBER_LIST
+ *                   /select/connect); shown on either the general switch or the
+ *                   dedicated discovery channel.
+ *   MIDR_LOG      — general MIDR (node table, filtered requests, stubs); shown
+ *                   only on the general switch.
+ * Both expand zlog_debug, so callers must include "log.h" (all MIDR .c do).
+ */
+#define MIDR_FLOW_LOG(...)                                                      \
+	do {                                                                   \
+		if (BGP_DEBUG_MIDR_FLOW)                                        \
+			zlog_debug(__VA_ARGS__);                               \
+	} while (0)
+#define MIDR_LOG(...)                                                           \
+	do {                                                                   \
+		if (BGP_DEBUG(midr, MIDR))                                      \
+			zlog_debug(__VA_ARGS__);                               \
+	} while (0)
 
 /* Timer intervals (seconds) */
 #define MIDR_KEEPALIVE_INTERVAL	    5  /* re-originate self Node NLRI */
