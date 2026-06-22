@@ -114,6 +114,18 @@ struct midr_global_view {
 	struct hash *groups;		  /* group_id -> list of prefix * */
 };
 
+/*
+ * A group-representative directory entry.  Two roles share this structure:
+ *   - on a bootstrap node: the statically-configured directory (`midr rep
+ *     group ...`) served in REP_LIST_RESP;
+ *   - on a joining node: the directory learned from the bootstrap's response.
+ */
+struct midr_rep_entry {
+	uint32_t group_id;
+	struct in_addr rep_transport; /* rep's reachable address (UDP + peering) */
+	as_t rep_asn;
+};
+
 /* §2.5 I-3 trigger event types */
 enum midr_trigger_type {
 	MIDR_TRIGGER_REP_PROBE_DONE = 1,    /* rep probe finished */
@@ -163,7 +175,7 @@ struct bgp_midr {
 	/* === CL === */
 	uint32_t local_group_id;     /* local group-id (TLV 1185) */
 	uint32_t local_capabilities; /* local capability bitmap (TLV 1187) */
-	struct list *group_reps;     /* list of struct prefix (group reps) */
+	struct list *rep_dir;	     /* list of struct midr_rep_entry (rep directory) */
 	midr_global_view_cb cl_callback;
 
 	/* === Local transport address (TLV 1188) + graceful shutdown === */
@@ -182,15 +194,13 @@ struct bgp_midr {
 	struct event *t_expire_check;  /* scan for expired nodes */
 	struct event *t_pm_probe;      /* periodic PM probe of connected nodes */
 
-	/* === New-node join (bootstrap) === */
+	/* === New-node join (bootstrap, UDP hierarchical discovery) === */
 	union sockunion bootstrap_su; /* bootstrap node address */
 	as_t bootstrap_asn;	      /* bootstrap node ASN */
 	bool bootstrap_set;	      /* a bootstrap node is configured */
-	bool join_in_progress;	      /* guard: one JOIN decision per join run */
-	int join_retries;	      /* bootstrap readiness poll counter */
+	bool join_in_progress;	      /* guard: join runs from REQ to member list */
 	uint32_t join_group_id;	      /* group joined (for show midr join) */
 	uint32_t join_members;	      /* members we initiated sessions to */
-	struct event *t_bootstrap;    /* readiness poll -> midr_join_start */
 
 	/* === Control channel (peer-request UDP) — independent of PM ===
 	 * Own socket / port / message format; PM has its own.  See
@@ -285,10 +295,35 @@ extern void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
  * =========================================================================*/
 
 /*
- * Command O: point this node at a bootstrap node, establish a BGP-LS session
- * to it, and (once the node-list dump is in) auto-run the join orchestration.
+ * Command O: point this node at a bootstrap node and kick off hierarchical
+ * discovery — send a REP_LIST_REQ over the UDP control channel (NO BGP-LS to
+ * the bootstrap, so no full-table dump).  The rest is response-driven.
  */
 extern void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 				    as_t asn);
+
+/*
+ * Stage 1: the bootstrap's REP_LIST_RESP has been parsed into mi->rep_dir.
+ * Probe the reps (I-1), pick a group, then query that group's representative
+ * for its member list (MEMBER_LIST_REQ).  Called from the ctrl recv path.
+ */
+extern void midr_join_on_rep_list(struct bgp *bgp);
+
+/*
+ * Collect borrowed pointers to every non-self node in `group_id` into `out`
+ * (a caller-owned list).  Single source of truth for "table A"; today derived
+ * from the BGP-LS global view, swappable here if propagation scoping changes.
+ */
+extern void midr_group_members(struct bgp *bgp, uint32_t group_id,
+			       struct list *out);
+
+/* Group-representative directory (bootstrap config + learned). */
+extern void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
+			     struct in_addr rep_transport, as_t rep_asn);
+extern bool midr_rep_dir_del(struct bgp *bgp, uint32_t group_id,
+			     struct in_addr rep_transport);
+extern void midr_rep_dir_clear(struct bgp *bgp);
+extern struct midr_rep_entry *midr_rep_dir_find_group(struct bgp *bgp,
+						      uint32_t group_id);
 
 #endif /* _FRR_BGP_MIDR_H */

@@ -214,6 +214,76 @@ DEFUN(no_midr_role_group_rep,
 }
 
 /* ------------------------------------------------------------------ */
+/* midr rep group <GID> transport <IP> remote-as <ASN>                 */
+/* (bootstrap-side static representative directory)                     */
+/* ------------------------------------------------------------------ */
+
+DEFUN(midr_rep,
+      midr_rep_cmd,
+      "midr rep group (1-4294967295) transport A.B.C.D remote-as (1-4294967295)",
+      "MIDR configuration\n"
+      "Register a group representative (bootstrap directory)\n"
+      "Group\n"
+      "Group ID value\n"
+      "Representative transport address\n"
+      "Representative IPv4 address\n"
+      "Remote AS\n"
+      "AS number\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	uint32_t gid = (uint32_t)atol(argv[3]->arg);
+	struct in_addr rep_transport;
+	as_t asn = (as_t)atol(argv[7]->arg);
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+	if (inet_pton(AF_INET, argv[5]->arg, &rep_transport) != 1) {
+		vty_out(vty, "%% Invalid transport address: %s\n", argv[5]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	midr_rep_dir_add(bgp, gid, rep_transport, asn);
+	vty_out(vty, "MIDR rep for group %u at %s AS %u added\n", gid,
+		argv[5]->arg, asn);
+	return CMD_SUCCESS;
+}
+
+DEFUN(no_midr_rep,
+      no_midr_rep_cmd,
+      "no midr rep group (1-4294967295) transport A.B.C.D",
+      NO_STR
+      "MIDR configuration\n"
+      "Register a group representative (bootstrap directory)\n"
+      "Group\n"
+      "Group ID value\n"
+      "Representative transport address\n"
+      "Representative IPv4 address\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	uint32_t gid = (uint32_t)atol(argv[4]->arg);
+	struct in_addr rep_transport;
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+	if (inet_pton(AF_INET, argv[6]->arg, &rep_transport) != 1) {
+		vty_out(vty, "%% Invalid transport address: %s\n", argv[6]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	if (!midr_rep_dir_del(bgp, gid, rep_transport)) {
+		vty_out(vty, "%% No such rep (group %u, %s)\n", gid,
+			argv[6]->arg);
+		return CMD_WARNING;
+	}
+	vty_out(vty, "MIDR rep for group %u at %s removed\n", gid, argv[6]->arg);
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* midr bootstrap <IP> remote-as <ASN>  (command O, run on a new node) */
 /* ------------------------------------------------------------------ */
 
@@ -623,6 +693,8 @@ void bgp_midr_vty_init(void)
 	install_element(BGP_NODE, &no_midr_role_bootstrap_cmd);
 	install_element(BGP_NODE, &midr_role_group_rep_cmd);
 	install_element(BGP_NODE, &no_midr_role_group_rep_cmd);
+	install_element(BGP_NODE, &midr_rep_cmd);
+	install_element(BGP_NODE, &no_midr_rep_cmd);
 	install_element(BGP_NODE, &midr_bootstrap_cmd);
 	install_element(BGP_NODE, &midr_transport_address_cmd);
 	install_element(BGP_NODE, &no_midr_transport_address_cmd);

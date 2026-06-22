@@ -32,17 +32,23 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_CTRL_PENDING, "MIDR ctrl pending peer-request");
 #define MIDR_CTRL_RETX_INTERVAL 3 /* seconds */
 #define MIDR_CTRL_RETX_MAX	5 /* attempts before giving up */
 
-/* A pending peer-request to retransmit until its session reaches Established. */
+/* A pending request to retransmit (keyed by destination + type). */
 struct midr_ctrl_pending {
-	struct in_addr target_transport; /* resend destination + session key */
+	struct in_addr target_transport; /* resend destination */
+	uint8_t type;			 /* request type being retransmitted */
+	uint32_t target_group;		 /* group field carried in the request */
 	int retries_left;
 };
 
 static void midr_try_connect(struct bgp *bgp,
 			     const struct midr_node_entry *entry);
-static void midr_ctrl_sendto(struct bgp_midr *mi, struct in_addr dst);
+static void midr_ctrl_send_req(struct bgp_midr *mi, struct in_addr dst,
+			       uint8_t type, uint32_t target_group);
+static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
+				      uint8_t type, uint32_t target_group);
 static void midr_ctrl_send_peer_request(struct bgp *bgp,
 					const struct midr_node_entry *entry);
+static void midr_ctrl_drop_pending(struct bgp_midr *mi, uint8_t type);
 static void midr_ctrl_retx_timer(struct event *t);
 static void midr_ctrl_udp_recv(struct event *t);
 
@@ -85,8 +91,10 @@ static bool midr_policy_should_peer(struct bgp *bgp,
 /* Peer-request UDP control channel                                     */
 /* ------------------------------------------------------------------ */
 
-/* Low-level send: build a PEER_REQUEST carrying our identity and unicast it. */
-static void midr_ctrl_sendto(struct bgp_midr *mi, struct in_addr dst)
+/* Low-level send: build a request frame (PEER_REQUEST / REP_LIST_REQ /
+ * MEMBER_LIST_REQ) carrying our identity and unicast it. */
+static void midr_ctrl_send_req(struct bgp_midr *mi, struct in_addr dst,
+			       uint8_t type, uint32_t target_group)
 {
 	struct bgp *bgp = mi->bgp;
 	struct midr_ctrl_msg msg = {};
@@ -96,11 +104,11 @@ static void midr_ctrl_sendto(struct bgp_midr *mi, struct in_addr dst)
 		return;
 
 	msg.version = MIDR_CTRL_MSG_VERSION;
-	msg.type = MIDR_CTRL_PEER_REQUEST;
+	msg.type = type;
 	msg.requester_rid = bgp->router_id;
 	msg.requester_transport = mi->local_transport_addr;
 	msg.requester_asn = htonl(bgp->as);
-	msg.target_group = htonl(mi->local_group_id);
+	msg.target_group = htonl(target_group);
 
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(MIDR_CTRL_UDP_PORT);
@@ -108,8 +116,80 @@ static void midr_ctrl_sendto(struct bgp_midr *mi, struct in_addr dst)
 
 	if (sendto(mi->ctrl_sock, &msg, sizeof(msg), 0, (struct sockaddr *)&sa,
 		   sizeof(sa)) < 0)
-		zlog_warn("midr_ctrl: PEER_REQUEST sendto %pI4 failed: %s", &dst,
-			  safe_strerror(errno));
+		zlog_warn("midr_ctrl: request type %u sendto %pI4 failed: %s",
+			  type, &dst, safe_strerror(errno));
+}
+
+/* Send a request once and enqueue (or refresh) a retransmit keyed by (dst,type). */
+static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
+				      uint8_t type, uint32_t target_group)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+	struct listnode *node;
+	struct midr_ctrl_pending *p;
+
+	if (!mi->transport_addr_set) {
+		zlog_warn("midr_ctrl: local transport-address unset; cannot send request type %u",
+			  type);
+		return;
+	}
+
+	midr_ctrl_send_req(mi, dst, type, target_group);
+
+	for (ALL_LIST_ELEMENTS_RO(mi->ctrl_pending, node, p))
+		if (p->target_transport.s_addr == dst.s_addr &&
+		    p->type == type) {
+			p->target_group = target_group;
+			p->retries_left = MIDR_CTRL_RETX_MAX;
+			return;
+		}
+
+	p = XCALLOC(MTYPE_MIDR_CTRL_PENDING, sizeof(*p));
+	p->target_transport = dst;
+	p->type = type;
+	p->target_group = target_group;
+	p->retries_left = MIDR_CTRL_RETX_MAX;
+	listnode_add(mi->ctrl_pending, p);
+
+	if (!mi->t_ctrl_retx)
+		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
+				MIDR_CTRL_RETX_INTERVAL, &mi->t_ctrl_retx);
+}
+
+/* New node -> bootstrap: request the representative directory. */
+void midr_ctrl_send_rep_request(struct bgp *bgp,
+				struct in_addr bootstrap_transport)
+{
+	if (!bgp || !bgp->midr_info)
+		return;
+	midr_ctrl_enqueue_request(bgp, bootstrap_transport,
+				  MIDR_CTRL_REP_LIST_REQ, 0);
+	zlog_info("midr_ctrl: sent REP_LIST_REQ to %pI4", &bootstrap_transport);
+}
+
+/* New node -> representative: request the group's member list (table A). */
+void midr_ctrl_send_member_request(struct bgp *bgp, struct in_addr rep_transport,
+				   uint32_t group_id)
+{
+	if (!bgp || !bgp->midr_info)
+		return;
+	midr_ctrl_enqueue_request(bgp, rep_transport, MIDR_CTRL_MEMBER_LIST_REQ,
+				  group_id);
+	zlog_info("midr_ctrl: sent MEMBER_LIST_REQ to %pI4 (group %u)",
+		  &rep_transport, group_id);
+}
+
+/* Drop all pending retransmits of a given request type (response arrived). */
+static void midr_ctrl_drop_pending(struct bgp_midr *mi, uint8_t type)
+{
+	struct listnode *node, *nnode;
+	struct midr_ctrl_pending *p;
+
+	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p))
+		if (p->type == type) {
+			list_delete_node(mi->ctrl_pending, node);
+			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
+		}
 }
 
 /*
@@ -121,41 +201,23 @@ static void midr_ctrl_send_peer_request(struct bgp *bgp,
 {
 	struct bgp_midr *mi = bgp->midr_info;
 	struct prefix locator;
-	struct listnode *node;
-	struct midr_ctrl_pending *p;
-
-	if (!mi->transport_addr_set) {
-		zlog_warn("midr_ctrl: local transport-address unset; cannot notify %pFX",
-			  &entry->node_id);
-		return;
-	}
 
 	midr_node_get_locator(entry, &locator);
 	if (locator.family != AF_INET)
 		return;
 
-	midr_ctrl_sendto(mi, locator.u.prefix4);
+	midr_ctrl_enqueue_request(bgp, locator.u.prefix4,
+				  MIDR_CTRL_PEER_REQUEST, mi->local_group_id);
 	zlog_info("midr_ctrl: sent PEER_REQUEST to %pI4 (group %u)",
 		  &locator.u.prefix4, mi->local_group_id);
-
-	/* Enqueue (or refresh) a retransmit entry for this target. */
-	for (ALL_LIST_ELEMENTS_RO(mi->ctrl_pending, node, p))
-		if (p->target_transport.s_addr == locator.u.prefix4.s_addr) {
-			p->retries_left = MIDR_CTRL_RETX_MAX;
-			return;
-		}
-
-	p = XCALLOC(MTYPE_MIDR_CTRL_PENDING, sizeof(*p));
-	p->target_transport = locator.u.prefix4;
-	p->retries_left = MIDR_CTRL_RETX_MAX;
-	listnode_add(mi->ctrl_pending, p);
-
-	if (!mi->t_ctrl_retx)
-		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
-				MIDR_CTRL_RETX_INTERVAL, &mi->t_ctrl_retx);
 }
 
-/* Resend pending PEER_REQUESTs; drop ones whose session is up or exhausted. */
+/*
+ * Resend pending requests.  PEER_REQUEST terminates when its reverse session
+ * reaches Established; the list requests terminate when their response arrives
+ * (removed via midr_ctrl_drop_pending in the recv path).  All give up after
+ * MIDR_CTRL_RETX_MAX attempts.
+ */
 static void midr_ctrl_retx_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
@@ -164,24 +226,27 @@ static void midr_ctrl_retx_timer(struct event *t)
 	struct midr_ctrl_pending *p;
 
 	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p)) {
-		union sockunion su;
-		struct peer *peer;
+		if (p->type == MIDR_CTRL_PEER_REQUEST) {
+			union sockunion su;
+			struct peer *peer;
 
-		midr_su_from_in_addr(&su, p->target_transport);
-		peer = peer_lookup(bgp, &su);
-		if (peer && peer->connection->status == Established) {
-			list_delete_node(mi->ctrl_pending, node);
-			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
-			continue;
+			midr_su_from_in_addr(&su, p->target_transport);
+			peer = peer_lookup(bgp, &su);
+			if (peer && peer->connection->status == Established) {
+				list_delete_node(mi->ctrl_pending, node);
+				XFREE(MTYPE_MIDR_CTRL_PENDING, p);
+				continue;
+			}
 		}
 		if (--p->retries_left <= 0) {
-			zlog_info("midr_ctrl: giving up PEER_REQUEST retransmit to %pI4",
-				  &p->target_transport);
+			zlog_info("midr_ctrl: giving up request type %u retransmit to %pI4",
+				  p->type, &p->target_transport);
 			list_delete_node(mi->ctrl_pending, node);
 			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
 			continue;
 		}
-		midr_ctrl_sendto(mi, p->target_transport);
+		midr_ctrl_send_req(mi, p->target_transport, p->type,
+				   p->target_group);
 	}
 
 	if (!list_isempty(mi->ctrl_pending))
@@ -189,11 +254,199 @@ static void midr_ctrl_retx_timer(struct event *t)
 				MIDR_CTRL_RETX_INTERVAL, &mi->t_ctrl_retx);
 }
 
-/* Read one PEER_REQUEST datagram and peer back with the requester. */
+/* Bootstrap: build and unicast a REP_LIST_RESP from mi->rep_dir. */
+static void midr_ctrl_send_rep_list(struct bgp_midr *mi, struct in_addr dst)
+{
+	uint8_t buf[sizeof(struct midr_ctrl_list_hdr) +
+		    MIDR_CTRL_LIST_MAX * sizeof(struct midr_ctrl_rep_item)];
+	struct midr_ctrl_list_hdr *hdr = (struct midr_ctrl_list_hdr *)buf;
+	struct midr_ctrl_rep_item *items =
+		(struct midr_ctrl_rep_item *)(buf + sizeof(*hdr));
+	struct sockaddr_in sa = {};
+	struct listnode *node;
+	struct midr_rep_entry *r;
+	uint16_t count = 0;
+	size_t len;
+
+	if (mi->ctrl_sock < 0)
+		return;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, node, r)) {
+		if (count >= MIDR_CTRL_LIST_MAX)
+			break;
+		items[count].group_id = htonl(r->group_id);
+		items[count].rep_transport = r->rep_transport;
+		items[count].rep_asn = htonl((uint32_t)r->rep_asn);
+		count++;
+	}
+
+	hdr->version = MIDR_CTRL_MSG_VERSION;
+	hdr->type = MIDR_CTRL_REP_LIST_RESP;
+	hdr->count = htons(count);
+	len = sizeof(*hdr) + (size_t)count * sizeof(struct midr_ctrl_rep_item);
+
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(MIDR_CTRL_UDP_PORT);
+	sa.sin_addr = dst;
+
+	if (sendto(mi->ctrl_sock, buf, len, 0, (struct sockaddr *)&sa,
+		   sizeof(sa)) < 0)
+		zlog_warn("midr_ctrl: REP_LIST_RESP sendto %pI4 failed: %s",
+			  &dst, safe_strerror(errno));
+	else
+		zlog_info("midr_ctrl: sent REP_LIST_RESP (%u reps) to %pI4",
+			  count, &dst);
+}
+
+/* Representative: build and unicast a MEMBER_LIST_RESP for `group_id` (table A,
+ * with ourselves included so the joining node always peers with the rep). */
+static void midr_ctrl_send_member_list(struct bgp *bgp, struct in_addr dst,
+				       uint32_t group_id)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+	uint8_t buf[sizeof(struct midr_ctrl_list_hdr) +
+		    MIDR_CTRL_LIST_MAX * sizeof(struct midr_ctrl_member_item)];
+	struct midr_ctrl_list_hdr *hdr = (struct midr_ctrl_list_hdr *)buf;
+	struct midr_ctrl_member_item *items =
+		(struct midr_ctrl_member_item *)(buf + sizeof(*hdr));
+	struct sockaddr_in sa = {};
+	struct list *members;
+	struct listnode *node;
+	struct midr_node_entry *entry;
+	uint16_t count = 0;
+	size_t len;
+
+	if (mi->ctrl_sock < 0)
+		return;
+
+	/* Ourselves (the representative) first. */
+	if (mi->transport_addr_set && count < MIDR_CTRL_LIST_MAX) {
+		items[count].rid = bgp->router_id;
+		items[count].transport = mi->local_transport_addr;
+		items[count].asn = htonl(bgp->as);
+		items[count].group_id = htonl(group_id);
+		count++;
+	}
+
+	members = list_new();
+	midr_group_members(bgp, group_id, members);
+	for (ALL_LIST_ELEMENTS_RO(members, node, entry)) {
+		struct prefix locator;
+
+		if (count >= MIDR_CTRL_LIST_MAX)
+			break;
+		midr_node_get_locator(entry, &locator);
+		if (locator.family != AF_INET)
+			continue;
+		items[count].rid = entry->node_id.u.prefix4;
+		items[count].transport = locator.u.prefix4;
+		items[count].asn = htonl(entry->asn);
+		items[count].group_id = htonl(group_id);
+		count++;
+	}
+	list_delete(&members);
+
+	hdr->version = MIDR_CTRL_MSG_VERSION;
+	hdr->type = MIDR_CTRL_MEMBER_LIST_RESP;
+	hdr->count = htons(count);
+	len = sizeof(*hdr) + (size_t)count * sizeof(struct midr_ctrl_member_item);
+
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(MIDR_CTRL_UDP_PORT);
+	sa.sin_addr = dst;
+
+	if (sendto(mi->ctrl_sock, buf, len, 0, (struct sockaddr *)&sa,
+		   sizeof(sa)) < 0)
+		zlog_warn("midr_ctrl: MEMBER_LIST_RESP sendto %pI4 failed: %s",
+			  &dst, safe_strerror(errno));
+	else
+		zlog_info("midr_ctrl: sent MEMBER_LIST_RESP (%u members) for group %u to %pI4",
+			  count, group_id, &dst);
+}
+
+/* New node: store the bootstrap's rep directory, then run join stage 1. */
+static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
+				    ssize_t n)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+	const struct midr_ctrl_list_hdr *hdr =
+		(const struct midr_ctrl_list_hdr *)buf;
+	const struct midr_ctrl_rep_item *items;
+	uint16_t count, i;
+
+	if (n < (ssize_t)sizeof(*hdr))
+		return;
+	count = ntohs(hdr->count);
+	if (count > MIDR_CTRL_LIST_MAX)
+		count = MIDR_CTRL_LIST_MAX;
+	if (n < (ssize_t)(sizeof(*hdr) + (size_t)count * sizeof(*items)))
+		return;
+	items = (const struct midr_ctrl_rep_item *)(buf + sizeof(*hdr));
+
+	midr_rep_dir_clear(bgp);
+	for (i = 0; i < count; i++)
+		midr_rep_dir_add(bgp, ntohl(items[i].group_id),
+				 items[i].rep_transport,
+				 (as_t)ntohl(items[i].rep_asn));
+
+	midr_ctrl_drop_pending(mi, MIDR_CTRL_REP_LIST_REQ);
+	zlog_info("midr_ctrl: REP_LIST_RESP with %u reps — starting join", count);
+	midr_join_on_rep_list(bgp);
+}
+
+/* New node: connect to every member in the rep's member list (table A). */
+static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
+				       ssize_t n)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+	const struct midr_ctrl_list_hdr *hdr =
+		(const struct midr_ctrl_list_hdr *)buf;
+	const struct midr_ctrl_member_item *items;
+	uint16_t count, i;
+	unsigned int connected = 0;
+
+	if (n < (ssize_t)sizeof(*hdr))
+		return;
+	count = ntohs(hdr->count);
+	if (count > MIDR_CTRL_LIST_MAX)
+		count = MIDR_CTRL_LIST_MAX;
+	if (n < (ssize_t)(sizeof(*hdr) + (size_t)count * sizeof(*items)))
+		return;
+	items = (const struct midr_ctrl_member_item *)(buf + sizeof(*hdr));
+
+	for (i = 0; i < count; i++) {
+		struct midr_node_entry m = {};
+
+		/* Skip an entry describing ourselves. */
+		if (IPV4_ADDR_SAME(&items[i].rid, &bgp->router_id))
+			continue;
+
+		m.node_id.family = AF_INET;
+		m.node_id.prefixlen = IPV4_MAX_BITLEN;
+		m.node_id.u.prefix4 = items[i].rid;
+		m.asn = ntohl(items[i].asn);
+		m.group_id = ntohl(items[i].group_id);
+		m.transport_addr = items[i].transport;
+		m.has_transport_addr = true;
+
+		midr_try_connect(bgp, &m);
+		connected++;
+	}
+
+	mi->join_members = connected;
+	mi->join_in_progress = false;
+	midr_ctrl_drop_pending(mi, MIDR_CTRL_MEMBER_LIST_REQ);
+	zlog_info("midr_ctrl: MEMBER_LIST_RESP — connecting %u members of group %u",
+		  connected, mi->join_group_id);
+}
+
+/* Read one control datagram and dispatch on its type. */
 static void midr_ctrl_udp_recv(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
 	struct bgp_midr *mi = bgp->midr_info;
+	uint8_t buf[sizeof(struct midr_ctrl_list_hdr) +
+		    MIDR_CTRL_LIST_MAX * sizeof(struct midr_ctrl_member_item)];
 	struct midr_ctrl_msg msg;
 	ssize_t n;
 
@@ -201,20 +454,25 @@ static void midr_ctrl_udp_recv(struct event *t)
 	event_add_read(bm->master, midr_ctrl_udp_recv, bgp, mi->ctrl_sock,
 		       &mi->t_ctrl_read);
 
-	n = recvfrom(mi->ctrl_sock, &msg, sizeof(msg), 0, NULL, NULL);
-	if (n != (ssize_t)sizeof(msg)) {
+	n = recvfrom(mi->ctrl_sock, buf, sizeof(buf), 0, NULL, NULL);
+	if (n < 2) {
 		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
 			zlog_warn("midr_ctrl: recvfrom failed: %s",
 				  safe_strerror(errno));
 		return;
 	}
-	if (msg.version != MIDR_CTRL_MSG_VERSION)
+	if (buf[0] != MIDR_CTRL_MSG_VERSION)
 		return;
 
-	switch (msg.type) {
+	switch (buf[1]) {
 	case MIDR_CTRL_PEER_REQUEST: {
-		uint32_t target_group = ntohl(msg.target_group);
+		uint32_t target_group;
 		struct midr_node_entry req = {};
+
+		if (n < (ssize_t)sizeof(msg))
+			return;
+		memcpy(&msg, buf, sizeof(msg));
+		target_group = ntohl(msg.target_group);
 
 		/* Receiver-side filter: only act if the request targets our
 		 * group; unrelated nodes ignore it (this is what makes the
@@ -243,6 +501,41 @@ static void midr_ctrl_udp_recv(struct event *t)
 		midr_try_connect(bgp, &req);
 		break;
 	}
+	case MIDR_CTRL_REP_LIST_REQ:
+		if (n < (ssize_t)sizeof(msg))
+			return;
+		memcpy(&msg, buf, sizeof(msg));
+		zlog_info("midr_ctrl: REP_LIST_REQ from %pI4 — replying with rep directory",
+			  &msg.requester_transport);
+		midr_ctrl_send_rep_list(mi, msg.requester_transport);
+		break;
+	case MIDR_CTRL_MEMBER_LIST_REQ: {
+		uint32_t group;
+
+		if (n < (ssize_t)sizeof(msg))
+			return;
+		memcpy(&msg, buf, sizeof(msg));
+		group = ntohl(msg.target_group);
+
+		/* Only a representative of this group answers. */
+		if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP) ||
+		    group != mi->local_group_id) {
+			zlog_debug("midr_ctrl: ignoring MEMBER_LIST_REQ for group %u (caps 0x%x our-group %u)",
+				   group, mi->local_capabilities,
+				   mi->local_group_id);
+			return;
+		}
+		zlog_info("midr_ctrl: MEMBER_LIST_REQ for group %u from %pI4 — replying",
+			  group, &msg.requester_transport);
+		midr_ctrl_send_member_list(bgp, msg.requester_transport, group);
+		break;
+	}
+	case MIDR_CTRL_REP_LIST_RESP:
+		midr_ctrl_recv_rep_list(bgp, buf, n);
+		break;
+	case MIDR_CTRL_MEMBER_LIST_RESP:
+		midr_ctrl_recv_member_list(bgp, buf, n);
+		break;
 	default:
 		break;
 	}
