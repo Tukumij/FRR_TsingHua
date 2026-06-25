@@ -150,67 +150,63 @@ static bool midr_discovery_filter(struct bgp *bgp, struct midr_node_entry *entry
 	(void)bgp;
 	if (entry->is_self)
 		return false;
-	/* TODO: real coarse-filter rules. */
+	/* TODO：真实粗筛规则（暂为 stub）。 */
 	return true;
 }
 
 /*
- * Receive-side reaction for a node we just learned about via the BGP-LS flood
- * (the mirror image of the bootstrap join orchestration, but for a single
- * incoming node):
+ * 决定是否与一个【发现阶段】学到的节点建立邻居关系（探测 + 建会话）。
+ * 保守 stub：暂用"本群匹配"占位——只对与本节点同群的节点建邻居，作为天然
+ * 节流（新节点不会被每个跨群节点拨号）。真实的指标阈值 / 跨群规则待 PM/CL
+ * 落地后接管（跨群建连应是 CL 的分群决策）。决策机制待定。
+ */
+static bool midr_discovery_should_peer(struct bgp *bgp,
+				       const struct midr_node_entry *entry)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+
+	return entry->group_id != 0 && entry->group_id == mi->local_group_id;
+}
+
+/*
+ * 收到一条经 BGP-LS 泛洪学到的节点后的接收侧反应（相当于 bootstrap 加入编排
+ * 的单节点镜像版）：
  *
- *   1. coarse filter  -> is it worth probing at all?
- *   2. I-1 PM probe   -> measure the link to its locator (TLV 1188)
- *   3. read back the metrics
- *   4. decide to peer -> metrics + its group-id vs ours
- *   5. connect        -> midr_ctrl_on_node_update()
- *   6. I-3 notify CL  -> let clustering re-evaluate (incl. our own group-id)
+ *   1. 粗筛        -> 是否值得探测？（midr_discovery_filter，stub）
+ *   2. 是否建邻居  -> midr_discovery_should_peer（保守 stub：本群匹配）
+ *   3. 成为邻居    -> 标记 is_adjacent + I-1 探测 + midr_ctrl_on_node_update
  *
- * Runs synchronously: the PM stub feeds its (synthetic) result straight back
- * through I-5 into the global view, so the link metrics are already present
- * right after midr_pm_add_target() returns.  When real (asynchronous) PM
- * lands, steps 3-6 move into an I-5 continuation.
+ * 注意：成为邻居后，探测的 I-5 回灌会带正确 trigger 通知 CL（稳态为
+ * NODE_CHANGE）；这里【不再】单独 notify_cl —— 否则在 NLRI 逐条解析循环里会对
+ * 每个节点重复通知，且非邻居也会被误通知。非邻居只观测，不探测、不进 links 表。
  */
 static void midr_nds_on_node_discovered(struct bgp *bgp,
 					struct midr_node_entry *entry)
 {
-	struct bgp_midr *mi = bgp->midr_info;
-	struct midr_link_entry *link;
 	struct prefix locator;
-	bool peer = false;
 
-	/* 1. coarse filter */
+	/* 1. 探测前粗筛（用户的 stub，现仅排除 self）。 */
 	if (!midr_discovery_filter(bgp, entry))
 		return;
 
-	/* 2. I-1: probe the real reachable address, not the (unroutable) RID. */
-	midr_node_get_locator(entry, &locator);
-	midr_pm_add_target(bgp, &locator, MIDR_SRC_GOSSIP, entry->capabilities);
-
-	/* 3. read back the measurement the PM stub just pushed via I-5. */
-	link = midr_global_view_find_link(mi->global_view, &locator);
+	/* 2. 决定是否建邻居（保守 stub）。 */
+	if (!midr_discovery_should_peer(bgp, entry)) {
+		MIDR_LOG("MIDR 发现：节点 %pFX 群 %u -> 仅观测（非邻居）",
+			 &entry->node_id, entry->group_id);
+		return;
+	}
 
 	/*
-	 * 4. decide whether to peer.  Skeleton policy: only auto-peer nodes in
-	 * our own group (a natural throttle so a newcomer is not dialled by every
-	 * cross-group node).  Real metric thresholds + cross-group rules land
-	 * with PM/CL; cross-group peering stays a clustering decision.
+	 * 3. 成为邻居：标记 is_adjacent，I-1 启动对其真实可达地址（TLV 1188，
+	 * 而非不可路由的 router-id）的探测，并建会话。
 	 */
-	if (link && link->status == MIDR_LINK_UP && entry->group_id != 0 &&
-	    entry->group_id == mi->local_group_id)
-		peer = true;
+	entry->is_adjacent = true;
+	midr_node_get_locator(entry, &locator);
+	midr_pm_add_target(bgp, &locator, MIDR_SRC_GOSSIP, entry->capabilities);
+	midr_ctrl_on_node_update(bgp, entry);
 
-	if (BGP_DEBUG(midr, MIDR))
-		zlog_debug("MIDR discovery: node %pFX group %u (local %u) -> %s",
-			   &entry->node_id, entry->group_id, mi->local_group_id,
-			   peer ? "peer" : "view-only");
-
-	/* 5. connect if decided (midr_ctrl_on_node_update applies its own policy). */
-	if (peer)
-		midr_ctrl_on_node_update(bgp, entry);
-
-	/* 6. I-3: let CL re-evaluate, including whether OUR group should change. */
-	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+	MIDR_FLOW_LOG("MIDR 发现：节点 %pFX 群 %u -> 建邻居（探测+建连）",
+		      &entry->node_id, entry->group_id);
 }
 
 /*
@@ -319,6 +315,46 @@ void midr_nds_on_node_withdraw(struct bgp *bgp, struct bgp_ls_nlri *nlri)
 
 	/* I-3: node membership changed */
 	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+}
+
+/*
+ * 把一个群成员（来自 MEMBER_LIST_RESP）灌入 global_view 并标记为邻居，再 I-1
+ * 启动探测。NDS 拥有 global_view，故灌入统一由 NDS 负责（ctrl 侧只把 wire 解出
+ * 的字段交进来）。已存在则刷新字段。注意：这里显式置 is_adjacent=true；后续
+ * 该节点的 Node NLRI 泛洪到达时，on_node_nlri 只逐字段刷新、不碰 is_adjacent。
+ */
+void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,
+			   struct in_addr transport, uint32_t group_id)
+{
+	struct midr_global_view *gv;
+	struct midr_node_entry key = {};
+	struct midr_node_entry *entry;
+	struct prefix locator;
+
+	if (!bgp || !bgp->midr_info)
+		return;
+
+	gv = bgp->midr_info->global_view;
+	midr_prefix_from_in_addr(&key.node_id, rid);
+
+	entry = midr_node_hash_find(&gv->nodes, &key);
+	if (!entry) {
+		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
+		entry->node_id = key.node_id;
+		midr_node_hash_add(&gv->nodes, entry);
+	}
+	entry->asn = asn;
+	entry->group_id = group_id;
+	entry->transport_addr = transport;
+	entry->has_transport_addr = true;
+	entry->last_seen = monotime(NULL);
+	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
+	entry->is_adjacent = true; /* 成员表里的成员就是要建邻居的对象 */
+
+	/* I-1：探测其真实可达地址（TLV 1188）。 */
+	midr_node_get_locator(entry, &locator);
+	midr_pm_add_target(bgp, &locator, MIDR_SRC_BOOTSTRAP,
+			   entry->capabilities);
 }
 
 /*
@@ -596,10 +632,25 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 	/* E-1: write short-term metrics into BGP-LS */
 	midr_e1_write_to_bgpls(bgp, link);
 
-	/* I-3: hand the updated global view to the clustering module */
-	midr_nds_notify_cl(bgp, status == MIDR_LINK_DOWN
-					? MIDR_TRIGGER_NODE_CHANGE
-					: MIDR_TRIGGER_REP_PROBE_DONE);
+	/*
+	 * I-3：把更新后的全局视图交给 CL。trigger 归属由加入阶段决定——
+	 * PM 只管探测、不感知 rep/member，由 NDS 在此按 join_phase 区分：
+	 *   PROBING_REPS    -> REP_PROBE_DONE（CL 选最优代表）
+	 *   PROBING_MEMBERS -> MEMBER_PROBE_DONE（CL 评估入群）
+	 *   其余 / 链路 DOWN -> NODE_CHANGE（稳态评估）
+	 */
+	enum midr_trigger_type trigger;
+
+	if (status == MIDR_LINK_DOWN)
+		trigger = MIDR_TRIGGER_NODE_CHANGE;
+	else if (mi->join_phase == MIDR_JOIN_PROBING_REPS)
+		trigger = MIDR_TRIGGER_REP_PROBE_DONE;
+	else if (mi->join_phase == MIDR_JOIN_PROBING_MEMBERS)
+		trigger = MIDR_TRIGGER_MEMBER_PROBE_DONE;
+	else
+		trigger = MIDR_TRIGGER_NODE_CHANGE;
+
+	midr_nds_notify_cl(bgp, trigger);
 }
 
 /* ===========================================================================
@@ -646,27 +697,69 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 
 	switch (decision->decision_type) {
 	case MIDR_DECISION_RECOMMEND:
-		/* TODO: request member list + probe via PM (I-1) */
-		MIDR_LOG("MIDR I-7: RECOMMEND rep %pFX (stub)",
-			   &decision->recommended_rep);
+		/*
+		 * §1.1 第一段产物：CL 选定群代表。幂等 guard——只在"探群代表"阶段
+		 * 处理第一个 RECOMMEND（探测同步循环会触发多次 REP_PROBE_DONE，第一次
+		 * 在此把阶段推进到 PROBING_MEMBERS，后续因阶段不符被忽略）。
+		 * 待办 1：若某群代表中途下线，REP_PROBE_DONE 可能因"探不齐"而发不出
+		 *         （现阶段靠"探到即推进"跑通正常流程，超时兜底后续再做）。
+		 */
+		if (mi->join_phase != MIDR_JOIN_PROBING_REPS) {
+			MIDR_LOG("MIDR I-7：RECOMMEND 但不在探群代表阶段，忽略");
+			break;
+		}
+		mi->join_phase = MIDR_JOIN_PROBING_MEMBERS;
+		mi->join_group_id = decision->new_group_id;
+		/* 通告本节点已选定群（TLV 1185）。 */
+		midr_originate_group_update(bgp, decision->new_group_id,
+					    mi->local_group_id);
+		/* 向推荐的群代表请求成员列表（MEMBER_LIST_REQ）。 */
+		midr_ctrl_send_member_request(bgp,
+					      decision->recommended_rep.u.prefix4,
+					      decision->new_group_id);
+		MIDR_FLOW_LOG("MIDR I-7：RECOMMEND 群代表 %pFX → 进入探成员阶段，请求群 %u 成员",
+			      &decision->recommended_rep, decision->new_group_id);
 		break;
 	case MIDR_DECISION_JOIN:
+		/*
+		 * §1.1 第二段产物：入群。幂等 guard——只在"探成员"阶段处理第一个
+		 * JOIN，处理后回到稳态（IDLE），后续重复 JOIN 被忽略。
+		 * 待办 1：同上，"探不齐"异常后续做超时兜底。
+		 */
+		if (mi->join_phase != MIDR_JOIN_PROBING_MEMBERS) {
+			MIDR_LOG("MIDR I-7：JOIN 但不在探成员阶段，忽略");
+			break;
+		}
 		mi->local_group_id = decision->new_group_id;
 		midr_originate_group_update(bgp, decision->new_group_id,
 					    decision->old_group_id);
+		/* join 完成回稳态：此后探测的 I-5 回灌按 NODE_CHANGE 处理，
+		 * 不再是 rep/member 段。 */
+		mi->join_phase = MIDR_JOIN_IDLE;
+		mi->join_in_progress = false;
+		MIDR_FLOW_LOG("MIDR I-7：JOIN 群 %u 完成，加入流程结束（回稳态）",
+			      decision->new_group_id);
 		break;
 	case MIDR_DECISION_LEAVE:
-		/* TODO: withdraw group-id, stop related probes (I-2) */
-		MIDR_LOG("MIDR I-7: LEAVE group %u (stub)",
-			   decision->old_group_id);
+		/* 待办 2：撤销 group-id 通告 + 经 I-2 停止相关探测（未实现）。 */
+		MIDR_LOG("MIDR I-7：LEAVE 群 %u（stub）", decision->old_group_id);
 		break;
 	case MIDR_DECISION_SPLIT:
 		midr_originate_group_update(bgp, decision->new_group_id,
 					    decision->old_group_id);
 		break;
 	case MIDR_DECISION_CREATE:
+		/* 所有候选群均不满足 → 自建新群。同属 join 第二段，幂等收尾。 */
+		if (mi->join_phase != MIDR_JOIN_PROBING_MEMBERS) {
+			MIDR_LOG("MIDR I-7：CREATE 但不在探成员阶段，忽略");
+			break;
+		}
 		mi->local_group_id = decision->new_group_id;
 		midr_originate_group_update(bgp, decision->new_group_id, 0);
+		mi->join_phase = MIDR_JOIN_IDLE;
+		mi->join_in_progress = false;
+		MIDR_FLOW_LOG("MIDR I-7：CREATE 自建群 %u，加入流程结束（回稳态）",
+			      decision->new_group_id);
 		break;
 	}
 }
@@ -858,41 +951,36 @@ void midr_join_on_rep_list(struct bgp *bgp)
 {
 	struct bgp_midr *mi;
 	struct listnode *node;
-	struct midr_rep_entry *r, *chosen;
+	struct midr_rep_entry *r;
 
 	if (!bgp || !bgp->midr_info)
 		return;
 	mi = bgp->midr_info;
 
 	if (!mi->rep_dir || list_isempty(mi->rep_dir)) {
-		MIDR_FLOW_LOG("MIDR JOIN: rep list empty, aborting join");
+		MIDR_FLOW_LOG("MIDR 加入：群代表目录为空，放弃加入");
 		return;
 	}
 
+	/*
+	 * 进入"探测群代表"阶段：此后 PM 经 I-5 回灌时按 join_phase 发
+	 * REP_PROBE_DONE，交给 CL 选最优代表（I-7 RECOMMEND），再由
+	 * midr_nds_on_cluster_decision 发 MEMBER_LIST_REQ 取成员列表。
+	 * NDS 不再自己"取首条"选群——选群职责归 CL。
+	 */
 	mi->join_in_progress = true;
+	mi->join_phase = MIDR_JOIN_PROBING_REPS;
 
-	/* I-1: probe each representative (PM stub synthesizes metrics and feeds
-	 * them back via I-5; REP_PROBE_DONE stays a CL log-stub during probing). */
+	/* I-1：对每个群代表启动探测（PM stub 合成指标并同步经 I-5 回灌，
+	 * 触发 REP_PROBE_DONE）。 */
 	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, node, r)) {
 		struct prefix locator;
 
 		midr_prefix_from_in_addr(&locator, r->rep_transport);
 		midr_pm_add_target(bgp, &locator, MIDR_SRC_BOOTSTRAP, 0);
+		MIDR_FLOW_LOG("MIDR 加入：I-1 探测群代表 %pI4（群 %u）",
+			      &r->rep_transport, r->group_id);
 	}
-
-	/* Group selection (skeleton: take the first representative's group;
-	 * real CL-based "select best rep" lands later). */
-	chosen = listgetdata(listhead(mi->rep_dir));
-	MIDR_FLOW_LOG("MIDR JOIN: selected group %u via rep %pI4 (of %d reps)",
-		  chosen->group_id, &chosen->rep_transport, mi->rep_dir->count);
-
-	midr_originate_group_update(bgp, chosen->group_id, mi->local_group_id);
-	mi->join_group_id = chosen->group_id;
-
-	/* Stage 2: ask that group's representative for its member list (table A).
-	 * join_in_progress stays set until MEMBER_LIST_RESP is processed. */
-	midr_ctrl_send_member_request(bgp, chosen->rep_transport,
-				      chosen->group_id);
 }
 
 /* ===========================================================================

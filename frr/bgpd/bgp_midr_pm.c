@@ -84,7 +84,13 @@ static void midr_pm_probe_timer(struct event *t)
 
 		if (entry->is_self)
 			continue;
-		/* Only probe nodes we actually have a session with. */
+		/*
+		 * 只探邻居：is_adjacent 是语义判据（是不是邻居），
+		 * established_peer 是可达性判据（会话已建、探得通）。
+		 * established ⊆ is_adjacent，两者都要。
+		 */
+		if (!entry->is_adjacent)
+			continue;
 		if (!midr_node_established_peer(bgp, &entry->node_id))
 			continue;
 

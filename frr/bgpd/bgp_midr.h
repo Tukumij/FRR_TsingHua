@@ -117,6 +117,13 @@ struct midr_node_entry {
 	time_t last_seen;	/* last keepalive timestamp (local clock) */
 	bool is_group_rep;	/* node is a group representative */
 	bool is_self;		/* this entry describes the local node */
+	/*
+	 * 是否为本节点的"邻居"：仅经 BGP-LS 泛洪收到（view-only）= false；
+	 * 与本节点建立了探测/会话关系 = true。CL/PM 的"邻居质量全图"只看
+	 * is_adjacent==true 的子集；跨群全量信息仍可遍历整张 nodes 表。
+	 * 本字段与 on_node_nlri 的逐字段更新正交，泛洪不会把它清掉。
+	 */
+	bool is_adjacent;
 
 	struct midr_node_hash_item hash_item;
 };
@@ -183,6 +190,18 @@ typedef void (*midr_global_view_cb)(struct bgp *bgp,
 				    enum midr_trigger_type trigger,
 				    const struct midr_global_view *gv);
 
+/*
+ * 新节点加入流程所处的阶段。PM 探测一个地址时并不知道这是"探群代表"还是
+ * "探群成员"；NDS 用本阶段状态，在 PM 经 I-5 回灌时决定该发 REP_PROBE_DONE
+ * 还是 MEMBER_PROBE_DONE（IDLE 时按稳态 NODE_CHANGE 处理）。PM 因此无需感知
+ * rep/member 语义。
+ */
+enum midr_join_phase {
+	MIDR_JOIN_IDLE = 0,	   /* 未在加入流程中（稳态） */
+	MIDR_JOIN_PROBING_REPS,	   /* 正在探测群代表 */
+	MIDR_JOIN_PROBING_MEMBERS, /* 正在探测目标群成员 */
+};
+
 /* §2.7 MIDR instance state, hung off bgp->midr_info */
 struct bgp_midr {
 	struct bgp *bgp; /* back-pointer */
@@ -219,7 +238,9 @@ struct bgp_midr {
 	union sockunion bootstrap_su; /* bootstrap node address */
 	as_t bootstrap_asn;	      /* bootstrap node ASN */
 	bool bootstrap_set;	      /* a bootstrap node is configured */
-	bool join_in_progress;	      /* guard: join runs from REQ to member list */
+	bool join_in_progress;	      /* guard：join 进行中，等价于 join_phase != IDLE，
+				       * 保留给 show midr join，由 join_phase 同步维护 */
+	enum midr_join_phase join_phase; /* 加入流程阶段，决定 I-5 回灌发哪个 trigger */
 	uint32_t join_group_id;	      /* group joined (for show midr join) */
 	uint32_t join_members;	      /* members we initiated sessions to */
 
@@ -251,6 +272,10 @@ extern void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 /* Remove entry on a Node NLRI WITHDRAW */
 extern void midr_nds_on_node_withdraw(struct bgp *bgp,
 				      struct bgp_ls_nlri *nlri);
+
+/* 把一个群成员（MEMBER_LIST_RESP）灌入 global_view、标记邻居并 I-1 探测 */
+extern void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,
+				  struct in_addr transport, uint32_t group_id);
 
 /* Refresh the local self-entry after originating the local Node NLRI */
 extern void midr_nds_local_node_update(struct bgp *bgp);

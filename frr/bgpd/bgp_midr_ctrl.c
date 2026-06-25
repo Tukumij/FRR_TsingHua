@@ -394,7 +394,10 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 	midr_join_on_rep_list(bgp);
 }
 
-/* New node: connect to every member in the rep's member list (table A). */
+/*
+ * New node: learn the rep's member list (table A) into the global view, probe
+ * each (I-1), then connect to the whole group via midr_ctrl_connect_group().
+ */
 static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 				       ssize_t n)
 {
@@ -403,7 +406,7 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 		(const struct midr_ctrl_list_hdr *)buf;
 	const struct midr_ctrl_member_item *items;
 	uint16_t count, i;
-	unsigned int connected = 0;
+	int connected;
 
 	if (n < (ssize_t)sizeof(*hdr))
 		return;
@@ -414,30 +417,33 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 		return;
 	items = (const struct midr_ctrl_member_item *)(buf + sizeof(*hdr));
 
+	/*
+	 * 第一步：把成员表灌入 global_view 并标记邻居（is_adjacent）+ I-1 探测。
+	 * 必须先灌入，第二步 connect_group 才能从 global_view 找到这些成员。
+	 */
 	for (i = 0; i < count; i++) {
-		struct midr_node_entry m = {};
-
-		/* Skip an entry describing ourselves. */
 		if (IPV4_ADDR_SAME(&items[i].rid, &bgp->router_id))
-			continue;
+			continue; /* 跳过描述自己的条目 */
 
-		m.node_id.family = AF_INET;
-		m.node_id.prefixlen = IPV4_MAX_BITLEN;
-		m.node_id.u.prefix4 = items[i].rid;
-		m.asn = ntohl(items[i].asn);
-		m.group_id = ntohl(items[i].group_id);
-		m.transport_addr = items[i].transport;
-		m.has_transport_addr = true;
-
-		midr_try_connect(bgp, &m);
-		connected++;
+		midr_nds_learn_member(bgp, items[i].rid, ntohl(items[i].asn),
+				      items[i].transport,
+				      ntohl(items[i].group_id));
+		MIDR_FLOW_LOG("MIDR 加入：I-1 探测成员 %pI4（群 %u）",
+			      &items[i].rid, ntohl(items[i].group_id));
 	}
 
+	/* 第二步：连接该群全部已知成员（复用 connect_group，替换原裸 for）。 */
+	connected = midr_ctrl_connect_group(bgp, mi->join_group_id);
+
 	mi->join_members = connected;
-	mi->join_in_progress = false;
 	midr_ctrl_drop_pending(mi, MIDR_CTRL_MEMBER_LIST_REQ);
-	MIDR_FLOW_LOG("midr_ctrl: MEMBER_LIST_RESP — connecting %u members of group %u",
-		  connected, mi->join_group_id);
+	MIDR_FLOW_LOG("MIDR 加入：收到成员列表 — 连接群 %u 的 %d 个成员",
+		      mi->join_group_id, connected);
+	/*
+	 * 不在此清 join_in_progress / join_phase：成员探测的 I-5 回灌
+	 * （PROBING_MEMBERS 阶段）会触发 MEMBER_PROBE_DONE → CL JOIN →
+	 * midr_nds_on_cluster_decision 收尾阶段。
+	 */
 }
 
 /* Read one control datagram and dispatch on its type. */

@@ -1,56 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * MIDR Clustering (CL) module.
+ * MIDR 节点分群（CL）模块。
  *
- * Skeleton stage: the global-view callback dispatches on the trigger type
- * but only logs.  Real rep selection, membership evaluation and split/merge
- * decisions (producing midr_cluster_decision via I-7) land in a later phase.
+ * 骨架阶段：与 NDS 的解耦边界——
+ *   - 下行 I-3：NDS 调 midr_cl_on_global_view(bgp, trigger, gv)，把全局视图 +
+ *     触发事件交给 CL；CL 只读 gv（评估时只看 is_adjacent 邻居子集）。
+ *   - 上行 I-7：CL 调 midr_nds_on_cluster_decision(bgp, &decision) 回灌决策；
+ *     CL 不碰 BGP-LS / 会话 / 定时器。
+ * 队友只需在本文件各 trigger 分支填真实算法 + 填 decision，不动 NDS。
+ *
+ * 两个主填充点：
+ *   REP_PROBE_DONE    -> 选最优群代表（RECOMMEND）
+ *   MEMBER_PROBE_DONE -> 入群判定（JOIN / CREATE）
+ * 真实选群/入群算法、能力与周期重评估仍为 stub。
  */
 
 #include <zebra.h>
 
 #include "log.h"
-#include "network.h" /* frr_weak_random */
+#include "prefix.h"
+#include "network.h" /* frr_weak_random（随机选群备选策略用） */
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_midr.h"
 #include "bgpd/bgp_midr_cl.h"
 
-#define MIDR_CL_MAX_GROUPS 64
-
 /*
- * Collect up to `max` distinct non-zero group-ids seen across remote nodes
- * in the global view.  Skeleton helper for the random group pick below.
- */
-static unsigned int midr_cl_collect_groups(const struct midr_global_view *gv,
-					   uint32_t *groups, unsigned int max)
-{
-	/* typesafe iterators take a non-const head; the body is read-only. */
-	struct midr_global_view *mgv = (struct midr_global_view *)gv;
-	struct midr_node_entry *entry;
-	unsigned int n = 0;
-
-	frr_each (midr_node_hash, &mgv->nodes, entry) {
-		if (entry->is_self || entry->group_id == 0)
-			continue;
-		bool seen = false;
-
-		for (unsigned int i = 0; i < n; i++)
-			if (groups[i] == entry->group_id) {
-				seen = true;
-				break;
-			}
-		if (!seen && n < max)
-			groups[n++] = entry->group_id;
-	}
-	return n;
-}
-
-/*
- * I-3 handler: NDS hands us the global view together with the trigger that
- * caused the push.  Skeleton clustering: on MEMBER_PROBE_DONE during a join,
- * randomly pick one of the known groups (or CREATE a fresh one) and hand the
- * decision back to NDS via I-7.  Other branches remain logging stubs.
+ * I-3 处理：NDS 把全局视图连同触发事件交给 CL。CL 据 trigger 分支决策，
+ * 经 I-7（midr_nds_on_cluster_decision）回灌。
  */
 static void midr_cl_on_global_view(struct bgp *bgp,
 				   enum midr_trigger_type trigger,
@@ -58,57 +35,93 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 {
 	struct bgp_midr *mi = bgp->midr_info;
 
-	switch (trigger) {
-	case MIDR_TRIGGER_REP_PROBE_DONE:
-		MIDR_LOG("MIDR CL: REP_PROBE_DONE — select best rep (stub)");
-		break;
-	case MIDR_TRIGGER_MEMBER_PROBE_DONE: {
-		uint32_t groups[MIDR_CL_MAX_GROUPS];
-		struct midr_cluster_decision d = {};
-		unsigned int ng;
+	(void)gv; /* 骨架未用；真实算法会遍历 gv 的 is_adjacent 子集 */
 
-		/* Only act as part of an in-progress new-node join. */
-		if (!mi || !mi->join_in_progress) {
-			MIDR_LOG("MIDR CL: MEMBER_PROBE_DONE — no join in progress (stub)");
+	switch (trigger) {
+	case MIDR_TRIGGER_REP_PROBE_DONE: {
+		struct midr_cluster_decision d = {};
+		struct midr_rep_entry *chosen;
+
+		/*
+		 * CL 对 REP_PROBE_DONE 的响应：从候选群代表里选一个（= 选群），
+		 * 经 I-7 RECOMMEND 回灌；NDS 据此向该代表要成员列表。
+		 * 候选代表在 join 期间的 mi->rep_dir 中。
+		 */
+		if (!mi || !mi->rep_dir || list_isempty(mi->rep_dir)) {
+			MIDR_LOG("MIDR CL：REP_PROBE_DONE 但群代表目录为空（stub）");
 			break;
 		}
 
-		ng = midr_cl_collect_groups(gv, groups, MIDR_CL_MAX_GROUPS);
-		d.old_group_id = mi->local_group_id;
+		/* ===== 队友 CL 填充点：选最优群代表 =====
+		 * 默认策略：取群代表目录首条（确定性、可复现）。最终应基于 PM 经
+		 * I-5 喂入的链路指标（各代表 is_adjacent 链路的 delay/loss/bw）选
+		 * 最优，此处即其落点。 */
 
-		if (ng > 0) {
-			/* Skeleton: pick a random known group to join. */
-			d.decision_type = MIDR_DECISION_JOIN;
-			d.new_group_id = groups[frr_weak_random() % ng];
-			MIDR_LOG("MIDR CL: MEMBER_PROBE_DONE — randomly joining group %u (of %u known)",
-				  d.new_group_id, ng);
-		} else {
-			/* No known group: create a fresh one. */
-			d.decision_type = MIDR_DECISION_CREATE;
-			d.new_group_id = bgp->as;
-			MIDR_LOG("MIDR CL: MEMBER_PROBE_DONE — no known group, creating group %u",
-				  d.new_group_id);
+		/* --- 策略一：取首条（默认启用）--- */
+		chosen = listgetdata(listhead(mi->rep_dir));
+
+		/* --- 策略二：随机选（并列备选，默认注释；联调可解开）---
+		{
+			struct listnode *n;
+			struct midr_rep_entry *r;
+			unsigned int pick = frr_weak_random() % mi->rep_dir->count;
+			unsigned int i = 0;
+
+			for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, n, r))
+				if (i++ == pick) {
+					chosen = r;
+					break;
+				}
+		}
+		--- 策略二结束 --- */
+
+		d.decision_type = MIDR_DECISION_RECOMMEND;
+		d.new_group_id = chosen->group_id;
+		d.recommended_rep.family = AF_INET;
+		d.recommended_rep.prefixlen = IPV4_MAX_BITLEN;
+		d.recommended_rep.u.prefix4 = chosen->rep_transport;
+		MIDR_FLOW_LOG("MIDR CL：REP_PROBE_DONE → 推荐群代表 %pI4（群 %u）",
+			      &chosen->rep_transport, chosen->group_id);
+		midr_nds_on_cluster_decision(bgp, &d);
+		break;
+	}
+	case MIDR_TRIGGER_MEMBER_PROBE_DONE: {
+		struct midr_cluster_decision d = {};
+
+		/*
+		 * CL 对 MEMBER_PROBE_DONE 的响应：成员探测完成，评估是否入群。
+		 * 守卫：只在加入流程的"探成员"阶段处理。
+		 */
+		if (!mi || mi->join_phase != MIDR_JOIN_PROBING_MEMBERS) {
+			MIDR_LOG("MIDR CL：MEMBER_PROBE_DONE 但不在探成员阶段（stub）");
+			break;
 		}
 
+		/* ===== 队友 CL 填充点：入群判定 =====
+		 * 骨架默认"满足入群"→ JOIN 当前 join_group_id。真实规则（与群内
+		 * ≥5 节点满足长期 RTT<20ms 则 JOIN，否则尝试次优代表 / CREATE 自建）
+		 * 待落地，基于 is_adjacent 成员的链路指标评估。 */
+		d.decision_type = MIDR_DECISION_JOIN;
+		d.old_group_id = mi->local_group_id;
+		d.new_group_id = mi->join_group_id;
+		MIDR_FLOW_LOG("MIDR CL：MEMBER_PROBE_DONE → 加入群 %u",
+			      mi->join_group_id);
 		midr_nds_on_cluster_decision(bgp, &d);
 		break;
 	}
 	case MIDR_TRIGGER_CAPABILITY_UPDATE:
-		MIDR_LOG("MIDR CL: CAPABILITY_UPDATE — re-evaluate (stub)");
+		MIDR_LOG("MIDR CL：CAPABILITY_UPDATE — 重评估受影响节点（stub）");
 		break;
 	case MIDR_TRIGGER_PERIODIC_SYNC:
-		MIDR_LOG("MIDR CL: PERIODIC_SYNC — periodic evaluate (stub)");
+		MIDR_LOG("MIDR CL：PERIODIC_SYNC — 周期重评估（stub）");
 		break;
 	case MIDR_TRIGGER_NODE_CHANGE:
 		/*
-		 * Fired when the global view's membership changes: a node was
-		 * discovered (midr_nds_on_node_discovered), withdrawn, expired,
-		 * or had its group/capability change.  Real clustering decides
-		 * here whether OUR own group should change and, if so, hands an
-		 * I-7 decision back via midr_nds_on_cluster_decision() (which
-		 * re-originates us through midr_propagate_self).  Stub for now.
+		 * 全局视图成员变化（节点被发现/撤销/过期/群或能力变更）时触发。
+		 * 真实分群在此判断本节点是否需要换群，并经 I-7 回灌决策（最终由
+		 * midr_propagate_self 重新通告自己）。暂为 stub。
 		 */
-		MIDR_LOG("MIDR CL: NODE_CHANGE — update evaluation (stub)");
+		MIDR_LOG("MIDR CL：NODE_CHANGE — 更新分群评估（stub）");
 		break;
 	}
 }
