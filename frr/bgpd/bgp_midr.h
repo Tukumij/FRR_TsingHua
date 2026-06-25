@@ -347,4 +347,19 @@ extern void midr_rep_dir_clear(struct bgp *bgp);
 extern struct midr_rep_entry *midr_rep_dir_find_group(struct bgp *bgp,
 						      uint32_t group_id);
 
+/* ===========================================================================
+ * Read-only getters (for external modules, e.g. ④ flooding control)
+ * =========================================================================*/
+
+/* The NDS-maintained global view, or NULL if MIDR is not initialised. */
+extern struct midr_global_view *midr_get_global_view(struct bgp *bgp);
+
+/* This node's local group-id (TLV 1185); 0 if MIDR is not initialised. */
+extern uint32_t midr_local_group_id(struct bgp *bgp);
+
+/* Look up `node_id` in the node table; on hit, write its group-id to *out and
+ * return true, else return false (*out untouched). */
+extern bool midr_node_group_id(struct bgp *bgp, const struct prefix *node_id,
+			       uint32_t *out);
+
 #endif /* _FRR_BGP_MIDR_H */

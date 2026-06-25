@@ -216,7 +216,7 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
 /*
  * Update or insert a node entry from a received Node NLRI.
  * Called from bgp_nlri_parse_ls() for UPDATE messages (receive entry point).
- 这是AI自己写的函数
+ 这是AI自己写的函数,收到NODE NLRI后如何存储里面的节点信息，对单个entry进行处理，调用点有while循环
  */
 void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 			   struct bgp_ls_attr *ls_attr)
@@ -780,6 +780,42 @@ void midr_group_members(struct bgp *bgp, uint32_t group_id, struct list *out)
 			continue;
 		listnode_add(out, entry);
 	}
+}
+
+/* ===========================================================================
+ * Read-only getters (for external modules, e.g. ④ flooding control)
+ * =========================================================================*/
+
+struct midr_global_view *midr_get_global_view(struct bgp *bgp)
+{
+	if (!bgp || !bgp->midr_info)
+		return NULL;
+	return bgp->midr_info->global_view;
+}
+
+uint32_t midr_local_group_id(struct bgp *bgp)
+{
+	if (!bgp || !bgp->midr_info)
+		return 0;
+	return bgp->midr_info->local_group_id;
+}
+
+bool midr_node_group_id(struct bgp *bgp, const struct prefix *node_id,
+			uint32_t *out)
+{
+	struct midr_node_entry key = {};
+	struct midr_node_entry *entry;
+
+	if (!bgp || !bgp->midr_info || !node_id || !out)
+		return false;
+
+	prefix_copy(&key.node_id, node_id);
+	entry = midr_node_hash_find(&bgp->midr_info->global_view->nodes, &key);
+	if (!entry)
+		return false;
+
+	*out = entry->group_id;
+	return true;
 }
 
 /* ===========================================================================

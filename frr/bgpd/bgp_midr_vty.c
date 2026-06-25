@@ -636,10 +636,18 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	/* 标题 */
 	vty_out(vty, "%s📖 MIDR 命令一览:%s\n\n", C_TITLE, C_RST);
 
-	/* 配置命令组(命令缩进 4 空格,说明另起一行缩进 8 空格) */
-	vty_out(vty, "%s配置命令(router bgp 配置态):%s\n", C_SEC, C_RST);
+	/*
+	 * 配置命令组:都需先进入配置态——`configure terminal` → `router bgp <ASN>`
+	 * (命令缩进 4 空格,说明另起一行缩进 8 空格)
+	 */
+	vty_out(vty, "%s配置命令(需先进入 `router bgp <ASN>` 配置态):%s\n", C_SEC,
+		C_RST);
 	vty_out(vty, "    %smidr group-id <0-4294967295>%s\n", C_CMD, C_RST);
 	vty_out(vty, "        设置本节点 MIDR 群组 ID\n");
+	vty_out(vty, "    %smidr transport-address <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty, "        设置本节点可达地址(TLV 1188,实际填 loopback)\n");
+	vty_out(vty, "    %sno midr transport-address [<IP>]%s\n", C_CMD, C_RST);
+	vty_out(vty, "        清除本节点的 transport-address\n");
 	vty_out(vty, "    %smidr neighbor <IP> remote-as <ASN>%s\n", C_CMD, C_RST);
 	vty_out(vty,
 		"        手动添加 MIDR 邻居(eBGP multihop + 激活 BGP-LS 地址族)\n");
@@ -649,14 +657,29 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty, "        将本节点设为 bootstrap(引导)节点\n");
 	vty_out(vty, "    %sno midr role bootstrap%s\n", C_CMD, C_RST);
 	vty_out(vty, "        取消本节点的 bootstrap 角色\n");
+	vty_out(vty, "    %smidr role group-rep%s\n", C_CMD, C_RST);
+	vty_out(vty, "        将本节点设为群代表(group-rep)\n");
+	vty_out(vty, "    %sno midr role group-rep%s\n", C_CMD, C_RST);
+	vty_out(vty, "        取消本节点的群代表角色\n");
+	vty_out(vty,
+		"    %smidr rep group <GID> transport <IP> remote-as <ASN>%s\n",
+		C_CMD, C_RST);
+	vty_out(vty,
+		"        引导目录:登记某群的群代表(可达地址 + ASN),供新节点发现\n");
+	vty_out(vty, "    %sno midr rep group <GID> transport <IP>%s\n", C_CMD,
+		C_RST);
+	vty_out(vty, "        从引导目录删除指定群代表\n");
 	vty_out(vty, "    %smidr bootstrap <IP> remote-as <ASN>%s\n", C_CMD,
 		C_RST);
 	vty_out(vty, "        作为新节点,经 bootstrap 节点入网(命令 O)\n");
-	vty_out(vty, "    %smidr help [plain]%s\n", C_CMD, C_RST);
-	vty_out(vty, "        显示本帮助(默认彩色,附加 plain 显示纯文本版)\n");
+	vty_out(vty, "    %smidr shutdown%s\n", C_CMD, C_RST);
+	vty_out(vty, "        优雅下线本节点(撤销自通告,抑制 keepalive)\n");
+	vty_out(vty, "    %sno midr shutdown%s\n", C_CMD, C_RST);
+	vty_out(vty, "        重新上线(恢复自通告)\n");
 
-	/* 查看命令组 */
-	vty_out(vty, "\n%s查看命令(任意模式):%s\n", C_SEC, C_RST);
+	/* 查看 / 帮助命令组:vtysh 顶层(enable/view)直接可用 */
+	vty_out(vty, "\n%s查看 / 帮助命令(vtysh 顶层直接可用,无需进配置态):%s\n",
+		C_SEC, C_RST);
 	vty_out(vty, "    %sshow midr nodes%s\n", C_CMD, C_RST);
 	vty_out(vty,
 		"        显示 MIDR 节点表(由 BGP-LS Node NLRI 学到的所有节点)\n");
@@ -664,6 +687,8 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty, "        显示已建立的 MIDR(BGP-LS)直连会话\n");
 	vty_out(vty, "    %sshow midr join%s\n", C_CMD, C_RST);
 	vty_out(vty, "        显示新节点入网状态\n");
+	vty_out(vty, "    %smidr help [plain]%s\n", C_CMD, C_RST);
+	vty_out(vty, "        显示本帮助(默认彩色,附加 plain 显示纯文本版)\n");
 }
 
 DEFUN(midr_help,
@@ -701,6 +726,9 @@ void bgp_midr_vty_init(void)
 	install_element(BGP_NODE, &midr_shutdown_cmd);
 	install_element(BGP_NODE, &no_midr_shutdown_cmd);
 	install_element(BGP_NODE, &midr_help_cmd);
+	/* `midr help` 也在 vtysh 顶层可用(enable/view),无需进配置态 */
+	install_element(VIEW_NODE, &midr_help_cmd);
+	install_element(ENABLE_NODE, &midr_help_cmd);
 	install_element(VIEW_NODE, &show_midr_nodes_cmd);
 	install_element(VIEW_NODE, &show_midr_neighbors_cmd);
 	install_element(VIEW_NODE, &show_midr_join_cmd);

@@ -63,7 +63,7 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 - I-3：NDS→CL，全局视图递交（`midr_nds_notify_cl` → `cl_callback`）
 - I-5：PM→NDS，短期+长期链路状态（`midr_nds_on_link_update`）
 - I-7：CL→NDS，分群推荐与决策（`midr_nds_on_cluster_decision`）
-- E-1：NDS→BGP-LS 数据库，把短期指标 TLV 编码写入（`midr_e1_write_to_bgpls`，**TODO**：1186 链路性能的 Link NLRI origination 尚未接通）
+- E-1：NDS→BGP-LS 数据库，把短期指标 TLV 编码写入（`midr_e1_write_to_bgpls`）。1186 链路性能的 Link NLRI origination **已接通并实测端到端传播**（各节点 RIB 互见带 1186 的 Link NLRI）。**TODO**：① 编码口径对齐组内 spec（delay→1114 / loss→1117 / bw→1186），② 1186 当前携带 PM 合成指标，待 PM 真实化
 
 ### 关键挂接点（理解数据流必读，跨多个文件）
 
@@ -78,7 +78,7 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 字段定义于 `bgp_ls_nlri.h`（`struct bgp_ls_attr` 的 `midr_*` 成员 + `BGP_LS_ATTR_MIDR_*_BIT` present 位）；**wire 编解码已完整实现于 `bgp_ls_nlri.c`**（编码约 2875、解码约 4474、parse 分发约 5649，TLV 1186/1187 带 seqno 回退保护）。
 
 - 1185 group-id、1187 node-capability：挂在 **Node NLRI**，发包侧已接通。
-- 1186 link-performance（delay/loss/bw_score/seqno）：挂在 **Link NLRI**，wire codec 已就绪，但 origination（E-1 构造 Link NLRI）尚未接通——是当前的死代码/待办。
+- 1186 link-performance（delay/loss/bw_score/seqno）：挂在 **Link NLRI**，wire codec 已就绪，origination（E-1 构造 Link NLRI）**已接通并实测各节点 RIB 互见带 1186 的 Link NLRI**（纯文本 show 不渲染链路 perf，须用 `... json` 看 `midrLinkPerf`）。待办：编码口径对齐 spec（1114/1117/1186）+ 把 PM 合成指标换成真实探测值。
 
 ### 现状说明
 
@@ -105,6 +105,7 @@ clab deploy -t containerlab/topo.clab.yaml
 - `show-midr-neighbors.md` —— 新增 `show midr neighbors` 命令，选用方案 A（列所有激活了 BGP-LS 的 peer）。
 - `midr-help-command.md` —— 新增 `midr help [plain]` 命令（命令一览），用单词 token 而非 `-h`，默认彩色、`plain` 走纯文本。
 - `midr-periodic-discovery.md` —— 现阶段不引入周期性节点发现：现有 keepalive(自通告)+BGP-LS 传递转发已刷新可达视图，群外可见性是传播范围契约/代表层(待 CL)问题，不是定时器问题。
+- `midr-hierarchical-discovery.md` —— 引导节点 UDP 目录 + 群代表成员表替代 BGP-LS 全量倒入；含大流程(REP_LIST/MEMBER_LIST)+实测日志、`debug bgp midr [discovery]` 调试频道、连接碰撞改进方向、部署顺序坑。
 
 ## ⛔ 提交红线
 
