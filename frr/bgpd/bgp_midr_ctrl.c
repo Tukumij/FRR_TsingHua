@@ -40,8 +40,6 @@ struct midr_ctrl_pending {
 	int retries_left;
 };
 
-static void midr_try_connect(struct bgp *bgp,
-			     const struct midr_node_entry *entry);
 static void midr_ctrl_send_req(struct bgp_midr *mi, struct in_addr dst,
 			       uint8_t type, uint32_t target_group);
 static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
@@ -61,30 +59,6 @@ static void midr_su_from_in_addr(union sockunion *su, struct in_addr a)
 	p.prefixlen = IPV4_MAX_BITLEN;
 	p.u.prefix4 = a;
 	prefix2sockunion(&p, su);
-}
-
-/* ------------------------------------------------------------------ */
-/* Policy                                                               */
-/* ------------------------------------------------------------------ */
-
-/*
- * Returns true if a BGP session should be established with the given node.
- * All rejection conditions are listed explicitly so new rules can be added
- * without touching the caller.
- */
-static bool midr_policy_should_peer(struct bgp *bgp,
-				    const struct midr_node_entry *entry)
-{
-	if (entry->is_self)
-		return false;
-
-	/* TODO: add domain-specific rules here, e.g.:
-	 *   if (entry->group_id != bgp->midr_info->local_group_id) return false;
-	 *   if (!(entry->capabilities & MIDR_CAP_ROUTING)) return false;
-	 *   if (bgp->established_peers >= max) return false;
-	 */
-
-	return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -395,8 +369,9 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 }
 
 /*
- * New node: learn the rep's member list (table A) into the global view, probe
- * each (I-1), then connect to the whole group via midr_ctrl_connect_group().
+ * New node: learn the rep's member list (table A) into the global view and
+ * probe each (I-1).  Connecting is deferred to the JOIN decision (see ⑥):
+ * only after CL judges the group worth joining does NDS connect_group.
  */
 static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 				       ssize_t n)
@@ -406,7 +381,6 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 		(const struct midr_ctrl_list_hdr *)buf;
 	const struct midr_ctrl_member_item *items;
 	uint16_t count, i;
-	int connected;
 
 	if (n < (ssize_t)sizeof(*hdr))
 		return;
@@ -418,8 +392,9 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 	items = (const struct midr_ctrl_member_item *)(buf + sizeof(*hdr));
 
 	/*
-	 * 第一步：把成员表灌入 global_view 并标记邻居（is_adjacent）+ I-1 探测。
-	 * 必须先灌入，第二步 connect_group 才能从 global_view 找到这些成员。
+	 * ⑥ 先探后判：把成员表灌入 global_view、标记邻居（is_adjacent）并 I-1 探测，
+	 * 但【不在此建连】。建连推迟到 CL 判定入群（JOIN）之后，由
+	 * midr_nds_on_cluster_decision 的 JOIN 分支调 connect_group。
 	 */
 	for (i = 0; i < count; i++) {
 		if (IPV4_ADDR_SAME(&items[i].rid, &bgp->router_id))
@@ -432,18 +407,17 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 			      &items[i].rid, ntohl(items[i].group_id));
 	}
 
-	/* 第二步：连接该群全部已知成员（复用 connect_group，替换原裸 for）。 */
-	connected = midr_ctrl_connect_group(bgp, mi->join_group_id);
-
-	mi->join_members = connected;
+	/* 收到成员列表响应 → 停止重传 MEMBER_LIST_REQ（UDP 重传队列机制）。 */
 	midr_ctrl_drop_pending(mi, MIDR_CTRL_MEMBER_LIST_REQ);
-	MIDR_FLOW_LOG("MIDR 加入：收到成员列表 — 连接群 %u 的 %d 个成员",
-		      mi->join_group_id, connected);
+
 	/*
-	 * 不在此清 join_in_progress / join_phase：成员探测的 I-5 回灌
-	 * （PROBING_MEMBERS 阶段）会触发 MEMBER_PROBE_DONE → CL JOIN →
-	 * midr_nds_on_cluster_decision 收尾阶段。
+	 * 探完整批成员后，编排层显式发 MEMBER_PROBE_DONE，交 CL 评估是否入群
+	 * （I-7 JOIN/CREATE）。一整批只发一次。不在此清 join_phase：收尾在
+	 * midr_nds_on_cluster_decision 的 JOIN/CREATE 分支。
 	 */
+	MIDR_FLOW_LOG("MIDR 加入：收到群 %u 成员列表，探测完成 → MEMBER_PROBE_DONE",
+		      mi->join_group_id);
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_MEMBER_PROBE_DONE);
 }
 
 /* Read one control datagram and dispatch on its type. */
@@ -504,7 +478,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 			  &msg.requester_rid, &msg.requester_transport,
 			  (unsigned int)req.asn, target_group);
 
-		midr_try_connect(bgp, &req);
+		midr_ctrl_connect(bgp, &req);
 		break;
 	}
 	case MIDR_CTRL_REP_LIST_REQ:
@@ -611,8 +585,7 @@ void midr_ctrl_finish(struct bgp *bgp)
 /* Peer lifecycle                                                       */
 /* ------------------------------------------------------------------ */
 
-static void midr_try_connect(struct bgp *bgp,
-			     const struct midr_node_entry *entry)
+void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
 {
 	union sockunion su;
 	struct prefix locator;
@@ -712,12 +685,6 @@ static void midr_try_disconnect(struct bgp *bgp,
 /* Public interface (called from bgp_midr.c / NDS)                     */
 /* ------------------------------------------------------------------ */
 
-void midr_ctrl_on_node_update(struct bgp *bgp, struct midr_node_entry *entry)
-{
-	if (midr_policy_should_peer(bgp, entry))
-		midr_try_connect(bgp, entry);
-}
-
 void midr_ctrl_on_node_remove(struct bgp *bgp, struct midr_node_entry *entry)
 {
 	midr_try_disconnect(bgp, entry);
@@ -745,7 +712,7 @@ int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id)
 			continue;
 		if (entry->group_id != group_id)
 			continue;
-		midr_try_connect(bgp, entry);
+		midr_ctrl_connect(bgp, entry);
 		midr_mark_topology(bgp, entry);
 		count++;
 	}

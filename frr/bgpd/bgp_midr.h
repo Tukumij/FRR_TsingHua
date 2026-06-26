@@ -191,10 +191,10 @@ typedef void (*midr_global_view_cb)(struct bgp *bgp,
 				    const struct midr_global_view *gv);
 
 /*
- * 新节点加入流程所处的阶段。PM 探测一个地址时并不知道这是"探群代表"还是
- * "探群成员"；NDS 用本阶段状态，在 PM 经 I-5 回灌时决定该发 REP_PROBE_DONE
- * 还是 MEMBER_PROBE_DONE（IDLE 时按稳态 NODE_CHANGE 处理）。PM 因此无需感知
- * rep/member 语义。
+ * 新节点加入流程所处的阶段。仅用于 midr_nds_on_cluster_decision 的幂等 guard
+ * （RECOMMEND 只在 PROBING_REPS、JOIN/CREATE 只在 PROBING_MEMBERS 处理）与
+ * `show midr join` 展示。trigger（REP/MEMBER_PROBE_DONE）由编排层在"探完一批"
+ * 后显式 notify_cl，不在 I-5 回灌时按本阶段推导。
  */
 enum midr_join_phase {
 	MIDR_JOIN_IDLE = 0,	   /* 未在加入流程中（稳态） */

@@ -182,7 +182,9 @@ struct midr_node_entry {             /* §2.3 全局视图里的一个节点（�
     bool has_transport_addr;
     time_t last_seen;                /* 最近一次 keepalive（本地时钟） */
     bool is_group_rep, is_self;
-    bool is_adjacent;                  /* 仅泛洪收到=false；建了探测/会话关系=true。
+    bool is_adjacent;                  /* 仅泛洪/仅探测未纳入=false；已决定纳入为邻居=true。
+                                           （稳态发现里 should_peer 通过才置 true，探测本身不自动置；
+                                           join 第二段一进来即已决定评估整群，learn 时即 true。）
                                            CL/PM 的"邻居质量全图"只看 true 子集。
                                            与 on_node_nlri 逐字段更新正交，泛洪不会清掉它。 */
     struct midr_node_hash_item hash_item;
@@ -203,8 +205,8 @@ struct midr_rep_entry {              /* 群代表目录项（引导节点静态�
 
 ```c
 enum midr_join_phase {                   /* 【本次新增】加入流程当前阶段。
-                                           PM 探测完经 I-5 回灌时，NDS 据此决定发哪个 trigger，
-                                           PM 因此无需感知 rep/member 语义。 */
+                                           仅用于 on_cluster_decision 幂等 guard + show midr join；
+                                           trigger 由编排层"探完一批"后显式发，不在此推导。 */
     MIDR_JOIN_IDLE = 0,                 /* 未在加入流程（稳态） */
     MIDR_JOIN_PROBING_REPS,             /* 正在探测群代表 */
     MIDR_JOIN_PROBING_MEMBERS,          /* 正在探测目标群成员 */
@@ -234,13 +236,15 @@ enum midr_join_phase {                   /* 【本次新增】加入流程当前
 
 ### 3.1 角色与分层发现
 
-- **引导节点（bootstrap）**：持有一份**群代表目录**（`midr rep group <N> transport <IP> remote-as <ASN>`），通过 **UDP 控制通道**回应新节点的 `REP_LIST_REQ`，告诉它“哪些群、各群代表在哪”。
-- **群代表（group-rep）**：持有本群**成员表**，回应 `MEMBER_LIST_REQ`。
-- **新节点**：先 UDP 问引导拿群代表目录（REP_LIST），再问群代表拿成员（MEMBER_LIST），探测后决定入哪个群，**而不是**把整张 BGP-LS 表全量倒过来。
+| 角色 | 持有什么 | 做什么 | 怎么配置（角色命令） |
+|------|----------|--------|----------------------|
+| **引导节点**（bootstrap） | 一份**群代表目录** | 经 **UDP 控制通道**回应新节点，告诉它“哪些群、各群代表在哪” | `midr role bootstrap` ＋ 目录项 `midr rep group <N> transport <IP> remote-as <ASN>` |
+| **群代表**（group-rep） | 本群**成员表** | 回应新节点索要的成员列表 | `midr role group-rep` |
+| **新节点**（newnode） | —（待加入的节点） | 先问引导拿群代表目录、再问群代表拿成员，探测后决定入哪个群（**而非**把整张 BGP-LS 表全量倒过来） | —（无需角色配置） |
 
 ### 3.2 加入时序（端到端，两段决策）
 
-加入分两段——**第一段**：探各个群代表→CL 选出最优群→向该代表要成员列表；**第二段**：成员入表+逐个探测→CL 评估是否入群：
+加入分两段——**第一段**：探各个群代表→CL 选出最优群→向该代表要成员列表；**第二段**：成员入表+逐个探测（**只探不连**）→CL 评估是否入群→**入群确认后才通告群号并与成员建连**：
 
 ```mermaid
 sequenceDiagram
@@ -264,19 +268,22 @@ sequenceDiagram
     Note over CL: 骨架：取目录首条代表<br/>真实：基于指标选最优（待填充）
     CL-->>NEW: I-7 RECOMMEND（推荐群 X 的代表）
 
-    NEW->>NEW: join_phase = PROBING_MEMBERS<br/>重发本地 Node NLRI（TLV1185 = 选定 group）
+    NEW->>NEW: join_phase = PROBING_MEMBERS
     NEW->>REP: MEMBER_LIST_REQ（group X）
     REP-->>NEW: MEMBER_LIST_RESP（本群成员，含代表）
 
-    Note over NEW: === 第二段：成员入表/探测 → CL 评估入群 ===
+    Note over NEW: === 第二段：成员入表/探测 → CL 评估入群（只探不连）===
     loop 每个成员
         NEW->>NEW: 灌入 global_view（is_adjacent=1）+ I-1 启动探测
-        NEW->>MEM: midr_try_connect + PEER_REQUEST
-        MEM-->>NEW: 反向回连 → 多跳 eBGP/BGP-LS Established
     end
     NEW->>CL: I-3 全局视图（trigger=MEMBER_PROBE_DONE）
     Note over CL: 骨架：默认满足入群<br/>真实：≥5节点阈值（待队友填）
     CL-->>NEW: I-7 JOIN group=X
+    NEW->>NEW: 入群后才通告群号（TLV1185 = group X，group-id 0→X re-originated）
+    loop 每个成员（含代表）
+        NEW->>MEM: connect_group：midr_ctrl_connect + PEER_REQUEST
+        MEM-->>NEW: 反向回连 → 多跳 eBGP/BGP-LS Established
+    end
     NEW->>NEW: join_phase = IDLE（回稳态）
 ```
 
@@ -320,7 +327,7 @@ PM 的实现集中在这个文件，它与 NDS 的接缝是双向的：
 - **PM → NDS（出口）**：在 `bgp_midr_pm.c` 里调 `midr_nds_on_link_update(bgp, node_id, status, ..., short_term, long_term)`（I-5），把指标回灌给 NDS。
 - **现状**：`midr_pm_fake_metrics()` 造合成指标（随机 RTT / 0 丢包 / 定值带宽），`midr_pm_probe_timer()` 周期性遍历已建会话的节点推 I-5，让 I-5 管道先端到端跑通。这两处后续替换为真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数。
 
-**`add_target` 的调用来源**：有三处——发现阶段决定建邻居时、join 第一段（探群代表）、join 第二段（探群成员）。PM 只管”给我一个地址，告诉我指标”，不关心这个地址是代表还是成员。NDS 侧有个 `join_phase` 记录当前加入阶段，PM 探测完经 I-5 回灌时，NDS 自己按阶段决定发 REP_PROBE_DONE 还是 MEMBER_PROBE_DONE——PM 不需要感知 rep/member 语义。
+**`add_target` 的调用来源**：有三处——发现阶段决定探测时、join 第一段（探群代表）、join 第二段（探群成员）。PM 只管”给我一个地址，告诉我指标”，不关心这个地址是代表还是成员。**REP_PROBE_DONE / MEMBER_PROBE_DONE 不在 I-5 回灌时由 NDS 推导，而是由编排层（`midr_join_on_rep_list` / `recv_member_list`）在“探完一整批”后显式 `notify_cl` 发出**；`on_link_update`(I-5) 只更新 link_entry + E-1、不掺 trigger 判断。`join_phase` 仅用于 `on_cluster_decision` 幂等 guard + `show midr join`。
 
 **`probe_timer`（稳态周期探测）**：`midr_pm_init` 时挂起，每轮对已建连邻居做周期探测并经 I-5 回灌。
 
@@ -330,7 +337,7 @@ PM 的实现集中在这个文件，它与 NDS 的接缝是双向的：
 
 I-3 是**一对**，归属要分清，别写重：
 
-- **NDS 侧（由 NDS 提供）**：`midr_nds_notify_cl(bgp, trigger)` 是 **NDS 的“发送端”**，决定“何时推、推什么”。它在 6 处节点事件被调用（节点发现/变更/过期/周期同步等），内部触发 `mi->cl_callback(bgp, trigger, gv)`。
+- **NDS 侧（由 NDS 提供）**：`midr_nds_notify_cl(bgp, trigger)` 是 **NDS 的“发送端”**，决定“何时推、推什么”。它在节点表事件（增删/能力变更/过期）、周期同步定时器、以及 join 编排“探完一批 rep/member”等处被调用，内部触发 `mi->cl_callback(bgp, trigger, gv)`。
 - **CL 侧（需要填充）**：注册进 `cl_callback` 的回调 `midr_cl_on_global_view(bgp, trigger, gv)` 是**“接收端”**，是 CL 真正的入口。
 
 > 一句话边界：**`midr_nds_notify_cl` 是 NDS 端的“发”，回调 `midr_cl_on_global_view` 是 CL 端的“收”。** `notify_cl` 由 NDS 提供，不需要在 CL 侧实现。
@@ -380,8 +387,10 @@ I-3 / I-5 整条通知链路是通的，只是数据/决策当前是占位（见
 | 事件来源 | 触发什么 | 通路 |
 |----------|----------|------|
 | 节点表变更（新增/撤销/过期/能力变更） | `midr_nds_notify_cl(NODE_CHANGE)` | I-3 |
-| 链路探测反馈（PM 每次探测完成） | `midr_nds_on_link_update` → 按 join_phase 选 trigger → `notify_cl` | I-5 → I-3 |
-| 周期同步定时器 | `midr_nds_notify_cl(PERIODIC_SYNC)` | I-3 |
+| join 探完一整批 rep / member | 编排层显式 `notify_cl(REP_/MEMBER_PROBE_DONE)`（一批一次） | I-3 |
+| 周期同步定时器（30s） | `midr_nds_notify_cl(PERIODIC_SYNC)` | I-3 |
+
+> **`on_link_update`(I-5) 不再 notify CL**，只更新 link_entry + E-1。join 期的 PROBE_DONE 改由编排层“探完一批”后显式发（避免每个目标各 notify 一次）；稳态则靠上表 NODE_CHANGE + PERIODIC_SYNC 兜底——稳态链路指标每 10s 刷新，但 RTT 高频微小抖动不值得每条都惊动 CL 重新分群，只在「节点真正增删 / 能力变更」时发 NODE_CHANGE 让 CL 针对性重评估，再加每 30s 一次 PERIODIC_SYNC 全量重评估（兜住“长期性能持续低于门槛”这类渐变）。
 
 ### 5.3 两个节点如何连接
 
@@ -410,7 +419,72 @@ sequenceDiagram
 
 ## §6 实验拓扑与跑实验
 
-### 6.1 两套拓扑
+### 6.1 命名与参数规范（拓扑相关）
+
+`midr-join.clab.yaml`（10 节点）里所有节点名、地址、ASN 都不是随手取的，而是按统一规律派生——读懂这套规律即可推算/复现任意节点，也便于改拓扑时保持一致。
+
+**枢纽：节点编号 NN**
+
+> 每个节点有个两位编号 **NN = 群号 × 10 + 角色序**（角色 a=1 / b=2 / c=3）；特殊的 `newnode` 取 **99**。
+> 下面所有身份、地址、ASN 都由 NN 派生。
+
+**命名 / 参数派生规律**
+
+| 项目 | 规律 | 例（g2b，NN=22） |
+|------|------|------------------|
+| 节点名 / hostname | `g<群><角色字母>`（角色字母 a/b/c）；特殊节点 `newnode` | g2b |
+| clab 容器名 | `clab-<拓扑名>-<节点名>` = `clab-midr-join-<节点名>` | clab-midr-join-g2b |
+| ASN | `650NN` | 65022 |
+| router-id（身份） | `10.0.0.NN` | 10.0.0.22 |
+| transport-address / loopback（定位） | `10.99.0.NN/32`，**lo 接口地址 == transport-address** | 10.99.0.22 |
+| group-id | = 群号 G；`newnode` 加入前不配（动态选群） | 2 |
+| 角色 | 每群 **a 节点 = 群代表（group-rep）**；**g1a 额外兼引导（bootstrap）**；其余普通成员 | member |
+
+> 身份（router-id）与定位（transport-address）为何分开，见 §2.1。
+
+**全节点对照表**
+
+| 节点 | ASN | router-id | transport / lo | group | 角色 |
+|------|-----|-----------|----------------|-------|------|
+| g1a | 65011 | 10.0.0.11 | 10.99.0.11 | 1 | bootstrap + group-rep |
+| g1b | 65012 | 10.0.0.12 | 10.99.0.12 | 1 | member |
+| g1c | 65013 | 10.0.0.13 | 10.99.0.13 | 1 | member |
+| g2a | 65021 | 10.0.0.21 | 10.99.0.21 | 2 | group-rep |
+| g2b | 65022 | 10.0.0.22 | 10.99.0.22 | 2 | member |
+| g2c | 65023 | 10.0.0.23 | 10.99.0.23 | 2 | member |
+| g3a | 65031 | 10.0.0.31 | 10.99.0.31 | 3 | group-rep |
+| g3b | 65032 | 10.0.0.32 | 10.99.0.32 | 3 | member |
+| g3c | 65033 | 10.0.0.33 | 10.99.0.33 | 3 | member |
+| newnode | 65099 | 10.0.0.99 | 10.99.0.99 | （加入后定） | 新节点 |
+
+**接口 / 链路地址规范（点对点 /30，三类网段）**
+
+| 链路类型 | 网段规律 | 端点分配 | 实例 |
+|----------|----------|----------|------|
+| 群内骨干链路 | `10.<G>.<k>.0/30`（G=群号；k=链路序：a–b=1，b–c=2） | 上游节点 .1 / 下游节点 .2 | g1b–g1c = 10.1.2.0/30（g1b .1，g1c .2） |
+| 群间互联（g1a 中枢 ↔ 各群代表） | `10.0.1<G>.0/30` | g1a 端 .1 / 对端代表 .2 | g1a–g3a = 10.0.13.0/30（g1a .1，g3a .2） |
+| 引导链路（g1a ↔ newnode） | `10.0.9.0/30` | g1a .1 / newnode .2 | 10.0.9.0/30（g1a 10.0.9.1，newnode 10.0.9.2） |
+
+**地址块总览**
+
+| 网段 | 用途 |
+|------|------|
+| `10.0.0.0/24` | router-id（身份）空间，`10.0.0.NN` |
+| `10.99.0.0/24` | transport-address / loopback（定位）空间，`10.99.0.NN/32` |
+| `10.<G>.<k>.0/30` | 群内骨干 P2P 链路 |
+| `10.0.1<G>.0/30` | 群间互联（代表 ↔ g1a）P2P 链路 |
+| `10.0.9.0/30` | 引导链路（g1a ↔ newnode） |
+| ASN `650NN` | 均落在私有 ASN 段 64512–65534 |
+
+**预置静态路由**
+
+- `newnode`：`ip route 10.99.0.0/24 10.0.9.1` —— 建任何会话前即可经 g1a 触达整个 loopback 网段。
+- `g1a`：`ip route 10.99.0.99/32 10.0.9.2` —— 反向回到 newnode 的 loopback。
+- 为什么需要，见 §6.4（先有鸡还是先有蛋：loopback 可达性 vs BGP 会话）。
+
+> `ansible-inventory.yml` / `nornir-simple-inventory.yml` / `topology-data.json` 沿用同一套节点名与地址；改拓扑时按本节规律同步。
+
+### 6.2 两套拓扑
 
 **3 节点** `topo.clab.yaml`（BGP-LS 基础验证）：
 
@@ -458,7 +532,25 @@ graph TD
     class NEW new;
 ```
 
-### 6.2 命令含义（以 `newnode` 与 `g1a` 为例）
+**目录结构（配置在哪、改哪）**
+
+```text
+containerlab/
+├─ topo.clab.yaml          # 拓扑定义①：3 节点（谁连谁 / 节点清单）
+├─ midr-join.clab.yaml     # 拓扑定义②：10 节点（分层发现 / 新节点加入）
+├─ configs/                # 拓扑① 的节点配置（router1~3，结构同下）
+├─ configs-midr/           # 拓扑② 的节点配置（g1a~g3c + newnode）
+│   └─ newnode/            #   每个节点一个目录，内含两个文件（以 newnode 为例）：
+│        ├─ frr.conf       #     ← 节点路由配置：接口IP / BGP / MIDR 命令（改/看就改这个）
+│        └─ daemons        #     ← 开哪些 FRR 守护进程（newnode：bgpd/zebra/staticd=yes，其余 no）
+├─ clab-bgp-test/          # deploy 自动生成（拓扑① 运行产物，别手改）
+└─ clab-midr-join/         # deploy 自动生成（拓扑② 运行产物，别手改）
+```
+
+- **改节点**（IP / BGP / MIDR 命令）→ 改 `configs[-midr]/<节点>/frr.conf`，再 `clab deploy` 生效。
+- **改拓扑**（加减节点 / 改连线）→ 改对应的 `*.clab.yaml`。
+
+### 6.3 命令含义（以 `newnode` 与 `g1a` 为例）
 
 **`newnode`（`configs-midr/newnode/frr.conf`）**——一个待加入的新节点：
 
@@ -473,31 +565,66 @@ router bgp 65099
 ip route 10.99.0.0/24 10.0.9.1      # 静态路由：经 g1a 到达所有节点 loopback 网段
 ```
 
-**`g1a`（`configs-midr/g1a/frr.conf`）**——引导节点 + 群1代表：
+**`g1a`（`configs-midr/g1a/frr.conf`，完整配置 + 逐行注释）**——引导节点 + 群1代表。每条命令的含义见块内注释：
 
 ```ini
-router bgp 65011
- bgp router-id 10.0.0.11
- midr transport-address 10.99.0.11
- neighbor 10.0.12.2 remote-as 65021    # 与 g2a 的 eBGP（群间互联）
- neighbor 10.0.13.2 remote-as 65031    # 与 g3a
- neighbor 10.1.1.2  remote-as 65012    # 与 g1b
- address-family link-state link-state
-  distribute bgp-fabric-link-state
-  neighbor 10.0.12.2 activate          # 在这些 peer 上激活 BGP-LS
-  neighbor 10.0.13.2 activate
-  neighbor 10.1.1.2  activate
- midr group-id 1                        # 本节点群号
- midr role bootstrap                    # 角色：引导节点
- midr role group-rep                    # 角色：群代表
- midr rep group 1 transport 10.99.0.11 remote-as 65011   # 引导目录：群->代表
- midr rep group 2 transport 10.99.0.21 remote-as 65021
- midr rep group 3 transport 10.99.0.31 remote-as 65031
+frr version 10.7.0-dev           # 生成此配置的 FRR 版本，纯元信息，不影响行为
+frr defaults traditional         # 选 "traditional" 默认值档位（决定一批未显式项的隐含默认）
+hostname g1a                     # 设备主机名，影响 vtysh 提示符；这里即节点名
+!                                # '!' 开头整行是注释/分隔，全文用它隔段
+! ===== 接口与地址（身份/定位/链路三类地址都在这）=====
+interface eth1
+ ip address 10.0.12.1/30         # 群间互联 g1a↔g2a，g1a 占 .1（对端 g2a = 10.0.12.2）
 !
-ip route 10.99.0.99/32 10.0.9.2        # 静态路由：到达 newnode 的 loopback
+interface eth2
+ ip address 10.0.13.1/30         # 群间互联 g1a↔g3a，g1a 占 .1（对端 g3a = 10.0.13.2）
+!
+interface eth3
+ ip address 10.1.1.1/30          # 群内骨干 g1a↔g1b，g1a 占 .1（对端 g1b = 10.1.1.2）
+!
+interface eth4
+ ip address 10.0.9.1/30          # 引导链路 g1a↔newnode，新节点经此向 g1a 发起加入
+!
+interface lo
+ ip address 10.99.0.11/32        # 环回口 = g1a 的 transport-address（定位/可达地址），跨节点建连/探测都用它
+!
+! ===== BGP 进程主体 =====
+router bgp 65011                 # 启动 BGP，本地 AS=65011（每个 MIDR 节点一个独立 AS，跑 eBGP）
+ bgp router-id 10.0.0.11         # 路由器 ID = g1a 的“身份”，也是 MIDR 节点表哈希键（与 transport 解耦，见 §2.1）
+ no bgp ebgp-requires-policy     # 关掉“eBGP 必须配进出策略才放行路由”（RFC 8212）；实验省去 route-map
+ midr transport-address 10.99.0.11   # 【MIDR】声明本节点传输地址=lo，会编进 Node NLRI 的 TLV 1188
+ neighbor 10.0.12.2 remote-as 65021  # BGP 邻居 g2a（经 eth1 直连建 eBGP）
+ neighbor 10.0.13.2 remote-as 65031  # BGP 邻居 g3a（经 eth2）
+ neighbor 10.1.1.2 remote-as 65012   # BGP 邻居 g1b（经 eth3）；这三个都用“接口地址”配的静态邻居
+ !
+ ! ===== 地址族 1：IPv4 单播（打通底层可达性）=====
+ address-family ipv4 unicast
+  redistribute connected         # 把直连路由（含 lo 的 10.99.0.11/32）注入 BGP，别人才学得到到本节点 loopback 的路由
+  redistribute static            # 把静态路由（下方 ip route）也注入 BGP
+ exit-address-family
+ !
+ ! ===== 地址族 2：link-state（BGP-LS 承载层，MIDR 靠它传 NLRI）=====
+ address-family link-state link-state  # 进入 BGP-LS 地址族（本项目新增 AFI/SAFI=4/8）；Node/Link NLRI 走这里
+  distribute bgp-fabric-link-state     # 启用 BGP-LS 分发（产生/转发 link-state NLRI），MIDR 收发包总开关
+  neighbor 10.0.12.2 activate          # 在 g2a 上激活 BGP-LS（只有 activate 了才交换 link-state NLRI）
+  neighbor 10.0.13.2 activate          # 在 g3a 上激活
+  neighbor 10.1.1.2 activate           # 在 g1b 上激活；activate 与否也是 `show midr neighbors` 判定“是不是 MIDR 会话”的依据
+ exit-address-family
+ !
+ ! ===== MIDR 角色与引导目录（g1a 的特殊身份）=====
+ midr group-id 1                 # 【MIDR】本节点属群 1，编进 Node NLRI 的 TLV 1185
+ midr role bootstrap             # 【MIDR】引导节点：持群代表目录，经 UDP 5859 回应 REP_LIST_REQ（能力位 BOOTSTRAP→TLV 1187）
+ midr role group-rep             # 【MIDR】群代表：持本群成员表，回应 MEMBER_LIST_REQ（能力位 GROUP_REP→TLV 1187）
+ midr rep group 1 transport 10.99.0.11 remote-as 65011  # 引导目录：群1 代表=g1a 自己（transport / AS）
+ midr rep group 2 transport 10.99.0.21 remote-as 65021  # 引导目录：群2 代表=g2a
+ midr rep group 3 transport 10.99.0.31 remote-as 65031  # 引导目录：群3 代表=g3a
+!
+! ===== 静态路由 =====
+ip route 10.99.0.99/32 10.0.9.2  # 到 newnode loopback 的静态路由，下一跳=newnode eth1；破解“先有鸡先有蛋”（见 §6.4）
+!
 ```
 
-### 6.3 引导节点为什么要配静态路由
+### 6.4 引导节点为什么要配静态路由
 
 **因为存在“先有鸡还是先有蛋”**：新节点要加入，得先能**到达各节点的 loopback（transport-address）**去建 eBGP / UDP 探测；但 loopback 的可达性正常是靠 BGP 学来的，而 BGP 会话又还没建。所以在引导链路上**预置静态路由**把这个环打开：
 
@@ -506,7 +633,7 @@ ip route 10.99.0.99/32 10.0.9.2        # 静态路由：到达 newnode 的 loopb
 
 > **部署顺序坑**：群内骨干（g1a–g3c）应先起、BGP-LS/MIDR 收敛后，再起 `newnode`；否则 newnode 问引导要目录时，引导自己的群代表/成员视图还没建好，会拿到空表。
 
-### 6.4 完整跑一遍
+### 6.5 完整跑一遍
 
 ```bash
 clab deploy -t containerlab/midr-join.clab.yaml
@@ -574,13 +701,22 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 3. **PM 真实探测**：现为合成指标（`midr_pm_fake_metrics`），替换为真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数。PM 异步化后”读指标→建连→通知 CL”须改为 I-5 continuation（§4.2）。
 4. **CL 真实算法**：选最优 rep（基于 is_adjacent 邻居链路指标）、入群 ≥5 节点阈值、CREATE/SPLIT 条件。
 5. **join 两段”等探齐”异常**：join 两段各自依赖 PM 反馈触发 DONE——一段是 REP_PROBE_DONE（等群代表探测完成），二段是 MEMBER_PROBE_DONE（等成员探测完成）——若某目标节点中途下线，对应的 DONE 可能永不触发。当前靠”探到即推进”跑正常流程，后续做超时/计数兜底。
-6. **discovery 阶段 notify 聚合（debounce）**：PM stub 同步触发致每个新邻居各 notify 一次，异步不根治。可选优化：加 debounce timer 批量聚合。
-7. **主动/被动下线处理不完善**：节点主动下线（graceful）处理不全；被动下线（失联）似乎尚未处理。
-8. **下线后 links 表对应条目未清理**：`on_node_withdraw` / expire 删了 node 但漏了对应 link_entry。
+6. **discovery 阶段 notify 聚合（debounce）**：join 期已改为编排层“探完一批一次 notify”（不再每目标一次）；稳态发现仍是每个新同群邻居各 notify(NODE_CHANGE) 一次，低频可接受，需要时再加 debounce。
+7. **主动/被动下线处理不完善**：节点主动下线（graceful）处理不全；被动下线（失联）尚未处理。`on_link_update` 瘦身后，链路 DOWN 的“询问其他邻居确认失效”也无处触发（待真实 PM + 被动下线一并做）。
+8. **links 表条目未清理**：① 下线（`on_node_withdraw` / expire）删了 node 但漏了对应 link_entry；② `on_node_discovered` 中 should_peer=false 的节点探测后也会残留 link_entry。
 9. **`midr group-id` 改组不重收敛**（已知 bug）：改组后动态会话不与新群建连、也不断旧群。
 10. **控制层自动 peering 默认关**（`bgp_midr_ctrl.*`：自动 peering 入口被注释、未启用；本就不在 NDS/PM/CL 设计内）。
 11. **UDP 5859 控制通道暂无鉴权**。
 12. `bgp_neighbor_store.*` 已搁置、不再维护。
+13. **CREATE 自建群未完善**：CL 判定 CREATE 时本节点没有现成成员可建连（与 JOIN 不同），且需清空 global_view 的 nodes/link_entry（评估候选群时灌入的节点不属于新群）。代码已留注释/TODO。
+14. **探测生命周期 / 统一停探时机**：不 peer（发现 should_peer=false）、回退换群（没选中的 rep / 旧候选群成员）、节点失效时何时 `remove_target` 停探，待 PM 异步化 + CL 回退语义（设计文档 §1.1 次优代表回退，I-7 表达待与 CL owner 敲定）一起设计；stub 下 remove_target 是空操作，本轮未加。
+15. **稳态性能变化门控 notify**：稳态下“性能显著变化”才 notify(NODE_CHANGE) —— 在 `midr_pm_probe_timer` 加变化幅度判断（新指标 vs 旧指标超阈值才发）；stub 假数据随机抖动会乱触发，本轮未实装。
+
+---
+
+## §9 疑惑点（存疑待讨论，区别于上面“确定要做”的待办）
+
+1. **E-1 每个探测周期都重发一条 Link NLRI**：`on_link_update` → `midr_e1_write_to_bgpls` → `bgp_ls_originate_bgp_link`，即每测一次性能就向 BGP-LS 通告一次。这是设计/实现文档的既定数据流（设计文档 §2.1“全局视图更新即同时触发 I-3 和 E-1”），故本轮**不改**；但稳态下每 10s × 每个邻居都重发，频率偏高，将来可考虑 E-1 去抖 / 指标变化阈值触发来降频。
 
 ---
 

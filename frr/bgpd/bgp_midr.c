@@ -170,15 +170,16 @@ static bool midr_discovery_should_peer(struct bgp *bgp,
 
 /*
  * 收到一条经 BGP-LS 泛洪学到的节点后的接收侧反应（相当于 bootstrap 加入编排
- * 的单节点镜像版）：
+ * 的单节点镜像版）。次序：粗筛 → 测性能 → 判断是否 peer → 直连：
  *
- *   1. 粗筛        -> 是否值得探测？（midr_discovery_filter，stub）
- *   2. 是否建邻居  -> midr_discovery_should_peer（保守 stub：本群匹配）
- *   3. 成为邻居    -> 标记 is_adjacent + I-1 探测 + midr_ctrl_on_node_update
+ *   1. 粗筛       -> 是否值得探测？（midr_discovery_filter，stub）
+ *   2. 测性能     -> I-1 启动探测（同步把指标灌进 link_entry，供下一步判断）
+ *   3. 是否 peer  -> midr_discovery_should_peer（保守 stub：本群匹配；未来读指标）
+ *   4. 成为邻居   -> 标记 is_adjacent + 直连 midr_ctrl_connect + 显式 notify
  *
- * 注意：成为邻居后，探测的 I-5 回灌会带正确 trigger 通知 CL（稳态为
- * NODE_CHANGE）；这里【不再】单独 notify_cl —— 否则在 NLRI 逐条解析循环里会对
- * 每个节点重复通知，且非邻居也会被误通知。非邻居只观测，不探测、不进 links 表。
+ * is_adjacent 只在【确定 peer 后】才置 true（语义="已决定纳入为邻居"，而非
+ * "已探测过"）；不通过则保持 false。探测的 I-5 回灌只更新 link_entry、不 notify，
+ * 故这里在确定建邻居后显式 notify(NODE_CHANGE) 让 CL 重评估。
  */
 static void midr_nds_on_node_discovered(struct bgp *bgp,
 					struct midr_node_entry *entry)
@@ -189,21 +190,24 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
 	if (!midr_discovery_filter(bgp, entry))
 		return;
 
-	/* 2. 决定是否建邻居（保守 stub）。 */
+	/* 2. 测性能：I-1 启动对其真实可达地址（TLV 1188，而非不可路由的
+	 * router-id）的探测。stub 同步把指标灌进 link_entry。 */
+	midr_node_get_locator(entry, &locator);
+	midr_pm_add_target(bgp, &locator, MIDR_SRC_GOSSIP, entry->capabilities);
+
+	/* 3. 判断是否建邻居（保守 stub：本群匹配；未来基于 link_entry 指标）。 */
 	if (!midr_discovery_should_peer(bgp, entry)) {
-		MIDR_LOG("MIDR 发现：节点 %pFX 群 %u -> 仅观测（非邻居）",
+		MIDR_LOG("MIDR 发现：节点 %pFX 群 %u -> 仅探测，不建邻居",
 			 &entry->node_id, entry->group_id);
+		/* TODO（探测生命周期）：不建邻居时此处应 I-2 停探 + 清残留
+		 * link_entry；stub 下 remove_target 是空操作，待 PM 异步化统一做。 */
 		return;
 	}
 
-	/*
-	 * 3. 成为邻居：标记 is_adjacent，I-1 启动对其真实可达地址（TLV 1188，
-	 * 而非不可路由的 router-id）的探测，并建会话。
-	 */
+	/* 4. 成为邻居：确定 peer 后才标 is_adjacent，直连，并显式通知 CL。 */
 	entry->is_adjacent = true;
-	midr_node_get_locator(entry, &locator);
-	midr_pm_add_target(bgp, &locator, MIDR_SRC_GOSSIP, entry->capabilities);
-	midr_ctrl_on_node_update(bgp, entry);
+	midr_ctrl_connect(bgp, entry);
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
 
 	MIDR_FLOW_LOG("MIDR 发现：节点 %pFX 群 %u -> 建邻居（探测+建连）",
 		      &entry->node_id, entry->group_id);
@@ -633,24 +637,15 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 	midr_e1_write_to_bgpls(bgp, link);
 
 	/*
-	 * I-3：把更新后的全局视图交给 CL。trigger 归属由加入阶段决定——
-	 * PM 只管探测、不感知 rep/member，由 NDS 在此按 join_phase 区分：
-	 *   PROBING_REPS    -> REP_PROBE_DONE（CL 选最优代表）
-	 *   PROBING_MEMBERS -> MEMBER_PROBE_DONE（CL 评估入群）
-	 *   其余 / 链路 DOWN -> NODE_CHANGE（稳态评估）
+	 * 此处【不】notify CL。I-5 只负责更新 link_entry + E-1。把全局视图交给 CL
+	 * （I-3）的时机由编排层决定：
+	 *   - join 探群代表/成员：由 midr_join_on_rep_list / recv_member_list 在
+	 *     "探完一整批"后显式发 REP_PROBE_DONE / MEMBER_PROBE_DONE；
+	 *   - 稳态：节点表增删/能力变更发 NODE_CHANGE，周期定时器发 PERIODIC_SYNC。
+	 * 这样既不让 I-5 入口掺编排判断，又消除"每条探测各 notify 一次"。
+	 * TODO：① 稳态"性能显著变化才 notify(NODE_CHANGE)"的门控（落点 probe_timer，
+	 *       现 stub 假数据会乱触发故不实装）；② status==DOWN 的失效确认。
 	 */
-	enum midr_trigger_type trigger;
-
-	if (status == MIDR_LINK_DOWN)
-		trigger = MIDR_TRIGGER_NODE_CHANGE;
-	else if (mi->join_phase == MIDR_JOIN_PROBING_REPS)
-		trigger = MIDR_TRIGGER_REP_PROBE_DONE;
-	else if (mi->join_phase == MIDR_JOIN_PROBING_MEMBERS)
-		trigger = MIDR_TRIGGER_MEMBER_PROBE_DONE;
-	else
-		trigger = MIDR_TRIGGER_NODE_CHANGE;
-
-	midr_nds_notify_cl(bgp, trigger);
 }
 
 /* ===========================================================================
@@ -710,9 +705,11 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		}
 		mi->join_phase = MIDR_JOIN_PROBING_MEMBERS;
 		mi->join_group_id = decision->new_group_id;
-		/* 通告本节点已选定群（TLV 1185）。 */
-		midr_originate_group_update(bgp, decision->new_group_id,
-					    mi->local_group_id);
+		/*
+		 * 此处【不】通告群号——RECOMMEND 只是选定要评估的候选群，尚未真正
+		 * 入群。群号通告（TLV 1185）推迟到 JOIN（CL 判定值得入群后），避免
+		 * "提前开香槟"。join_group_id 仅记录候选群，供后续探成员 / 建连用。
+		 */
 		/* 向推荐的群代表请求成员列表（MEMBER_LIST_REQ）。 */
 		midr_ctrl_send_member_request(bgp,
 					      decision->recommended_rep.u.prefix4,
@@ -733,12 +730,19 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		mi->local_group_id = decision->new_group_id;
 		midr_originate_group_update(bgp, decision->new_group_id,
 					    decision->old_group_id);
+		/*
+		 * ⑥ 入群确认后才与群内成员建连（探成员阶段只探不连）。connect_group
+		 * 遍历 global_view 中 group==new_group_id 的成员（learn_member 已灌入）
+		 * 发起多跳 eBGP。
+		 */
+		mi->join_members =
+			midr_ctrl_connect_group(bgp, decision->new_group_id);
 		/* join 完成回稳态：此后探测的 I-5 回灌按 NODE_CHANGE 处理，
 		 * 不再是 rep/member 段。 */
 		mi->join_phase = MIDR_JOIN_IDLE;
 		mi->join_in_progress = false;
-		MIDR_FLOW_LOG("MIDR I-7：JOIN 群 %u 完成，加入流程结束（回稳态）",
-			      decision->new_group_id);
+		MIDR_FLOW_LOG("MIDR I-7：JOIN 群 %u 完成（建连 %u 个成员），加入流程结束（回稳态）",
+			      decision->new_group_id, mi->join_members);
 		break;
 	case MIDR_DECISION_LEAVE:
 		/* 待办 2：撤销 group-id 通告 + 经 I-2 停止相关探测（未实现）。 */
@@ -756,6 +760,13 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		}
 		mi->local_group_id = decision->new_group_id;
 		midr_originate_group_update(bgp, decision->new_group_id, 0);
+		/*
+		 * TODO（CREATE 自建群待完善）：
+		 *   1. 自建群时没有任何现成节点可建连（与 JOIN 不同），后续需额外处理
+		 *      （如何引导其它节点加入本新群）。
+		 *   2. 需清空 global_view 的 nodes / link_entry —— 之前为评估候选群而
+		 *      探测/灌入的那些节点并不属于这个新群，应清掉以免污染稳态视图。
+		 */
 		mi->join_phase = MIDR_JOIN_IDLE;
 		mi->join_in_progress = false;
 		MIDR_FLOW_LOG("MIDR I-7：CREATE 自建群 %u，加入流程结束（回稳态）",
@@ -971,8 +982,7 @@ void midr_join_on_rep_list(struct bgp *bgp)
 	mi->join_in_progress = true;
 	mi->join_phase = MIDR_JOIN_PROBING_REPS;
 
-	/* I-1：对每个群代表启动探测（PM stub 合成指标并同步经 I-5 回灌，
-	 * 触发 REP_PROBE_DONE）。 */
+	/* I-1：对每个群代表启动探测（PM stub 同步把指标灌进 link_entry，不再 notify）。 */
 	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, node, r)) {
 		struct prefix locator;
 
@@ -981,6 +991,10 @@ void midr_join_on_rep_list(struct bgp *bgp)
 		MIDR_FLOW_LOG("MIDR 加入：I-1 探测群代表 %pI4（群 %u）",
 			      &r->rep_transport, r->group_id);
 	}
+
+	/* 探完整批群代表后，编排层显式发 REP_PROBE_DONE，交 CL 选最优代表
+	 * （I-7 RECOMMEND）。一整批只发一次，避免每个代表各 notify 一次。 */
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_REP_PROBE_DONE);
 }
 
 /* ===========================================================================

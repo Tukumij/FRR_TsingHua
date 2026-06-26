@@ -84,11 +84,12 @@ extern void midr_ctrl_init(struct bgp *bgp);
 extern void midr_ctrl_finish(struct bgp *bgp);
 
 /*
- * Called by bgp_midr.c (NDS) after a node entry is inserted or updated.
- * Evaluates policy and initiates a BGP session if appropriate.
+ * Called by bgp_midr.c (NDS) to initiate a (multi-hop eBGP + BGP-LS) session to
+ * a node, after NDS has decided to peer.  Dedups against an existing peer and
+ * sends a reverse PEER_REQUEST so the far end peers back.
  */
-extern void midr_ctrl_on_node_update(struct bgp *bgp,
-				     struct midr_node_entry *entry);
+extern void midr_ctrl_connect(struct bgp *bgp,
+			      const struct midr_node_entry *entry);
 
 /*
  * Called by bgp_midr.c (NDS) before a node entry is removed (withdraw or
