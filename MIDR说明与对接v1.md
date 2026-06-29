@@ -655,16 +655,21 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 | 原始文件 | 改了什么 | 为什么 |
 |----------|----------|--------|
 | `bgpd/bgpd.c` | `bgp_create()` 内 `bgp_ls_init()` 后调 `bgp_midr_init()`（≈3937）；清理路径调 `bgp_midr_finish()`（≈4759）；注册 CLI `bgp_midr_vty_init()`（≈9381） | MIDR 实例随 BGP 实例创建/销毁、CLI 注册 |
-| `bgpd/bgp_ls.c` | 收包路径调 `midr_nds_on_node_nlri()` / `on_node_withdraw()`（≈772–786）；`bgp_ls_originate_bgp_node()` 内填 TLV 1185/1187/1188 + `midr_nds_local_node_update()`（≈1001–1026） | 收发包接进 MIDR 节点表 |
-| `bgpd/bgp_ls_nlri.{c,h}` | 新增 `bgp_ls_attr` 的 `midr_*` 字段 + present 位；TLV 1185/1186/1187/1188 的 wire 编解码 | 自定义 TLV 落到线缆 |
-| `lib/zebra.h` | 新增 `AFI_BGP_LS = 4`（≈170）、`SAFI_BGP_LS = 8`（≈186） | BGP-LS 地址族（承载层所需） |
-| `bgpd/bgp_debug.{c,h}` 等 | 新增 `debug bgp midr [discovery]` 调试频道 | MIDR 日志归口 |
 | `bgpd/bgpd.h` | `struct bgp` 内加 `struct bgp_midr *midr_info` | 挂载 MIDR 状态 |
-| `bgpd/bgp_vty.c` | BGP-LS 地址族相关 CLI | 支撑 `address-family link-state link-state` |
+| `bgpd/bgp_ls.c` | 收包路径调 `midr_nds_on_node_nlri()` / `on_node_withdraw()`（≈772–786）；`bgp_ls_originate_bgp_node()` 内填 TLV 1185/1187/1188 + `midr_nds_local_node_update()`（≈1001–1026）；`bgp_ls_originate_bgp_link()` 加 `ls_attr` 形参 | 收发包接进 MIDR 节点表 |
+| `bgpd/bgp_ls.h` | 新增 `bgp_ls_withdraw_bgp_node()` 声明（≈108）；`bgp_ls_originate_bgp_link()` 签名加 `struct bgp_ls_attr *ls_attr`（≈119） | 优雅下线 withdraw + E-1 originate 传 attr |
+| `bgpd/bgp_ls_nlri.{c,h}` | 新增 `bgp_ls_attr` 的 `midr_*` 字段 + present 位；TLV 1185/1186/1187/1188 的 wire 编解码 | 自定义 TLV 落到线缆 |
+| `bgpd/bgp_debug.{c,h}` | 新增 `debug bgp midr [discovery]` 调试频道 | MIDR 日志归口 |
+| `bgpd/bgp_fsm.c` | `bgp_ls_originate_bgp_link()` 调用同步加 `NULL`（≈2980） | 上面签名变更的连带 |
+| `bgpd/bgp_vty.c` | ① BGP-LS 拓扑导出**延迟到 keepalive 定时器**（避免 frr.conf 加载 / VTY 同步导出深调用链爆栈，≈20500）；② 4 处 `bgp_ls_originate_bgp_link()` 调用加 `NULL`（≈20579–20679） | 防爆栈 + 签名连带 |
+| `bgpd/subdir.am` | 登记 6 个 `bgp_midr*.{c,h}` + `bgp_neighbor_store.c` 进 `*_SOURCES` / `noinst_HEADERS`；`LDADD` 追加 `$(SQLITE3_LIBS)` | 新文件参与编译 + neighbor_store 链接 sqlite3 |
+| `lib/zebra.h` | 新增 `AFI_BGP_LS = 4`（≈170）、`SAFI_BGP_LS = 8`（≈186） | BGP-LS 地址族（承载层所需）。**属 BGP-LS 基础层（非 MIDR 原创）**，组仓库 `midr`/`bgp_ls` 分支已含；NDS 上传的 delta 只是叠加其上的 MIDR 钩子 |
+
+> **`bgp_ls_originate_bgp_link()` 加 `ls_attr` 参数是个跨文件主题**：定义在 `bgp_ls.c`/声明在 `bgp_ls.h`，调用点遍布 `bgp_fsm.c`、`bgp_vty.c`，故这几处都被连带修改。
 
 ### 7.2 (b) 附带修复（与 MIDR 功能无关，列在这里方便合并时了解）
 
-- **`bgpd/bgp_zebra.c:532`**：`zebra_read_route()` 里把 `struct zapi_route api` 由栈上改为 **`static`**。原因：`MULTIPATH_NUM=64` 时 `zapi_route` 可超过 50KB，在这个很浅的 `zclient_read` 回调里**会爆栈**（仿照 `bgp_zebra_announce_actual`）；事件循环单线程，无重入风险。**与 MIDR 无关的稳定性修复。**
+- **`bgpd/bgp_zebra.c`（共 4 处：≈528 / 1608 / 1815 / 4797）**：把 `struct zapi_route api` 由栈上改为 **`static`**。原因：`MULTIPATH_NUM=64` 时 `zapi_route` 可超过 50KB，在这些很浅的 `zclient_read` / 事件回调里**会爆栈**（仿照 `bgp_zebra_announce_actual`）；事件循环单线程，无重入风险。**与 MIDR 无关的稳定性修复。**
 - **transport 串号修复**（`bgpd/bgp_ls_nlri.c`：attr 比较 ≈556–561、哈希 ≈1560–1561）：把 `midr_transport_addr` 纳入 `bgp_ls_attr` 的比较与哈希。
   - **为什么补**：`bgp_ls_attr` 会被哈希 + intern 去重。两条**仅 transport-address 不同**的 Node NLRI，若 cmp/hash 都不含 transport，会被判为相等 → **intern 成同一个 `struct attr`** → 只保留一个 transport → 多个节点打包进同一条 → **跨节点 transport 串号**。把 transport 纳入比较 + 哈希后，二者才保持区分。
 
@@ -705,12 +710,13 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 7. **主动/被动下线处理不完善**：节点主动下线（graceful）处理不全；被动下线（失联）尚未处理。`on_link_update` 瘦身后，链路 DOWN 的“询问其他邻居确认失效”也无处触发（待真实 PM + 被动下线一并做）。
 8. **links 表条目未清理**：① 下线（`on_node_withdraw` / expire）删了 node 但漏了对应 link_entry；② `on_node_discovered` 中 should_peer=false 的节点探测后也会残留 link_entry。
 9. **`midr group-id` 改组不重收敛**（已知 bug）：改组后动态会话不与新群建连、也不断旧群。
-10. **控制层自动 peering 默认关**（`bgp_midr_ctrl.*`：自动 peering 入口被注释、未启用；本就不在 NDS/PM/CL 设计内）。
+10. 【已废弃】**控制层自动 peering 默认关**（`bgp_midr_ctrl.*`：自动 peering 入口被注释、未启用；本就不在 NDS/PM/CL 设计内）。
 11. **UDP 5859 控制通道暂无鉴权**。
 12. `bgp_neighbor_store.*` 已搁置、不再维护。
 13. **CREATE 自建群未完善**：CL 判定 CREATE 时本节点没有现成成员可建连（与 JOIN 不同），且需清空 global_view 的 nodes/link_entry（评估候选群时灌入的节点不属于新群）。代码已留注释/TODO。
 14. **探测生命周期 / 统一停探时机**：不 peer（发现 should_peer=false）、回退换群（没选中的 rep / 旧候选群成员）、节点失效时何时 `remove_target` 停探，待 PM 异步化 + CL 回退语义（设计文档 §1.1 次优代表回退，I-7 表达待与 CL owner 敲定）一起设计；stub 下 remove_target 是空操作，本轮未加。
 15. **稳态性能变化门控 notify**：稳态下“性能显著变化”才 notify(NODE_CHANGE) —— 在 `midr_pm_probe_timer` 加变化幅度判断（新指标 vs 旧指标超阈值才发）；stub 假数据随机抖动会乱触发，本轮未实装。
+16. 命令bug
 
 ---
 
