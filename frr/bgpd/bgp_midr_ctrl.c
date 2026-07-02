@@ -613,6 +613,18 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
 	if (peer_lookup(bgp, &su))
 		return;
 
+	/*
+	 * 第二道去重：已存在任意一条到该节点（按对端 router-id 匹配）的 Established
+	 * 会话——典型是直连节点配置里手写的静态链路会话——就复用它（已激活 BGP-LS），
+	 * 不再叠一条多跳 transport 会话。上面的 peer_lookup 按地址查 connectionhash，
+	 * 漏掉以链路地址注册的静态会话，故这里按 router-id 补一道。
+	 */
+	if (midr_node_established_peer(bgp, &entry->node_id)) {
+		MIDR_LOG("midr_ctrl: %pFX already reachable via existing session (router-id match) — skip duplicate transport peering",
+			 &entry->node_id);
+		return;
+	}
+
 	ret = peer_remote_as(bgp, &su, NULL, &asn, AS_EXTERNAL, NULL);
 	if (ret != 0) {
 		zlog_warn("midr_ctrl: peer_remote_as(%pFX AS %u) failed: %d",

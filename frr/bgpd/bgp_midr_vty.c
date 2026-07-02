@@ -535,7 +535,8 @@ DEFUN(show_midr_neighbors,
 
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
 		struct midr_node_entry *ne = NULL;
-		struct midr_node_entry *it;
+		const char *nbr_disp;
+		char taddr[INET_ADDRSTRLEN];
 
 		/* Only peers carrying the BGP-LS AF are MIDR sessions. */
 		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
@@ -544,28 +545,32 @@ DEFUN(show_midr_neighbors,
 		any = true;
 
 		/*
-		 * Cross-reference the node table by matching the peer's IPv4
-		 * address against each node's locator (transport addr, or
-		 * router-id when none) — the table is keyed by router-id, but
-		 * we peer by the locator, so a hash lookup by peer address
-		 * would miss.
+		 * 按对端 router-id 反查节点表：节点表以 node_id(router-id) 为键，
+		 * peer->remote_id 是对端 OPEN 报文里的 router-id，与会话用哪个地址
+		 * 建立无关——故直连静态链路会话也能命中。旧版按 peer 连接地址匹配
+		 * 节点 locator，静态会话的链路地址对不上 transport，会错误显示 n/a。
 		 */
-		if (sockunion_family(&peer->connection->su) == AF_INET) {
-			struct in_addr pa = peer->connection->su.sin.sin_addr;
+		if (peer->remote_id.s_addr != INADDR_ANY) {
+			struct midr_node_entry key = {};
 
-			frr_each (midr_node_hash, nodes, it) {
-				struct prefix loc;
-
-				midr_node_get_locator(it, &loc);
-				if (loc.family == AF_INET &&
-				    IPV4_ADDR_SAME(&loc.u.prefix4, &pa)) {
-					ne = it;
-					break;
-				}
-			}
+			key.node_id.family = AF_INET;
+			key.node_id.prefixlen = IPV4_MAX_BITLEN;
+			key.node_id.u.prefix4 = peer->remote_id;
+			ne = midr_node_hash_find(nodes, &key);
 		}
 
-		vty_out(vty, "%-18s %-8u %-14s ", peer->host, peer->as,
+		/*
+		 * 命中节点则统一显示其 transport（稳定 loopback，比链路地址直观）；
+		 * 否则回退显示 peer 的连接地址。
+		 */
+		nbr_disp = peer->host;
+		if (ne && ne->has_transport_addr) {
+			inet_ntop(AF_INET, &ne->transport_addr, taddr,
+				  sizeof(taddr));
+			nbr_disp = taddr;
+		}
+
+		vty_out(vty, "%-18s %-8u %-14s ", nbr_disp, peer->as,
 			lookup_msg(bgp_status_msg, peer->connection->status,
 				   NULL));
 
