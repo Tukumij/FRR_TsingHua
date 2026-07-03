@@ -224,7 +224,7 @@ enum midr_join_phase {                   /* 【本次新增】加入流程当前
 | TLV | 名称 | 挂哪个 NLRI | 大小 | 内容 | 接通状态 |
 |-----|------|-------------|------|------|----------|
 | **1185** | group-id | **Node** | 4B | 分群标识 `uint32` | ✅ 收发已通 |
-| **1186** | link-performance | **Link** | 20B | delay(4) + loss(4) + bw_score(4) + seqno(8) | ✅ wire codec 就绪，**origination 已接通并实测端到端传播**（各节点 RIB 互见，须用 `... json` 看 `midrLinkPerf`）；携带 PM 合成指标，编码口径待对齐 spec（见 §7.5(2)） |
+| **1186** | link-performance | **Link** | 20B | delay(4) + loss(4) + bw_score(4) + seqno(8) | ✅ wire codec 就绪，**origination 已接通并实测端到端传播**（各节点 RIB 互见：json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`）；携带 PM 合成指标，编码口径待对齐 spec（见 §7.5(2)） |
 | **1187** | node-capability | **Node** | 12B | caps(4) + seqno(8) | ✅ 收发已通，seqno 防回退 |
 | **1188** | transport-address | **Node** | 4B | 节点可达地址（IPv4，实际填 loopback） | ✅ 收发已通 |
 
@@ -701,28 +701,34 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 
 ## §8 已知限制 / 待办
 
-1. **E-1 的 TLV 1186 Link NLRI 打磨**（origination 本身已接通）：实测已端到端构造/发出 Link NLRI 并跨节点传播（各节点 RIB 互见 `midrLinkPerf`，须用 `... json` 看）。剩余待办：① 编码口径对齐组内 spec（delay→1114 / loss→1117 / bw→1186，见 §7.5(2)）；② 1186 当前携带 PM 合成指标（loss=0、bw=1000 定值、rtt 假数据），待 PM 真实化。
-2. **BGP-LS 传播范围契约**：与 ④ 洪泛控制敲定”连通拓扑内是否保证每节点最终收到任意节点的 Node NLRI”。
-3. **PM 真实探测**：现为合成指标（`midr_pm_fake_metrics`），替换为真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数。PM 异步化后”读指标→建连→通知 CL”须改为 I-5 continuation（§4.2）。
-4. **CL 真实算法**：选最优 rep（基于 is_adjacent 邻居链路指标）、入群 ≥5 节点阈值、CREATE/SPLIT 条件。
-5. **join 两段”等探齐”异常**：join 两段各自依赖 PM 反馈触发 DONE——一段是 REP_PROBE_DONE（等群代表探测完成），二段是 MEMBER_PROBE_DONE（等成员探测完成）——若某目标节点中途下线，对应的 DONE 可能永不触发。当前靠”探到即推进”跑正常流程，后续做超时/计数兜底。
-6. **discovery 阶段 notify 聚合（debounce）**：join 期已改为编排层“探完一批一次 notify”（不再每目标一次）；稳态发现仍是每个新同群邻居各 notify(NODE_CHANGE) 一次，低频可接受，需要时再加 debounce。
-7. **主动/被动下线处理不完善**：节点主动下线（graceful）处理不全；被动下线（失联）尚未处理。`on_link_update` 瘦身后，链路 DOWN 的“询问其他邻居确认失效”也无处触发（待真实 PM + 被动下线一并做）。
-8. **links 表条目未清理**：① 下线（`on_node_withdraw` / expire）删了 node 但漏了对应 link_entry；② `on_node_discovered` 中 should_peer=false 的节点探测后也会残留 link_entry。
-9. **`midr group-id` 改组不重收敛**（已知 bug）：改组后动态会话不与新群建连、也不断旧群。
-10. 【已废弃】**控制层自动 peering 默认关**（`bgp_midr_ctrl.*`：自动 peering 入口被注释、未启用；本就不在 NDS/PM/CL 设计内）。
-11. **UDP 5859 控制通道暂无鉴权**。
-12. `bgp_neighbor_store.*` 已搁置、不再维护。
-13. **CREATE 自建群未完善**：CL 判定 CREATE 时本节点没有现成成员可建连（与 JOIN 不同），且需清空 global_view 的 nodes/link_entry（评估候选群时灌入的节点不属于新群）。代码已留注释/TODO。
-14. **探测生命周期 / 统一停探时机**：不 peer（发现 should_peer=false）、回退换群（没选中的 rep / 旧候选群成员）、节点失效时何时 `remove_target` 停探，待 PM 异步化 + CL 回退语义（设计文档 §1.1 次优代表回退，I-7 表达待与 CL owner 敲定）一起设计；stub 下 remove_target 是空操作，本轮未加。
-15. **稳态性能变化门控 notify**：稳态下“性能显著变化”才 notify(NODE_CHANGE) —— 在 `midr_pm_probe_timer` 加变化幅度判断（新指标 vs 旧指标超阈值才发）；stub 假数据随机抖动会乱触发，本轮未实装。
-16. 命令bug
+- [ ] **E-1 的 TLV 1186 Link NLRI 打磨**（origination 本身已接通）：实测已端到端构造/发出 Link NLRI 并跨节点传播（各节点 RIB 互见：json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`）。剩余待办：① 编码口径对齐组内 spec（delay→1114 / loss→1117 / bw→1186，见 §7.5(2)）；② 1186 当前携带 PM 合成指标（loss=0、bw=1000 定值、rtt 假数据），待 PM 真实化。
+- [x] **BGP-LS 传播范围契约**：与 ④ 洪泛控制敲定”连通拓扑内是否保证每节点最终收到任意节点的 Node NLRI”。
+- [x] **PM 真实探测**：现为合成指标（`midr_pm_fake_metrics`），替换为真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数。PM 异步化后”读指标→建连→通知 CL”须改为 I-5 continuation（§4.2）。
+- [x] **CL 真实算法**：选最优 rep（基于 is_adjacent 邻居链路指标）、入群 ≥5 节点阈值、CREATE/SPLIT 条件。
+- [ ] **join 两段”等探齐”异常**：join 两段各自依赖 PM 反馈触发 DONE——一段是 REP_PROBE_DONE（等群代表探测完成），二段是 MEMBER_PROBE_DONE（等成员探测完成）——若某目标节点中途下线，对应的 DONE 可能永不触发。当前靠”探到即推进”跑正常流程，后续做超时/计数兜底。
+- [ ] **discovery 阶段 notify 聚合（debounce）**：join 期已改为编排层“探完一批一次 notify”（不再每目标一次）；稳态发现仍是每个新同群邻居各 notify(NODE_CHANGE) 一次，低频可接受，需要时再加 debounce。
+- [ ] **主动/被动下线处理不完善**：节点主动下线（graceful）处理不全；被动下线（失联）尚未处理。`on_link_update` 瘦身后，链路 DOWN 的“询问其他邻居确认失效”也无处触发（待真实 PM + 被动下线一并做）。
+- [ ] **links 表条目未清理**：① 下线（`on_node_withdraw` / expire）删了 node 但漏了对应 link_entry；② `on_node_discovered` 中 should_peer=false 的节点探测后也会残留 link_entry。
+- [ ] **`midr group-id` 改组不重收敛**（已知 bug）：改组后动态会话不与新群建连、也不断旧群。
+- [x] 【已废弃】**控制层自动 peering 默认关**（`bgp_midr_ctrl.*`：自动 peering 入口被注释、未启用；本就不在 NDS/PM/CL 设计内）。
+- [x] **UDP 5859 控制通道暂无鉴权**。
+- [x] `bgp_neighbor_store.*` 已搁置、不再维护。
+- [ ] **CREATE 自建群未完善**：CL 判定 CREATE 时本节点没有现成成员可建连（与 JOIN 不同），且需清空 global_view 的 nodes/link_entry（评估候选群时灌入的节点不属于新群）。代码已留注释/TODO。
+- [x] **探测生命周期 / 统一停探时机**：不 peer（发现 should_peer=false）、回退换群（没选中的 rep / 旧候选群成员）、节点失效时何时 `remove_target` 停探，待 PM 异步化 + CL 回退语义（设计文档 §1.1 次优代表回退，I-7 表达待与 CL owner 敲定）一起设计；stub 下 remove_target 是空操作，本轮未加。
+- [x] **稳态性能变化门控 notify**：稳态下“性能显著变化”才 notify(NODE_CHANGE) —— 在 `midr_pm_probe_timer` 加变化幅度判断（新指标 vs 旧指标超阈值才发）；stub 假数据随机抖动会乱触发，本轮未实装。
+- [ ] 命令bug
+- [ ] **underlay 依赖显式化 + transport 不可达检测**：MIDR 隐式依赖“各节点 transport /32 双向路由可达”（实验拓扑里由 `redistribute connected` 兼职 IGP 提供；最小充分集仅 transport 网段，链路 /30 无需全网扩散）。underlay 降级掐掉部分 transport 路由时失败**静默**：UDP 发包黑洞（sendto 成功、仅 debug 级重传放弃日志）、TCP 多跳会话卡 Active 不报因，且 BGP-LS 泛洪不依赖 ipv4 路由、节点表照样学全——“看得见、够不着”，难排查。待办：① 把“transport 互通”升格为显式部署契约（文档化）；② 可达性检测——`show midr join` / `show midr neighbors` 对卡住的目标查 zebra 路由表、明示“到 X 无路由”（可借 BGP multihop peer 现成的 nexthop tracking），UDP 侧重传放弃时日志升级为明确告警。
+- [ ] **E-1/upsert 发前去抖（对接承诺，源自与第二组线上会议共识）**：对方不希望高频小变化通知，去抖归第一组——把“每 10s×每邻居无条件重发”改为**边沿触发（状态跳变/超阈值变化才发）+ 低频周期兜底**；阈值/兜底周期待 PM 真实化后定。§9.1 的疑惑随之落定。
+- [ ] **建连碰撞消除**：按 router-id 大小只让一端发起 TCP、另一端等回连，消除双向 PEER_REQUEST 同时建 TCP 的一过性 reset 噪声（现靠 BGP 内置碰撞消解自愈，见 `docs/decisions/midr-hierarchical-discovery.md`）。小问题，非紧急。
+- [ ] **version/seqno 跨重启单调性**（后期冗余处理）：`perf_seqno`（uint32 自增）重启归零，且 TLV 1186 接收侧无 seqno 回退保护（`parse_midr_link_perf` 直接覆盖，1187 有保护而 1186 没有）；与第二组接口的 per-object version 单调递增要求一并定方案（时间戳基 / 持久化）。
+- [ ] **session down vs LINK_DOWN 双源仲裁**（后期冗余处理）：第二组经 `peer_status_changed` 感知会话生死，同时又消费我们的链路状态事件，两个信号冲突时谁权威需与第二组成文（建议：会话生死以 hook 为准，我们的事件管质量维度）。
+- [ ] **TLV 1188 无 show 渲染**（低优先展示缺口）：json（`bgp_ls_attr_to_json`）与纯文本（`bgp_ls_attr_display`）均渲染 1185/1186/1187 而**不渲染 1188 transport**；排查 transport 传播问题时 `show bgp link-state` 级别看不到，只能靠 `show midr nodes/neighbors` 间接看。
 
 ---
 
 ## §9 疑惑点（存疑待讨论，区别于上面“确定要做”的待办）
 
-1. **E-1 每个探测周期都重发一条 Link NLRI**：`on_link_update` → `midr_e1_write_to_bgpls` → `bgp_ls_originate_bgp_link`，即每测一次性能就向 BGP-LS 通告一次。这是设计/实现文档的既定数据流（设计文档 §2.1“全局视图更新即同时触发 I-3 和 E-1”），故本轮**不改**；但稳态下每 10s × 每个邻居都重发，频率偏高，将来可考虑 E-1 去抖 / 指标变化阈值触发来降频。
+1. **E-1 每个探测周期都重发一条 Link NLRI**：`on_link_update` → `midr_e1_write_to_bgpls` → `bgp_ls_originate_bgp_link`，即每测一次性能就向 BGP-LS 通告一次。这是设计/实现文档的既定数据流（设计文档 §2.1“全局视图更新即同时触发 I-3 和 E-1”），故本轮**不改**；但稳态下每 10s × 每个邻居都重发，频率偏高，将来可考虑 E-1 去抖 / 指标变化阈值触发来降频。→ **归属已定（与第二组线上会议共识）：对方不希望高频小变化通知，发前去抖归第一组**；具体改造见 §8 待办“E-1/upsert 发前去抖”。
 
 ---
 

@@ -45,3 +45,7 @@ SAFI_BGP_LS)`。因此"建立了 MIDR 连接的节点" = 激活了 BGP-LS 地址
 `afc[AFI_BGP_LS][SAFI_BGP_LS]`,打印 Neighbor / ASN / State / Group-ID / Capabilities
 (后两者用 peer 地址去节点表 `midr_node_hash_find` 交叉查得,查不到显示 `n/a`),并在
 `bgp_midr_vty_init()` 注册到 `VIEW_NODE`。新增 show 命令后需重建 vtysh 才能在 vtysh 中识别。
+
+> **2026-07-03 更新**:交叉查询已改为按 `peer->remote_id`(对端 router-id)反查节点表,
+> 静态链路会话不再显示 n/a,Neighbor 列统一显示 transport。见
+> `midr-connect-dedup-router-id.md`。
