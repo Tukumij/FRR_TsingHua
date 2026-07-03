@@ -8,12 +8,14 @@ topology:
       binds:
         - configs-midr/g1a/frr.conf:/etc/frr/frr.conf
         - configs-midr/g1a/daemons:/etc/frr/daemons
+        - logs-midr/g1a:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g1b:
@@ -22,12 +24,14 @@ topology:
       binds:
         - configs-midr/g1b/frr.conf:/etc/frr/frr.conf
         - configs-midr/g1b/daemons:/etc/frr/daemons
+        - logs-midr/g1b:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g1c:
@@ -36,12 +40,14 @@ topology:
       binds:
         - configs-midr/g1c/frr.conf:/etc/frr/frr.conf
         - configs-midr/g1c/daemons:/etc/frr/daemons
+        - logs-midr/g1c:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g2a:
@@ -50,12 +56,14 @@ topology:
       binds:
         - configs-midr/g2a/frr.conf:/etc/frr/frr.conf
         - configs-midr/g2a/daemons:/etc/frr/daemons
+        - logs-midr/g2a:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g2b:
@@ -64,12 +72,14 @@ topology:
       binds:
         - configs-midr/g2b/frr.conf:/etc/frr/frr.conf
         - configs-midr/g2b/daemons:/etc/frr/daemons
+        - logs-midr/g2b:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g2c:
@@ -78,12 +88,14 @@ topology:
       binds:
         - configs-midr/g2c/frr.conf:/etc/frr/frr.conf
         - configs-midr/g2c/daemons:/etc/frr/daemons
+        - logs-midr/g2c:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g3a:
@@ -92,12 +104,14 @@ topology:
       binds:
         - configs-midr/g3a/frr.conf:/etc/frr/frr.conf
         - configs-midr/g3a/daemons:/etc/frr/daemons
+        - logs-midr/g3a:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g3b:
@@ -106,12 +120,14 @@ topology:
       binds:
         - configs-midr/g3b/frr.conf:/etc/frr/frr.conf
         - configs-midr/g3b/daemons:/etc/frr/daemons
+        - logs-midr/g3b:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     g3c:
@@ -120,12 +136,14 @@ topology:
       binds:
         - configs-midr/g3c/frr.conf:/etc/frr/frr.conf
         - configs-midr/g3c/daemons:/etc/frr/daemons
+        - logs-midr/g3c:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
     newnode:
@@ -134,12 +152,14 @@ topology:
       binds:
         - configs-midr/newnode/frr.conf:/etc/frr/frr.conf
         - configs-midr/newnode/daemons:/etc/frr/daemons
+        - logs-midr/newnode:/etc/frr/logs
       exec:
         - mkdir -p /var/lib/frr
         - chown frr:frr /var/lib/frr
         - chown frr:frr /etc/frr/frr.conf
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
   links:

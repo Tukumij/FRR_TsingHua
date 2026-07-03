@@ -79,6 +79,19 @@ struct midr_ctrl_member_item {
 	uint32_t group_id;
 };
 
+/* A pending request to retransmit (keyed by destination + type).  Lives in
+ * bgp_midr->ctrl_pending; exposed here so `show midr join` can render the
+ * not-yet-answered requests. */
+struct midr_ctrl_pending {
+	struct in_addr target_transport; /* resend destination */
+	uint8_t type;			 /* request type being retransmitted */
+	uint32_t target_group;		 /* group field carried in the request */
+	int retries_left;
+};
+
+/* Human-readable name of an enum midr_ctrl_msg_type value (for logs/show). */
+extern const char *midr_ctrl_msg_type_str(uint8_t type);
+
 /* Open / close the control-channel UDP socket (called from bgp_midr_init/finish). */
 extern void midr_ctrl_init(struct bgp *bgp);
 extern void midr_ctrl_finish(struct bgp *bgp);

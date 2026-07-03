@@ -32,13 +32,8 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_CTRL_PENDING, "MIDR ctrl pending peer-request");
 #define MIDR_CTRL_RETX_INTERVAL 3 /* seconds */
 #define MIDR_CTRL_RETX_MAX	5 /* attempts before giving up */
 
-/* A pending request to retransmit (keyed by destination + type). */
-struct midr_ctrl_pending {
-	struct in_addr target_transport; /* resend destination */
-	uint8_t type;			 /* request type being retransmitted */
-	uint32_t target_group;		 /* group field carried in the request */
-	int retries_left;
-};
+/* struct midr_ctrl_pending 定义已移至 bgp_midr_ctrl.h（show midr join 要展示
+ * 未应答请求），MTYPE 仍留在本文件。 */
 
 static void midr_ctrl_send_req(struct bgp_midr *mi, struct in_addr dst,
 			       uint8_t type, uint32_t target_group);
@@ -59,6 +54,24 @@ static void midr_su_from_in_addr(union sockunion *su, struct in_addr a)
 	p.prefixlen = IPV4_MAX_BITLEN;
 	p.u.prefix4 = a;
 	prefix2sockunion(&p, su);
+}
+
+const char *midr_ctrl_msg_type_str(uint8_t type)
+{
+	switch (type) {
+	case MIDR_CTRL_PEER_REQUEST:
+		return "PEER_REQUEST";
+	case MIDR_CTRL_REP_LIST_REQ:
+		return "REP_LIST_REQ";
+	case MIDR_CTRL_REP_LIST_RESP:
+		return "REP_LIST_RESP";
+	case MIDR_CTRL_MEMBER_LIST_REQ:
+		return "MEMBER_LIST_REQ";
+	case MIDR_CTRL_MEMBER_LIST_RESP:
+		return "MEMBER_LIST_RESP";
+	default:
+		return "UNKNOWN";
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -213,8 +226,12 @@ static void midr_ctrl_retx_timer(struct event *t)
 			}
 		}
 		if (--p->retries_left <= 0) {
-			MIDR_FLOW_LOG("midr_ctrl: giving up request type %u retransmit to %pI4",
-				  p->type, &p->target_transport);
+			/* 常开 warn（不进 debug 频道）：UDP 黑洞多半是 underlay
+			 * 路由缺失，静默放弃会让故障极难定位。 */
+			zlog_warn("midr_ctrl: %s 重传 %d 次无响应，放弃（目标 %pI4）——请检查本端到 %pI4 的 underlay 路由（transport 互通前提）",
+				  midr_ctrl_msg_type_str(p->type),
+				  MIDR_CTRL_RETX_MAX, &p->target_transport,
+				  &p->target_transport);
 			list_delete_node(mi->ctrl_pending, node);
 			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
 			continue;

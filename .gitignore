@@ -3,3 +3,4 @@
 *.so
 *.out
 build/
+containerlab/logs-midr/**/*.log

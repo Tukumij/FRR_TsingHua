@@ -22,8 +22,11 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_midr.h"
+#include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_vty.h"
 #include "bgpd/bgp_debug.h"
+#include "bgpd/bgp_nexthop.h"
+#include "bgpd/bgp_table.h"
 #include "monotime.h"
 
 /* ------------------------------------------------------------------ */
@@ -501,6 +504,47 @@ DEFUN(show_midr_nodes,
 /* are cross-referenced from the node table when available.            */
 /* ------------------------------------------------------------------ */
 
+/*
+ * BGP RIB（ipv4 unicast）里有没有覆盖该前缀的路由。注意这只是"BGP 视角
+ * 有无覆盖路由"，不是严格的转发可达性（zebra/内核 FIB 才是权威）；用途是
+ * 给 show 命令里"卡住"的目标一个可行动的提示（underlay 路由缺失时 UDP 黑洞
+ * / 会话卡 Active 都是静默的，见 transport 互通部署契约）。
+ */
+static bool midr_bgp_rib_covers(struct bgp *bgp, const struct prefix *p)
+{
+	struct bgp_dest *dest;
+
+	if (!bgp->rib[AFI_IP][SAFI_UNICAST])
+		return true; /* 判不了当可达，不误报 */
+
+	dest = bgp_node_match(bgp->rib[AFI_IP][SAFI_UNICAST], p);
+	if (!dest)
+		return false;
+	bgp_dest_unlock_node(dest); /* bgp_node_match 返回已加锁节点 */
+	return true;
+}
+
+/*
+ * 对端 transport 地址在本端是否可达：优先查 BGP nexthop tracking 缓存
+ * （multihop peer 建连时经 FSM 注册，键 = connection->su 的 /32 host 前缀，
+ * 见 bgp_find_or_add_nexthop 的 peer 分支）；无缓存条目（peer 未注册 NHT）
+ * 再退化查 BGP RIB 覆盖路由。只读，不注册、不改状态。
+ */
+static bool midr_underlay_reachable(struct bgp *bgp, union sockunion *su)
+{
+	struct prefix p;
+	struct bgp_nexthop_cache *bnc;
+
+	if (sockunion_family(su) != AF_INET || !sockunion2hostprefix(su, &p))
+		return true; /* 判不了当可达，不误报 */
+
+	bnc = bnc_find(&bgp->nexthop_cache_table[AFI_IP], &p, 0, 0);
+	if (bnc)
+		return CHECK_FLAG(bnc->flags, BGP_NEXTHOP_VALID);
+
+	return midr_bgp_rib_covers(bgp, &p);
+}
+
 DEFUN(show_midr_neighbors,
       show_midr_neighbors_cmd,
       "show midr neighbors",
@@ -537,6 +581,7 @@ DEFUN(show_midr_neighbors,
 		struct midr_node_entry *ne = NULL;
 		const char *nbr_disp;
 		char taddr[INET_ADDRSTRLEN];
+		char state_buf[32];
 
 		/* Only peers carrying the BGP-LS AF are MIDR sessions. */
 		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
@@ -570,9 +615,20 @@ DEFUN(show_midr_neighbors,
 			nbr_disp = taddr;
 		}
 
+		/*
+		 * 卡在非 Established 时区分两种情形：对端尚未拨入（正常等待）
+		 * vs 到对端 transport 无路由（underlay 断，坏事）——后者追加
+		 * " (no route)" 标注。
+		 */
+		snprintf(state_buf, sizeof(state_buf), "%s",
+			 lookup_msg(bgp_status_msg, peer->connection->status,
+				    NULL));
+		if (peer->connection->status != Established &&
+		    !midr_underlay_reachable(bgp, &peer->connection->su))
+			strlcat(state_buf, " (no route)", sizeof(state_buf));
+
 		vty_out(vty, "%-18s %-8u %-14s ", nbr_disp, peer->as,
-			lookup_msg(bgp_status_msg, peer->connection->status,
-				   NULL));
+			state_buf);
 
 		if (ne)
 			vty_out(vty, "%-10u %s\n", ne->group_id,
@@ -592,6 +648,19 @@ DEFUN(show_midr_neighbors,
 /* show midr join                                                      */
 /* ------------------------------------------------------------------ */
 
+static const char *midr_join_phase_str(enum midr_join_phase phase)
+{
+	switch (phase) {
+	case MIDR_JOIN_IDLE:
+		return "idle";
+	case MIDR_JOIN_PROBING_REPS:
+		return "probing-reps";
+	case MIDR_JOIN_PROBING_MEMBERS:
+		return "probing-members";
+	}
+	return "unknown";
+}
+
 DEFUN(show_midr_join,
       show_midr_join_cmd,
       "show midr join",
@@ -601,6 +670,8 @@ DEFUN(show_midr_join,
 {
 	struct bgp *bgp = bgp_get_default();
 	struct bgp_midr *mi;
+	struct listnode *node;
+	struct midr_ctrl_pending *pend;
 
 	if (!bgp || !bgp->midr_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
@@ -608,18 +679,38 @@ DEFUN(show_midr_join,
 	}
 	mi = bgp->midr_info;
 
-	if (!mi->bootstrap_set) {
-		vty_out(vty, "No bootstrap configured\n");
-		return CMD_SUCCESS;
-	}
-
-	vty_out(vty, "Bootstrap node : %pSU AS %u\n", &mi->bootstrap_su,
-		mi->bootstrap_asn);
+	/* 未配 bootstrap 也继续输出：稳态的 PEER_REQUEST pending 与
+	 * bootstrap 无关，卡住的请求同样要在这里可见。 */
+	if (mi->bootstrap_set)
+		vty_out(vty, "Bootstrap node : %pSU AS %u\n",
+			&mi->bootstrap_su, mi->bootstrap_asn);
+	else
+		vty_out(vty, "Bootstrap node : (not configured)\n");
 	vty_out(vty, "Join state     : %s\n",
 		mi->join_in_progress ? "in-progress" : "idle/done");
+	vty_out(vty, "Join phase     : %s\n",
+		midr_join_phase_str(mi->join_phase));
 	vty_out(vty, "Local group-id : %u\n", mi->local_group_id);
 	vty_out(vty, "Joined group   : %u\n", mi->join_group_id);
 	vty_out(vty, "Members linked : %u\n", mi->join_members);
+
+	vty_out(vty, "Pending ctrl requests:\n");
+	if (!mi->ctrl_pending || list_isempty(mi->ctrl_pending)) {
+		vty_out(vty, "  (none)\n");
+		return CMD_SUCCESS;
+	}
+	for (ALL_LIST_ELEMENTS_RO(mi->ctrl_pending, node, pend)) {
+		struct prefix p = {};
+
+		p.family = AF_INET;
+		p.prefixlen = IPV4_MAX_BITLEN;
+		p.u.prefix4 = pend->target_transport;
+		vty_out(vty, "  %-16s -> %-15pI4  retries_left=%d%s\n",
+			midr_ctrl_msg_type_str(pend->type),
+			&pend->target_transport, pend->retries_left,
+			midr_bgp_rib_covers(bgp, &p) ? ""
+						     : "  [no BGP route]");
+	}
 	return CMD_SUCCESS;
 }
 
