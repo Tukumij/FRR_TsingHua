@@ -135,6 +135,26 @@ midr_global_view_find_link(struct midr_global_view *gv,
 	return NULL;
 }
 
+/*
+ * 按键删除一条 link_entry（命中返回 true）。links 表此前只增不减：node 下线
+ * 只删 node 表却漏删对应 link，仅探未连的节点探测后也残留——孤儿长期堆积。
+ * MTYPE_MIDR_LINK_ENTRY 是本文件 DEFINE_MTYPE_STATIC，释放只能在这里做。
+ */
+static bool midr_global_view_del_link(struct midr_global_view *gv,
+				      const struct prefix *key)
+{
+	struct listnode *node, *nnode;
+	struct midr_link_entry *link;
+
+	for (ALL_LIST_ELEMENTS(gv->links, node, nnode, link))
+		if (prefix_same(&link->remote_node_id, key)) {
+			list_delete_node(gv->links, node);
+			XFREE(MTYPE_MIDR_LINK_ENTRY, link);
+			return true;
+		}
+	return false;
+}
+
 /* ===========================================================================
  * NDS node table
  * =========================================================================*/
@@ -169,6 +189,33 @@ static bool midr_discovery_should_peer(struct bgp *bgp,
 }
 
 /*
+ * 解除与一个节点的探测/邻居关系：I-2 停探 + 清残留 link_entry + 清 is_adjacent，
+ * 可选拆掉动态会话。节点条目本身的去留由调用方决定（本函数不动 node 表）。
+ *
+ * 双键清理：发现阶段的探测入口按 locator(transport /32) 建 link，而 PM 周期
+ * loop 按 node_id(router-id) 回灌又建一条——同一节点最多两条 link，两个键都删。
+ * 有 transport 时二者不同、各删一次；无 transport 时 locator 回落到 node_id，
+ * prefix_same 为真只删一次。del_link 未命中返回 false，故本函数天然幂等。
+ */
+static void midr_nds_detach_node(struct bgp *bgp, struct midr_node_entry *entry,
+				 enum midr_stop_reason reason,
+				 bool teardown_session)
+{
+	struct midr_global_view *gv = bgp->midr_info->global_view;
+	struct prefix locator;
+
+	midr_node_get_locator(entry, &locator);
+	/* I-2 停探（stub 下为空操作；PM 异步化后此调用即成完整语义）。 */
+	midr_pm_remove_target(bgp, &locator, reason);
+	midr_global_view_del_link(gv, &locator);
+	if (!prefix_same(&locator, &entry->node_id))
+		midr_global_view_del_link(gv, &entry->node_id);
+	entry->is_adjacent = false;
+	if (teardown_session)
+		midr_ctrl_on_node_remove(bgp, entry);
+}
+
+/*
  * 收到一条经 BGP-LS 泛洪学到的节点后的接收侧反应（相当于 bootstrap 加入编排
  * 的单节点镜像版）。次序：粗筛 → 测性能 → 判断是否 peer → 直连：
  *
@@ -199,8 +246,9 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
 	if (!midr_discovery_should_peer(bgp, entry)) {
 		MIDR_LOG("MIDR 发现：节点 %pFX 群 %u -> 仅探测，不建邻居",
 			 &entry->node_id, entry->group_id);
-		/* TODO（探测生命周期）：不建邻居时此处应 I-2 停探 + 清残留
-		 * link_entry；stub 下 remove_target 是空操作，待 PM 异步化统一做。 */
+		/* 不建邻居：I-2 停探 + 清掉刚探测建的残留 link_entry（不拆会话，
+		 * 本就没建）。否则跨群/非邻居节点探测后 link 永久堆积。 */
+		midr_nds_detach_node(bgp, entry, MIDR_STOP_CLUSTER_CHANGE, false);
 		return;
 	}
 
@@ -307,13 +355,9 @@ void midr_nds_on_node_withdraw(struct bgp *bgp, struct bgp_ls_nlri *nlri)
 	if (!entry)
 		return;
 
-	/* I-2: tell PM to stop probing this node (uses its locator). */
-	struct prefix locator;
-
-	midr_node_get_locator(entry, &locator);
-	midr_pm_remove_target(bgp, &locator, MIDR_STOP_GRACEFUL_SHUTDOWN);
-
-	midr_ctrl_on_node_remove(bgp, entry);
+	/* I-2 停探 + 清 link_entry + 拆动态会话（必须在删 node 之前，detach
+	 * 内部要读 entry 的 locator）。 */
+	midr_nds_detach_node(bgp, entry, MIDR_STOP_GRACEFUL_SHUTDOWN, true);
 	midr_node_hash_del(&gv->nodes, entry);
 	XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
 
@@ -487,16 +531,12 @@ static void midr_expire_check_timer(struct event *t)
 		if (entry->is_self)
 			continue;
 		if (now - entry->last_seen > MIDR_NODE_EXPIRE_TIME) {
-			struct prefix locator;
-
 			if (BGP_DEBUG(midr, MIDR))
 				zlog_debug("MIDR: node %pFX (group %u) expired",
 					   &entry->node_id, entry->group_id);
-			/* I-2: stop probing the expired node (by its locator). */
-			midr_node_get_locator(entry, &locator);
-			midr_pm_remove_target(bgp, &locator,
-					      MIDR_STOP_KEEPALIVE_TIMEOUT);
-			midr_ctrl_on_node_remove(bgp, entry);
+			/* I-2 停探 + 清 link_entry + 拆动态会话（删 node 之前）。 */
+			midr_nds_detach_node(bgp, entry,
+					     MIDR_STOP_KEEPALIVE_TIMEOUT, true);
 			midr_node_hash_del(&mi->global_view->nodes, entry);
 			XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
 			/* I-3: node membership changed */
