@@ -44,7 +44,8 @@ flowchart TB
 | `bgpd/bgp_midr_pm.{c,h}` | **PM 性能测量**：UDP 探测 / EWMA 等 | **占位**：合成指标 |
 | `bgpd/bgp_midr_cl.{c,h}` | **CL 节点分群**：聚类决策 | **占位**：日志 + join 时随机选群 |
 | `bgpd/bgp_midr_tlv.{c,h}` | **TLV setter**：只负责“填 `bgp_ls_attr` 字段 + 置 present 位”，**不含 wire 编解码** | 可运行 |
-| `bgpd/bgp_midr_ctrl.{c,h}` | **控制层**：按节点表自动建/拆 eBGP 会话（不在 NDS/PM/CL 设计内） | **默认关**：自动 peering 的调用入口在代码里被注释、未启用 |
+| `bgpd/bgp_midr_ctrl.{c,h}` | **控制层（语义层）**：控制通道消息构造/资格闸门/列表组装/pending 重试 + 按节点表自动建/拆 eBGP 会话（后者不在 NDS/PM/CL 设计内） | 通道可运行；自动 peering **默认关**（调用入口被注释） |
+| `bgpd/bgp_midr_ctrl_tcp.c` | **控制层（TCP 传输层，2026-07-10 增）**：列表交换（REP/MEMBER_LIST）的 TCP 短连接机制——连接生命周期/监听/非阻塞 connect/4B 长度前缀分帧/超时；无独立 .h，接口在 `bgp_midr_ctrl.h` | 可运行 |
 | `bgpd/bgp_midr_vty.{c,h}` | **VTY / CLI**：`midr ...` / `show midr ...` 命令 | 可运行 |
 | `bgpd/bgp_neighbor_store.{c,h}` | SQLite 持久化邻居能力/链路缓存 | **已搁置：暂未使用、不再维护**（接手不必投入） |
 
@@ -198,7 +199,7 @@ struct midr_global_view {            /* §2.4 NDS 维护的完整质量全图 */
 
 struct midr_rep_entry {              /* 群代表目录项（引导节点静态配 / 新节点学到） */
     uint32_t group_id;
-    struct in_addr rep_transport;    /* 群代表可达地址（UDP + 建连） */
+    struct in_addr rep_transport;    /* 群代表可达地址（列表交换 + 建连） */
     as_t rep_asn;
 };
 ```
@@ -213,7 +214,7 @@ enum midr_join_phase {                   /* 【本次新增】加入流程当前
 };
 ```
 
-实例结构 `struct bgp_midr`（挂 `bgp->midr_info`）持有：`global_view`、本地身份（`local_group_id` / `local_capabilities` / `local_transport_addr`）、`cl_callback`（CL 注册的 I-3 回调）、`rep_dir`（群代表目录）、各定时器、UDP 控制通道、`join_phase`（加入阶段，**本次新增**）、`join_in_progress`、`shutdown` 等。`midr_node_entry` 新增 `is_adjacent` 字段（**本次新增**），标记"仅泛洪收到"还是"建立了探测/会话关系"，CL/PM 筛选邻居时用。详见代码
+实例结构 `struct bgp_midr`（挂 `bgp->midr_info`）持有：`global_view`、本地身份（`local_group_id` / `local_capabilities` / `local_transport_addr`）、`cl_callback`（CL 注册的 I-3 回调）、`rep_dir`（群代表目录）、各定时器、双传输控制通道（UDP=PEER_REQUEST + TCP 短连接=列表交换，`ctrl_tcp_lsock`/`ctrl_tcp_conns`）、`join_phase`（加入阶段）、`join_in_progress`、`shutdown` 等。`midr_node_entry` 新增 `is_adjacent` 字段（**本次新增**），标记"仅泛洪收到"还是"建立了探测/会话关系"，CL/PM 筛选邻居时用。详见代码
 
 **节点能力位**（`capabilities`，TLV 1187）：`MIDR_CAP_SRV6` / `MIDR_CAP_ROUTING` / `MIDR_CAP_BOOTSTRAP`（引导节点）/ `MIDR_CAP_GROUP_REP`（群代表）。
 
@@ -238,7 +239,7 @@ enum midr_join_phase {                   /* 【本次新增】加入流程当前
 
 | 角色 | 持有什么 | 做什么 | 怎么配置（角色命令） |
 |------|----------|--------|----------------------|
-| **引导节点**（bootstrap） | 一份**群代表目录** | 经 **UDP 控制通道**回应新节点，告诉它“哪些群、各群代表在哪” | `midr role bootstrap` ＋ 目录项 `midr rep group <N> transport <IP> remote-as <ASN>` |
+| **引导节点**（bootstrap） | 一份**群代表目录** | 经 **TCP 短连接（列表交换）**回应新节点，告诉它“哪些群、各群代表在哪” | `midr role bootstrap` ＋ 目录项 `midr rep group <N> transport <IP> remote-as <ASN>` |
 | **群代表**（group-rep） | 本群**成员表** | 回应新节点索要的成员列表 | `midr role group-rep` |
 | **新节点**（newnode） | —（待加入的节点） | 先问引导拿群代表目录、再问群代表拿成员，探测后决定入哪个群（**而非**把整张 BGP-LS 表全量倒过来） | —（无需角色配置） |
 
@@ -249,14 +250,14 @@ enum midr_join_phase {                   /* 【本次新增】加入流程当前
 ```mermaid
 sequenceDiagram
     participant NEW as newnode (NDS)
-    participant BOOT as 引导节点 g1a (UDP 目录)
+    participant BOOT as 引导节点 g1a (目录)
     participant PM as 性能测量 PM
     participant CL as 节点分群 CL
     participant REP as 目标群代表
     participant MEM as 本群成员
 
     Note over NEW: midr bootstrap 10.0.9.1 remote-as 65011
-    NEW->>BOOT: REP_LIST_REQ (UDP 5859)
+    NEW->>BOOT: REP_LIST_REQ (TCP 5859 短连接)
     BOOT-->>NEW: REP_LIST_RESP（各群代表 transport/ASN）
 
     Note over NEW: === 第一段：探测群代表 → CL 选群 ===
@@ -292,7 +293,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     A["要群代表名单<br/>经引导节点 (UDP)"] --> B["选群<br/>两段探测 + CL 决策"]
-    B --> C["要群成员名单<br/>向目标群代表 (UDP)"]
+    B --> C["要群成员名单<br/>向目标群代表 (TCP 短连接)"]
     C --> D["建连<br/>向本群成员(含代表)"]
 ```
 
@@ -410,12 +411,13 @@ sequenceDiagram
 
 - **多跳 eBGP + loopback 互联**：节点间用各自 loopback（= transport-address）建 eBGP，**需设置 `update-source <loopback>`**，否则源地址不匹配会卡在 Active。
 - **UDP 5859 反向建连通道**：一条独立于 BGP 的 UDP 通道，用 `PEER_REQUEST` 让对端反向发起建连（解决“谁先连谁”的碰撞）。**当前无鉴权**（TODO，见 §8）。
+- **TCP 5859 列表交换通道**（2026-07-10 迁入，与 UDP 同号并存——两协议端口空间独立无冲突）：REP_LIST / MEMBER_LIST 请求-响应走 TCP 短连接（连上→请求→响应→立即关），客户端 socket 绑源 transport 保证多跳回程。传输层 `bgp_midr_ctrl_tcp.c`。
 
-> **⚠️ 部署契约：transport /32 双向路由必须互通。** MIDR 的建连（多跳 eBGP）、UDP 探测/控制、反向 PEER_REQUEST 全部以对端 **transport 地址**（loopback）寻址，因此**每个节点到其余各节点 transport /32 的双向可达是硬前提**——最小充分集仅 transport 网段（`10.99.0.0/24`），群内/群间链路 /30 无需全网扩散。实验拓扑里这份可达性由 `redistribute connected` 兼职 IGP 提供（见 §6.4 的静态路由破环）。**违约是静默失败**：UDP 变黑洞、多跳 TCP 卡 Active，而 BGP-LS 泛洪不依赖 ipv4 单播路由、节点表照样学全——“看得见、够不着”。排查手段（本轮 D 补齐）：`show midr neighbors` 卡 Active 的会话标 `(no route)`、`show midr join` 列未应答请求带 `[no BGP route]`、UDP 重传放弃出常开 `zlog_warn`。生产部署须由真实 IGP/underlay 保证这份 transport 互通。
+> **⚠️ 部署契约：transport /32 双向路由必须互通。** MIDR 的建连（多跳 eBGP）、PM 探测（UDP）、反向 PEER_REQUEST（UDP）、列表交换（TCP 短连接）全部以对端 **transport 地址**（loopback）寻址，因此**每个节点到其余各节点 transport /32 的双向可达是硬前提**——最小充分集仅 transport 网段（`10.99.0.0/24`），群内/群间链路 /30 无需全网扩散。实验拓扑里这份可达性由 `redistribute connected` 兼职 IGP 提供（见 §6.4 的静态路由破环）。**违约是静默失败**：UDP 变黑洞、TCP（多跳 eBGP 与列表交换皆）连不上不报因，而 BGP-LS 泛洪不依赖 ipv4 单播路由、节点表照样学全——“看得见、够不着”。排查手段（本轮 D 补齐）：`show midr neighbors` 卡 Active 的会话标 `(no route)`、`show midr join` 列未应答请求带 `[no BGP route]`、控制请求重试放弃出常开 `zlog_warn`（迁 TCP 后放弃总时长分两档：黑洞/宕机 ~30s、主动拒绝 ~15s）。生产部署须由真实 IGP/underlay 保证这份 transport 互通。
 
 ### 5.4 如何从对方获取信息
 
-三条途径互补：① BGP-LS 把 Node NLRI（含 1185/1187/1188）随 BGP Update 传播；② 新节点经 UDP 向引导节点要**群代表目录**；③ 向群代表要**成员表**。新节点据此构建全局视图，而非全量倒入 BGP-LS。
+三条途径互补：① BGP-LS 把 Node NLRI（含 1185/1187/1188）随 BGP Update 传播；② 新节点经 TCP 短连接向引导节点要**群代表目录**；③ 同样经 TCP 短连接向群代表要**成员表**（列表交换 2026-07-10 已迁 TCP，见 §8）。新节点据此构建全局视图，而非全量倒入 BGP-LS。
 
 ---
 
@@ -615,7 +617,7 @@ router bgp 65011                 # 启动 BGP，本地 AS=65011（每个 MIDR �
  !
  ! ===== MIDR 角色与引导目录（g1a 的特殊身份）=====
  midr group-id 1                 # 【MIDR】本节点属群 1，编进 Node NLRI 的 TLV 1185
- midr role bootstrap             # 【MIDR】引导节点：持群代表目录，经 UDP 5859 回应 REP_LIST_REQ（能力位 BOOTSTRAP→TLV 1187）
+ midr role bootstrap             # 【MIDR】引导节点：持群代表目录，经 TCP 5859 短连接回应 REP_LIST_REQ（能力位 BOOTSTRAP→TLV 1187）
  midr role group-rep             # 【MIDR】群代表：持本群成员表，回应 MEMBER_LIST_REQ（能力位 GROUP_REP→TLV 1187）
  midr rep group 1 transport 10.99.0.11 remote-as 65011  # 引导目录：群1 代表=g1a 自己（transport / AS）
  midr rep group 2 transport 10.99.0.21 remote-as 65021  # 引导目录：群2 代表=g2a
@@ -664,7 +666,7 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 | `bgpd/bgp_debug.{c,h}` | 新增 `debug bgp midr [discovery]` 调试频道 | MIDR 日志归口 |
 | `bgpd/bgp_fsm.c` | `bgp_ls_originate_bgp_link()` 调用同步加 `NULL`（≈2980） | 上面签名变更的连带 |
 | `bgpd/bgp_vty.c` | ① BGP-LS 拓扑导出**延迟到 keepalive 定时器**（避免 frr.conf 加载 / VTY 同步导出深调用链爆栈，≈20500）；② 4 处 `bgp_ls_originate_bgp_link()` 调用加 `NULL`（≈20579–20679） | 防爆栈 + 签名连带 |
-| `bgpd/subdir.am` | 登记 6 个 `bgp_midr*.{c,h}` + `bgp_neighbor_store.c` 进 `*_SOURCES` / `noinst_HEADERS`；`LDADD` 追加 `$(SQLITE3_LIBS)` | 新文件参与编译 + neighbor_store 链接 sqlite3 |
+| `bgpd/subdir.am` | 登记 6 个 `bgp_midr*.{c,h}` + `bgp_midr_ctrl_tcp.c`（2026-07-10 增，列表交换 TCP 传输层，无独立 .h）+ `bgp_neighbor_store.c` 进 `*_SOURCES` / `noinst_HEADERS`；`LDADD` 追加 `$(SQLITE3_LIBS)` | 新文件参与编译 + neighbor_store 链接 sqlite3 |
 | `lib/zebra.h` | 新增 `AFI_BGP_LS = 4`（≈170）、`SAFI_BGP_LS = 8`（≈186） | BGP-LS 地址族（承载层所需）。**属 BGP-LS 基础层（非 MIDR 原创）**，组仓库 `midr`/`bgp_ls` 分支已含；NDS 上传的 delta 只是叠加其上的 MIDR 钩子 |
 
 > **`bgp_ls_originate_bgp_link()` 加 `ls_attr` 参数是个跨文件主题**：定义在 `bgp_ls.c`/声明在 `bgp_ls.h`，调用点遍布 `bgp_fsm.c`、`bgp_vty.c`，故这几处都被连带修改。
@@ -678,8 +680,8 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 ### 7.3 内联设计取舍（决策记录不随本文档上传，故在此摘要）
 
 - **router-id 作键、transport-address 作建连/探测/展示**：身份与定位解耦，地址可变而身份不变；且 WITHDRAW 只有 NLRI，键必须用 router-id（见 §2.1）。
-- **UDP 5859 反向建连通道**：独立于 BGP 的控制面，解决双方“谁先连”的碰撞。
-- **分层发现替代 BGP-LS 全量倒入**：引导节点 UDP 目录 + 群代表成员表，按需取数，避免群外全量泛洪。
+- **5859 双传输控制通道**：独立于 BGP 的控制面——UDP 承载 PEER_REQUEST（解决双方“谁先连”的碰撞），TCP 短连接承载列表交换（2026-07-10 迁入，见 `docs/decisions/midr-preexchange-transport-udp-vs-tcp.md`）。
+- **分层发现替代 BGP-LS 全量倒入**：引导节点目录 + 群代表成员表（TCP 短连接列表交换），按需取数，避免群外全量泛洪。
 - **现阶段不做周期性节点发现**：keepalive 自通告 + BGP-LS 传递已刷新可达视图；群外可见性是“传播范围契约 / 代表层”问题，不是定时器问题。
 
 ---
@@ -731,7 +733,7 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 - [x] ✅ **传播面边界 declare + 旁路盘点（2026-07-10 完成）**：确认 `midr_propagate_self` / `midr_nds_on_node_nlri` / `midr_e1_write_to_bgpls` 三个单点之外无直调 `bgp_ls_originate_*/withdraw_*` 的旁路；在代码注释/文档标注三点为 **backend 替换边界**（自有 BGP-LS ↔ 第二组 upsert+remote view ↔ gossip C 计划）。目的：第二组接口不可用时整体换 backend 代价最小。**盘点结论**：全树 grep 交叉验证，MIDR 层触碰 origination/withdraw 仅 3 处——`bgp_midr.c:498`（`bgp_ls_withdraw_bgp_node`）/`:506`（`bgp_ls_originate_bgp_node`）均在 `midr_propagate_self` 体内、`:636`（`bgp_ls_originate_bgp_link`）在 `midr_e1_write_to_bgpls` 体内；`midr_nds_on_node_nlri` 是收侧入口不产生 origination；MIDR 层无直写 `bgp->ls_info`、无直调 `bgp_ls_nlri_*`。豁免（bgpd.c 核心层 `bgp_create`、`bgp_ls.c` 的 `export_bgp_topology`、`bgp_fsm.c`/`bgp_route.c`/`bgp_vty.c` 的 BGP-LS 层自调）已确认非旁路。**无需改道**；三个单点函数头已加 `传播面单点 (n/3)` 注释。
 - [ ] ⏳ **角色功能梳理**（等 CL 代码同步，2026-07-09 增）：现状 BOOTSTRAP 位纯装饰（无逻辑检查；答 REP_LIST_REQ 只看 rep_dir）、GROUP_REP 仅一处功能（答 MEMBER_LIST_REQ，`bgp_midr_ctrl.c:518`）、两位仅手动 `midr role` 设置。需：①代表选举归 CL，选出/撤换时置清 GROUP_REP 并通告（I-7 或 set_capability，形式待与 CL owner 定）；②genesis（首群/首代表如何产生）并入本议题与 CREATE TODO 一起定；③BOOTSTRAP 位挂真功能（如答 REP_LIST_REQ 资格闸门）或明确废弃；④cap 位分配表（SRV6/ROUTING/BOOTSTRAP/GROUP_REP=bit0-3）：分配权在我组（附录 A 授权 bit 0-63 由第一组定义维护），**自行分配后登记进附录 A** 即可、无需请示第二组；GROUP_REP 位（AI 自创）语义与 CL owner 组内核对（07-10 从"对第二组待确认清单"移入）。
 - [ ] ⏭ **rep 目录自动化**（2026-07-09 增）：从全网 Group Membership 摘要的 GROUP_REP 位自动推导 rep_dir，`midr rep group` 手配降为人工覆盖/应急兜底；现阶段可基于自有收包路径（`midr_nds_on_node_nlri`）先做，迁移后换 §6 remote view 数据源。d-1（任意节点可当引导节点）随之成立。
-- [ ] ⏭ **控制通道列表交换迁 TCP**（2026-07-09 增，决策已定向，见 `docs/decisions/midr-preexchange-transport-udp-vs-tcp.md`「2026-07-09 定向」节）：REP_LIST / MEMBER_LIST 请求-响应改走 **TCP 短连接**（用完即断——一次性语义 / 引导节点 fd 压力 / 重连仅 1-RTT）；**PEER_REQUEST 留 UDP**（一次性 nudge，以反向会话 Established 为隐式 ack）、**PM 必须 UDP**。动因：网络规模成百上千节点（导师口径）→ REP_LIST ~122 群撞单帧极限、MEMBER_LIST >91 成员分片，UDP 5 次重传即放弃 + 超 80 静默截断在真实部署不可接受。`MIDR_CTRL_LIST_MAX` 静默截断问题随迁移自然消失（迁移前若临时调大须补截断告警）。实现局限 `bgp_midr_ctrl.c`（listen/accept + `lib/stream.h` 分帧 + 非阻塞 connect 参 `bgp_network.c`）；TLS 本轮不做。
+- [x] ✅ **控制通道列表交换迁 TCP（2026-07-10 完成）**（2026-07-09 增，决策定向见 `docs/decisions/midr-preexchange-transport-udp-vs-tcp.md`「2026-07-09 定向」节）：REP_LIST / MEMBER_LIST 请求-响应改走 **TCP 短连接**（用完即断——一次性语义 / 引导节点 fd 压力 / 重连仅 1-RTT）；**PEER_REQUEST 留 UDP**（一次性 nudge，以反向会话 Established 为隐式 ack）、**PM 必须 UDP**。动因：网络规模成百上千节点（导师口径）→ REP_LIST ~122 群撞单帧极限、MEMBER_LIST >91 成员分片，UDP 5 次重传即放弃 + 超 80 静默截断在真实部署不可接受。**实施摘要**：新增传输层文件 `bgp_midr_ctrl_tcp.c`（连接生命周期/监听/非阻塞 connect/4B 长度前缀分帧/5s 连接超时/错误汇聚，conn 对象文件私有），`bgp_midr_ctrl.c` 保留全部协议语义（闸门/列表组装/pending 重试队列/UDP 通道），两层经 `bgp_midr_ctrl.h` 的 6 函数接口解耦；客户端 socket 绑源 transport（多跳回程路由）；重试复用 ctrl_pending+3s retx（在途连接跳过不烧次数，放弃总时长黑洞档 ~30s / 主动拒绝档 ~15s）；`MIDR_CTRL_LIST_MAX` 已删（发收两侧截断/clamp 均除，u16 count 上限 65535 告警截断）；UDP recv 收窄至仅 PEER_REQUEST；TLS 未做（既定）。10 节点实测：join 全流程与 UDP 版逐行一致、203 条 rep 目录（2440B，超 UDP 单帧极限）完整传输（UDP 版静默截 80）、黑洞重试放弃无 crash 无 fd 泄漏、`no router bgp` 清理不崩。**实施中发现并修复 FRR wart**：`stream_put()` 先 CHECK_SIZE 截断再判扩容，对 expandable stream 也不真正增长——列表组装改为 `stream_new()` 精确预分配、服务端封帧前显式 `stream_resize_inplace`。
 - [ ] ⏸ **低频对账兜底（反熵）**（2026-07-10 增，等迁移后；设计见 `docs/decisions/midr-propagation-plane-and-gossip.md`"07-10 补充"节）：纯事件驱动下静默错误（回调漏调/误老化）无"下一轮传播"来修，需保证性兜底——**收侧**：低频定时调 `midr_remote_view_snapshot_get()` 与 global_view diff（进程内零网络成本，完全自主）；**发侧**：低频 re-upsert 自己（OSPF 30min-refresh 模式，可行性系于待确认清单②）。频率分钟~几十分钟级，与已废弃的秒级心跳本质不同（修损坏 vs 探活性）。过渡期 BGP 会话重建全量同步天然兜底，故不急。
 
 ---

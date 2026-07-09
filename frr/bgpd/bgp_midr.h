@@ -244,14 +244,22 @@ struct bgp_midr {
 	uint32_t join_group_id;	      /* group joined (for show midr join) */
 	uint32_t join_members;	      /* members we initiated sessions to */
 
-	/* === Control channel (peer-request UDP) — independent of PM ===
-	 * Own socket / port / message format; PM has its own.  See
-	 * bgp_midr_ctrl.{c,h}.
+	/* === Control channel — independent of PM ===
+	 * 端口 5859 上并存两条传输 (内核 TCP/UDP 端口空间独立):
+	 *  - UDP: PEER_REQUEST (反向建连 nudge) + ctrl_pending 重传队列;
+	 *  - TCP 短连接: REP_LIST / MEMBER_LIST 列表交换 (传输层在
+	 *    bgp_midr_ctrl_tcp.c)。
+	 * 各自 socket/格式，PM 另有自己的通道。见 bgp_midr_ctrl.{c,h}。
 	 */
 	int ctrl_sock;		   /* UDP socket fd, -1 when closed */
 	struct event *t_ctrl_read; /* read event on ctrl_sock */
 	struct list *ctrl_pending; /* struct midr_ctrl_pending (retransmit) */
 	struct event *t_ctrl_retx; /* PEER_REQUEST retransmit timer */
+
+	/* TCP 列表交换通道 (bgp_midr_ctrl_tcp.c 私有管理其内部 conn 结构) */
+	int ctrl_tcp_lsock;		 /* TCP 监听 fd, -1 when closed */
+	struct event *t_ctrl_tcp_accept; /* accept event on ctrl_tcp_lsock */
+	struct list *ctrl_tcp_conns;	 /* 活动 TCP 连接 (tcp.c 私有元素类型) */
 };
 
 /* ===========================================================================

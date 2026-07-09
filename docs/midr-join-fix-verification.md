@@ -1,5 +1,10 @@
 # MIDR 新节点加入逻辑修正 — 端到端验证方案
 
+> **⚠ 2026-07-10 更新**：列表交换（REP_LIST/MEMBER_LIST）已迁 **TCP 短连接**（PEER_REQUEST 仍
+> UDP），本文的日志判据文案不变（迁移时刻意保留），但两点须知：① join 的列表请求走 TCP 5859，
+> 抓包/排查时别只盯 UDP；② 控制请求重试放弃总时长从 UDP 版的 ~15s 变为**两档**——黑洞/宕机
+> ~30s（走 5s 连接超时）、主动拒绝 ~15s。详见 `docs/decisions/midr-preexchange-transport-udp-vs-tcp.md`。
+>
 > 配套改动：本轮对 `bgp_midr.c` / `bgp_midr_ctrl.{c,h}` 的 ①-⑥ 修正（plan 见
 > `~/.claude/plans/midr-v1-md-greedy-otter.md`，本文件**不覆盖** plan）。目标：在 10 节点
 > `containerlab/midr-join.clab.yaml` 拓扑上端到端验证每一项改动的可观测行为。

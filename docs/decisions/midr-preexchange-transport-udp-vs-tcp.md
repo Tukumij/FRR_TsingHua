@@ -1,7 +1,7 @@
 # 决策：预置信息交换的传输选型 —— UDP+BGP-LS vs TCP（L3ND 式）
 
-日期：2026-07-06（挂起）→ 2026-07-09（定向）
-状态：**✅ 已定向（2026-07-09）：方案 C** —— 列表类请求-响应（REP_LIST / MEMBER_LIST）迁 **TCP 短连接**；PEER_REQUEST 与 PM 探测**留 UDP**。定向依据见文末「2026-07-09 定向」节。
+日期：2026-07-06（挂起）→ 2026-07-09（定向）→ 2026-07-10（实施）
+状态：**✅ 已实施（2026-07-10）：方案 C** —— 列表类请求-响应（REP_LIST / MEMBER_LIST）迁 **TCP 短连接**；PEER_REQUEST 与 PM 探测**留 UDP**。定向依据见文末「2026-07-09 定向」节，实施落地要点见文末「2026-07-10 实施」节。
 
 > 本文件原名 `PENDING-midr-preexchange-transport-udp-vs-tcp.md`，按约定定向后去掉前缀改现名。2026-07-06 挂起时的分析原文保留如下，作为决策依据留档。
 
@@ -106,3 +106,16 @@ list 头加「第 X/Y 页」，多个 sub-MTU 报文自行重组。
 ### 关联背景（同日讨论 A/B/C，全文见 `midr-propagation-plane-and-gossip.md` 规模化补充节）
 
 本定向源自"成百上千节点 + 真实部署"前提下的三提案讨论：A（引导节点集中泛洪心跳）被否、B（加定时邻居发现）判不必（投递可靠性 BGP 已保证，活性走 §9 链条）、C（join 换 TCP）即本定向。
+
+---
+
+## 2026-07-10 实施
+
+按定向落地，10 节点 midr-join 拓扑实测全过（join 全流程与 UDP 版逐行一致、203 条 rep 目录 2440B 完整传输、黑洞重试放弃无 crash 无 fd 泄漏、`no router bgp` 清理不崩）。落地要点：
+
+- **文件组织**：新增 `bgpd/bgp_midr_ctrl_tcp.c`（传输层：连接生命周期/监听/非阻塞 connect/4B 长度前缀分帧/5s 连接超时/错误汇聚，conn 对象文件私有），`bgp_midr_ctrl.c` 保留全部协议语义，两层经 `bgp_midr_ctrl.h` 6 函数接口解耦。本文「实现要点」原写"局限在 bgp_midr_ctrl.c 一个文件"，其意图是"不外溢到 BGP 建连/其他模块"——拆紧邻 `_tcp.c` 属控制层内部组织，不违此意图（评审建议：过千行 + 两个关注点混杂不如拆）。
+- **帧格式**：`[4B 长度前缀(网络序,只计 payload)][payload=原 UDP 报文字节原样]`——解析代码零改动复用，抓包对照直观。端口 5859 TCP/UDP 同号并存。
+- **客户端绑源 transport**（端口 0）：TCP 响应沿连接原路回，对端回包目标=源地址；不绑则多跳场景无回程路由（与 BGP 会话 update-source 同理）。
+- **重试**：复用 ctrl_pending + 3s retx 定时器，"重发"动作对列表类换成"发起 TCP 短连接"；在途连接跳过不烧重试数；放弃总时长分两档——黑洞/宕机 ~30s（走 5s 连接超时）、主动拒绝/闸门关闭 ~15s（立即失败等 3s 重试）。
+- **`MIDR_CTRL_LIST_MAX` 已删**：发送侧截断与接收侧 clamp 均除；唯一边界 u16 count（>65535 告警截断，非静默）。UDP recv 收窄至仅 PEER_REQUEST。
+- **踩坑记录（FRR wart）**：`stream_put()` 先跑 `CHECK_SIZE` 把写入截到当前缓冲余量、再判断扩容——对 expandable stream 也不会真正增长（lib/stream.c 自注 "strange semantics"）。首版实测 203 条目录被静默截成 16 条（初始缓冲量）且 count 字段与实长不符被收端拒收。修复：列表组装用 `stream_new()` 按精确条数预分配；服务端封帧前显式 `stream_resize_inplace`。后来者在 FRR 中对 expandable stream 整块写入务必绕开 raw `stream_put`。

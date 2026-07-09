@@ -989,11 +989,12 @@ bool midr_node_group_id(struct bgp *bgp, const struct prefix *node_id,
 }
 
 /* ===========================================================================
- * New-node join (bootstrap) — hierarchical UDP discovery
+ * New-node join (bootstrap) — hierarchical discovery
  *
- * Stage 0: `midr bootstrap <IP> ...` -> REP_LIST_REQ to the bootstrap (UDP).
+ * Stage 0: `midr bootstrap <IP> ...` -> REP_LIST_REQ to the bootstrap (TCP
+ *          list exchange).
  * Stage 1 (midr_join_on_rep_list): probe reps (I-1), pick a group, then
- *          MEMBER_LIST_REQ to that group's representative.
+ *          MEMBER_LIST_REQ to that group's representative (TCP).
  * Stage 3 (in bgp_midr_ctrl.c, on MEMBER_LIST_RESP): connect every member
  *          (the representative included).
  * No BGP-LS session is opened to the bootstrap, so there is no full-table dump.
@@ -1018,9 +1019,9 @@ void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 	mi->bootstrap_asn = asn;
 	mi->bootstrap_set = true;
 
-	/* Ask the bootstrap for its representative directory over UDP. */
+	/* Ask the bootstrap for its representative directory (TCP list exchange). */
 	midr_ctrl_send_rep_request(bgp, su->sin.sin_addr);
-	MIDR_FLOW_LOG("MIDR JOIN: sent REP_LIST_REQ to bootstrap %pSU (UDP discovery)",
+	MIDR_FLOW_LOG("MIDR JOIN: sent REP_LIST_REQ to bootstrap %pSU (TCP list exchange)",
 		  su);
 }
 
