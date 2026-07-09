@@ -265,7 +265,8 @@ extern void bgp_midr_finish(struct bgp *bgp);
  * NDS node table (migrated from the old bgp_midr_node.c)
  * =========================================================================*/
 
-/* Receive entry: update/insert from a Node NLRI (called from bgp_ls.c) */
+/* Receive entry: update/insert from a Node NLRI (called from bgp_ls.c).
+ * 传播面单点 (2/3) —— 收包入口 backend 替换边界; 完整说明见 bgp_midr.c 定义处。 */
 extern void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 				  struct bgp_ls_attr *ls_attr);
 
@@ -294,6 +295,9 @@ extern void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid);
  * previously scattered across every bgp_ls_originate_bgp_node() call site.
  * The reason only drives logging (and future differentiation); it does not
  * change semantics, except LEAVE -> withdraw and everything else -> originate.
+ *
+ * 传播面单点 (1/3) —— 自通告出口 backend 替换边界; 完整三点说明见
+ * bgp_midr.c 的 midr_propagate_self() 定义处。
  */
 enum midr_origin_reason {
 	MIDR_ORIGIN_INIT,

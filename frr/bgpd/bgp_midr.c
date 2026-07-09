@@ -265,6 +265,13 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
  * Update or insert a node entry from a received Node NLRI.
  * Called from bgp_nlri_parse_ls() for UPDATE messages (receive entry point).
  这是AI自己写的函数,收到NODE NLRI后如何存储里面的节点信息，对单个entry进行处理，调用点有while循环
+ *
+ * ===== 传播面单点 (2/3) = backend 替换边界 =====
+ * MIDR 的"收包入口"单点: 远端 Node NLRI 经此进节点表。它本身【不】产生
+ * origination (无 bgp_ls_originate_* 调用), 是三个 backend 替换边界之一
+ * ——将来切到第二组 remote-view 回调 / gossip (C 计划) 时, 收侧数据源在此
+ * 换掉, 边界外的节点表消费者不感知。见 midr_propagate_self 头注释的完整
+ * 三点说明。
  */
 void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 			   struct bgp_ls_attr *ls_attr)
@@ -485,6 +492,19 @@ static const char *midr_origin_reason_str(enum midr_origin_reason reason)
  * guard and logging live in one place.  A withdraw is always honoured; a
  * re-origination is suppressed while gracefully shut down (otherwise a later
  * cap/group/transport change would silently undo a `midr shutdown`).
+ *
+ * ===== 传播面单点 (1/3) = backend 替换边界 =====
+ * 这是 MIDR "自通告出口"，也是三个允许触碰 BGP-LS 数据库写入
+ * (bgp_ls_originate_* / bgp_ls_withdraw_*) 的单点之一。三点为:
+ *   (1) midr_propagate_self      —— 自通告出口 (本函数)
+ *   (2) midr_nds_on_node_nlri    —— 收包入口 (不产生 origination)
+ *   (3) midr_e1_write_to_bgpls   —— E-1 链路指标出口
+ * 三者构成 backend 替换边界: 自有 BGP-LS origination <-> 第二组 upsert+回调
+ * <-> gossip (C 计划) 可整体替换其内部实现, 边界外调用方 (9 处调用本函数的
+ * keepalive/set_capability/set_group_id/originate_group_update/vty 命令等)
+ * 不感知实现切换。除这三点外, MIDR 层不得直调 origination/withdraw 族
+ * (2026-07-10 全树盘点确认无旁路; 详见 docs/decisions/
+ * midr-propagation-plane-and-gossip.md)。
  */
 void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 {
@@ -592,6 +612,12 @@ static void midr_periodic_sync_timer(struct event *t)
  *
  * loss_rate (double 0.0-1.0) is scaled to micro-units (×10^6) for the
  * uint32_t wire field, matching RFC 7471 millionths-of-loss convention.
+ *
+ * ===== 传播面单点 (3/3) = backend 替换边界 =====
+ * MIDR 的 "E-1 链路指标出口" 单点 (定义见下方 midr_e1_write_to_bgpls):
+ * 唯一从 PM 侧把链路性能写入 BGP-LS Link NLRI 的地方, 是三个 backend 替换
+ * 边界之一——将来 origination 移交第二组 (直接带 rtt/loss/bw+seqno 三元指标
+ * 由对方编码) 时在此换 backend。见 midr_propagate_self 头注释的完整三点说明。
  */
 struct peer *midr_node_established_peer(struct bgp *bgp,
 				       const struct prefix *node_id)
