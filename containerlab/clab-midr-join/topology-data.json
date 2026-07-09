@@ -28,9 +28,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.7",
+      "mgmt-ipv4-address": "172.20.20.11",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::7",
+      "mgmt-ipv6-address": "3fff:172:20:20::b",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -59,9 +59,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.13",
+      "mgmt-ipv4-address": "172.20.20.14",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::d",
+      "mgmt-ipv6-address": "3fff:172:20:20::e",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -90,9 +90,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.2",
+      "mgmt-ipv4-address": "172.20.20.5",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::2",
+      "mgmt-ipv6-address": "3fff:172:20:20::5",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -121,9 +121,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.11",
+      "mgmt-ipv4-address": "172.20.20.13",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::b",
+      "mgmt-ipv6-address": "3fff:172:20:20::d",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -152,9 +152,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.4",
+      "mgmt-ipv4-address": "172.20.20.9",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::4",
+      "mgmt-ipv6-address": "3fff:172:20:20::9",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -183,9 +183,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.9",
+      "mgmt-ipv4-address": "172.20.20.4",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::9",
+      "mgmt-ipv6-address": "3fff:172:20:20::4",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -214,9 +214,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.14",
+      "mgmt-ipv4-address": "172.20.20.7",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::e",
+      "mgmt-ipv6-address": "3fff:172:20:20::7",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -245,9 +245,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.5",
+      "mgmt-ipv4-address": "172.20.20.6",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::5",
+      "mgmt-ipv6-address": "3fff:172:20:20::6",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -276,9 +276,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.10",
+      "mgmt-ipv4-address": "172.20.20.2",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::a",
+      "mgmt-ipv6-address": "3fff:172:20:20::2",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -307,9 +307,9 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.6",
+      "mgmt-ipv4-address": "172.20.20.10",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::6",
+      "mgmt-ipv6-address": "3fff:172:20:20::a",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
@@ -334,13 +334,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth1",
-          "mac": "aa:c1:ab:f4:a2:0f",
+          "mac": "aa:c1:ab:d2:34:0c",
           "peer": "z"
         },
         "z": {
           "node": "g2a",
           "interface": "eth1",
-          "mac": "aa:c1:ab:79:06:0b",
+          "mac": "aa:c1:ab:06:37:6b",
           "peer": "a"
         }
       }
@@ -350,13 +350,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth2",
-          "mac": "aa:c1:ab:0a:68:80",
+          "mac": "aa:c1:ab:e8:67:60",
           "peer": "z"
         },
         "z": {
           "node": "g3a",
           "interface": "eth1",
-          "mac": "aa:c1:ab:fb:fe:ad",
+          "mac": "aa:c1:ab:be:85:79",
           "peer": "a"
         }
       }
@@ -366,13 +366,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth3",
-          "mac": "aa:c1:ab:cd:b4:82",
+          "mac": "aa:c1:ab:b0:8d:df",
           "peer": "z"
         },
         "z": {
           "node": "g1b",
           "interface": "eth1",
-          "mac": "aa:c1:ab:22:74:da",
+          "mac": "aa:c1:ab:f4:d2:8c",
           "peer": "a"
         }
       }
@@ -382,13 +382,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth4",
-          "mac": "aa:c1:ab:7f:6e:ce",
+          "mac": "aa:c1:ab:bf:ab:7c",
           "peer": "z"
         },
         "z": {
           "node": "newnode",
           "interface": "eth1",
-          "mac": "aa:c1:ab:d0:6f:07",
+          "mac": "aa:c1:ab:d8:ae:90",
           "peer": "a"
         }
       }
@@ -398,13 +398,13 @@
         "a": {
           "node": "g1b",
           "interface": "eth2",
-          "mac": "aa:c1:ab:00:20:99",
+          "mac": "aa:c1:ab:c6:d7:ea",
           "peer": "z"
         },
         "z": {
           "node": "g1c",
           "interface": "eth1",
-          "mac": "aa:c1:ab:e6:08:c7",
+          "mac": "aa:c1:ab:06:5a:b7",
           "peer": "a"
         }
       }
@@ -414,13 +414,13 @@
         "a": {
           "node": "g2a",
           "interface": "eth2",
-          "mac": "aa:c1:ab:de:9d:8b",
+          "mac": "aa:c1:ab:e0:9e:07",
           "peer": "z"
         },
         "z": {
           "node": "g2b",
           "interface": "eth1",
-          "mac": "aa:c1:ab:09:8f:57",
+          "mac": "aa:c1:ab:90:40:1f",
           "peer": "a"
         }
       }
@@ -430,13 +430,13 @@
         "a": {
           "node": "g2b",
           "interface": "eth2",
-          "mac": "aa:c1:ab:71:78:28",
+          "mac": "aa:c1:ab:a3:9b:09",
           "peer": "z"
         },
         "z": {
           "node": "g2c",
           "interface": "eth1",
-          "mac": "aa:c1:ab:dd:74:d0",
+          "mac": "aa:c1:ab:8e:5f:21",
           "peer": "a"
         }
       }
@@ -446,13 +446,13 @@
         "a": {
           "node": "g3a",
           "interface": "eth2",
-          "mac": "aa:c1:ab:e7:7c:50",
+          "mac": "aa:c1:ab:74:a1:74",
           "peer": "z"
         },
         "z": {
           "node": "g3b",
           "interface": "eth1",
-          "mac": "aa:c1:ab:9a:c0:d1",
+          "mac": "aa:c1:ab:b7:ac:e5",
           "peer": "a"
         }
       }
@@ -462,13 +462,13 @@
         "a": {
           "node": "g3b",
           "interface": "eth2",
-          "mac": "aa:c1:ab:c9:94:fe",
+          "mac": "aa:c1:ab:a5:72:fa",
           "peer": "z"
         },
         "z": {
           "node": "g3c",
           "interface": "eth1",
-          "mac": "aa:c1:ab:45:53:b3",
+          "mac": "aa:c1:ab:ac:ca:99",
           "peer": "a"
         }
       }

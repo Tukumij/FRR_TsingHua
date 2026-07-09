@@ -242,7 +242,7 @@ enum midr_join_phase {                   /* 【本次新增】加入流程当前
 | **群代表**（group-rep） | 本群**成员表** | 回应新节点索要的成员列表 | `midr role group-rep` |
 | **新节点**（newnode） | —（待加入的节点） | 先问引导拿群代表目录、再问群代表拿成员，探测后决定入哪个群（**而非**把整张 BGP-LS 表全量倒过来） | —（无需角色配置） |
 
-### 3.2 加入时序（端到端，两段决策）
+### 	
 
 加入分两段——**第一段**：探各个群代表→CL 选出最优群→向该代表要成员列表；**第二段**：成员入表+逐个探测（**只探不连**）→CL 评估是否入群→**入群确认后才通告群号并与成员建连**：
 
@@ -727,12 +727,18 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 - [ ] ⏸ **version/seqno 跨重启单调性**（等第二组）：`perf_seqno`（uint32 自增）重启归零，且 TLV 1186 接收侧无 seqno 回退保护（`parse_midr_link_perf` 直接覆盖，1187 有保护而 1186 没有）；随 1186 编解码移交第二组，与其接口的 per-object version 单调递增要求一并定方案（时间戳基 / 持久化）。
 - [ ] ⏸ **session down vs LINK_DOWN 双源仲裁**（等第二组）：第二组经 `peer_status_changed` 感知会话生死，同时又消费我们的链路状态事件，两个信号冲突时谁权威需与第二组成文（建议：会话生死以 hook 为准，我们的事件管质量维度）。
 - [x] ✅ **TLV 1188 show 渲染（本轮 E 完成）**：json（`bgp_ls_attr_to_json`）加 `midrTransportAddr`、纯文本（`bgp_ls_attr_display`）加 `MIDR Transport:`，与 1185/1186/1187 一致。10 节点实测两条路径均可见 transport；`show bgp link-state` 级别不再需要靠 `show midr nodes/neighbors` 间接看。
+- [ ] ⏸ **活性语义重构**（随接口迁移，2026-07-09 增，依据 `docs/decisions/midr-propagation-plane-and-gossip.md`）：keepalive"心跳证活"模式在第二组新接口下不可靠（心跳要过两道"有变化才通过"的闸：对方第二道闸判断是否生成 update + §6.2 回调按变化触发），且 §9 已有正牌活性模型（session down → stale → aging → withdraw 回调）。**expire 须改喂 withdraw 回调**（触发源从自己的 15s 定时器换过去），否则迁移后 15 秒全表互相误杀。参数与语义待第二组确认（见决策文档"待确认清单"②③）。
+- [ ] ⏭ **传播面边界 declare + 旁路盘点**（2026-07-09 增）：确认 `midr_propagate_self` / `midr_nds_on_node_nlri` / `midr_e1_write_to_bgpls` 三个单点之外无直调 `bgp_ls_originate_*/withdraw_*` 的旁路；在代码注释/文档标注三点为 **backend 替换边界**（自有 BGP-LS ↔ 第二组 upsert+remote view ↔ gossip C 计划）。目的：第二组接口不可用时整体换 backend 代价最小。
+- [ ] ⏳ **角色功能梳理**（等 CL 代码同步，2026-07-09 增）：现状 BOOTSTRAP 位纯装饰（无逻辑检查；答 REP_LIST_REQ 只看 rep_dir）、GROUP_REP 仅一处功能（答 MEMBER_LIST_REQ，`bgp_midr_ctrl.c:518`）、两位仅手动 `midr role` 设置。需：①代表选举归 CL，选出/撤换时置清 GROUP_REP 并通告（I-7 或 set_capability，形式待与 CL owner 定）；②genesis（首群/首代表如何产生）并入本议题与 CREATE TODO 一起定；③BOOTSTRAP 位挂真功能（如答 REP_LIST_REQ 资格闸门）或明确废弃；④cap 位分配表（SRV6/ROUTING/BOOTSTRAP/GROUP_REP=bit0-3）按新接口文档附录 A 登记核对。
+- [ ] ⏭ **rep 目录自动化**（2026-07-09 增）：从全网 Group Membership 摘要的 GROUP_REP 位自动推导 rep_dir，`midr rep group` 手配降为人工覆盖/应急兜底；现阶段可基于自有收包路径（`midr_nds_on_node_nlri`）先做，迁移后换 §6 remote view 数据源。d-1（任意节点可当引导节点）随之成立。
 
 ---
 
 ## §9 疑惑点（存疑待讨论，区别于上面“确定要做”的待办）
 
 1. **E-1 每个探测周期都重发一条 Link NLRI**：`on_link_update` → `midr_e1_write_to_bgpls` → `bgp_ls_originate_bgp_link`，即每测一次性能就向 BGP-LS 通告一次。这是设计/实现文档的既定数据流（设计文档 §2.1“全局视图更新即同时触发 I-3 和 E-1”），故本轮**不改**；但稳态下每 10s × 每个邻居都重发，频率偏高，将来可考虑 E-1 去抖 / 指标变化阈值触发来降频。→ **归属已定（与第二组线上会议共识）：对方不希望高频小变化通知，发前去抖归第一组**；具体改造见 §8 待办“E-1/upsert 发前去抖”。
+
+2. **预置信息交换传输选型（UDP+BGP-LS vs TCP/L3ND）——⏸ 挂起未决**：详见 `docs/decisions/PENDING-midr-preexchange-transport-udp-vs-tcp.md`。**触发点**：`MIDR_CTRL_LIST_MAX=80` 为 MTU-fit（≤91 成员不分片）而选，超 80 **静默截断**（`bgp_midr_ctrl.c:327`）；群规模若到 ~100（听闻上限约 100），或把能力字段搬进 member-list，报文越过 1472B MTU → **IP 分片**（内核重组、应用无感，但网络层变脆；远够不着 65507 硬上限）。**待办**：「上调 `MIDR_CTRL_LIST_MAX` 到 110~128 + 补截断告警」**本轮不修**（②），等传输方向（留 UDP 接受分片 / 迁 TCP）定了再一并处理。**待定输入**：① 群规模上限是否 100 封顶；② 能力是否必须进 UDP 消息（即是否要加入决策完全 BGP-LS 独立）。审计已确认加入决策路径当前**不依赖** BGP-LS 传播，故解耦紧迫性低于最初担忧。
 
 ---
 

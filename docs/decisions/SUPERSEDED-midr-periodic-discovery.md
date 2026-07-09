@@ -1,5 +1,7 @@
 # 决策：现阶段不引入周期性节点发现
 
+> ⚠ **已被 `midr-propagation-plane-and-gossip.md` 取代（2026-07-09）**：新原则 p-1（全网互知）/ p-2（NLRI 归第二组）使本决策两条前提（"群外可见性收窄可接受"、"origination 在我们手里"）失效；"不上 Gossip"结论松动为"gossip 降为 C 计划 backend"。本文仅留档。
+
 日期：2026-06-20
 
 ## 背景
