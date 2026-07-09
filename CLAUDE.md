@@ -108,7 +108,7 @@ clab deploy -t containerlab/topo.clab.yaml
 - `midr-hierarchical-discovery.md` —— 引导节点 UDP 目录 + 群代表成员表替代 BGP-LS 全量倒入；含大流程(REP_LIST/MEMBER_LIST)+实测日志、`debug bgp midr [discovery]` 调试频道、连接碰撞改进方向、部署顺序坑。
 - `midr-connect-dedup-router-id.md` —— 建连去重补第二道 router-id 匹配根治直连双会话（直连复用静态链路会话，非直连才建 transport 多跳）；含"两道过滤各守一段时间窗"论证、`show midr neighbors` 改 remote_id 反查、10 节点实测。
 - `midr-group2-topology-interface-review.md` —— 评审第二组《邻居关系构建‐链路状态传播接口》提案：同意 origination/TLV 移交但立四条件（三元指标可编码/transport 传播不串号/收方向回调/回归基线）；去抖归第一组（线上共识成文）；midrd 进程形态 A/B/C 待项目层确认；含对外反馈 11 条与函数归属表。
-   - `PENDING-midr-preexchange-transport-udp-vs-tcp.md` —— **⏸ 挂起未决**（`PENDING-` 前缀=尚未定向）：预置信息交换传输选型 UDP+BGP-LS vs TCP（L3ND 式）。含 2026-07-06 审计结论（加入决策路径已 BGP-LS 独立）、报文尺寸红线（≤91 成员不分片 / ~100 触发 IP 分片 / 65507 硬上限）、候选 A 接受分片·B 分页·C 迁 TCP±TLS；待定输入=群规模上限 + 能力是否进 UDP。
+   - `midr-preexchange-transport-udp-vs-tcp.md` —— **✅ 已定向（07-09）选方案 C**：REP_LIST/MEMBER_LIST 列表交换迁 **TCP 短连接**（用完即断），PEER_REQUEST/PM 留 UDP。定向依据=网络规模成百上千节点（导师口径）落定输入①（REP_LIST ~122 群撞单帧极限、MEMBER_LIST >91 分片、UDP 5 次重传即弃+超 80 静默截断）；输入②（能力进列表）随 TCP 流式消解。含 07-06 审计结论（加入决策路径已 BGP-LS 独立）、报文尺寸红线、实现要点（局限 bgp_midr_ctrl.c，TLS 不做）。
 - `midr-propagation-plane-and-gossip.md` —— 传播面抽象层 + gossip 降为 C 计划 backend：p-1 摘要粒度由第二组 §8 全局泛洪交付；d-2 五用例拆形状（属性→node_upsert / 定向→UDP:5859 / 周期刷新被 §9 事件活性替代）；三个传播面单点（propagate_self / on_node_nlri / e1_write）declare 为 backend 替换边界；含 keepalive 心跳两道闸失效论证、角色位现状（BOOTSTRAP 纯装饰/GROUP_REP 仅一处）、对第二组待确认清单 4 条。
 
 ## ⛔ 提交红线
