@@ -285,40 +285,78 @@ static void midr_ctrl_retx_timer(struct event *t)
 }
 
 /*
+ * 已写入 REP_LIST 应答的条目里是否存在 (group_id, transport)——判重键与
+ * midr_rep_dir_add 一致 (学侧/配侧/合并三处同键)。直接读回 stream 已写区,
+ * 免维护第二份集合; memcpy 取条目规避对齐/别名问题, 条数小 O(n²) 无碍。
+ */
+static bool midr_ctrl_rep_list_contains(const struct stream *s, uint32_t count,
+					uint32_t group_id,
+					struct in_addr transport)
+{
+	const uint8_t *base =
+		STREAM_DATA(s) + sizeof(struct midr_ctrl_list_hdr);
+	struct midr_ctrl_rep_item it;
+
+	for (uint32_t i = 0; i < count; i++) {
+		memcpy(&it, base + (size_t)i * sizeof(it), sizeof(it));
+		if (ntohl(it.group_id) == group_id &&
+		    it.rep_transport.s_addr == transport.s_addr)
+			return true;
+	}
+	return false;
+}
+
+/*
  * 组装一个 REP_LIST_RESP payload (hdr + items) 到 stream, 返回之 (调用方/传输层
  * 负责前缀封帧与释放)。TCP 流式无 LIST_MAX 上限, 唯一边界是 u16 count (>65535
  * 告警截断——消灭原 UDP 版的静默截断)。dst 仅用于日志。
  *
+ * 条目两来源 (任务甲, 2026-07-10):
+ *   1) mi->rep_dir (手配/学来) 全量排前——CL 现为"取首条"占位策略, 应答条目序
+ *      = 客户端目录序, 排前即"人工覆盖/应急兜底"的实际生效机制; 真 CL 按链路
+ *      质量选优后自动退化为并列候选, 无需再改。
+ *   2) midr_rep_candidates() 从 global_view 按 GROUP_REP 位推导的候选, 与已写
+ *      条目 (group_id, transport) 重合的跳过。
+ * 合并后 0 条则返回 NULL = 不回包 (沉默同闸门): 回空表会让客户端清目录+销重
+ * 试项后一次性"放弃加入", 沉默则 3s×5 重试可等 BGP-LS 收敛自愈——自动化使
+ * "目录空"成为引导节点重启后的必经收敛窗口, 必须保住重试。
+ *
  * 注意: 用 stream_new() 按精确条数预分配, 不用 stream_new_expandable()。因为
  * 底层 stream_put() 会先跑 CHECK_SIZE 把写入长度截到当前缓冲余量、再判断是否
  * 扩容——即 raw stream_put 对可扩 stream 也不会真正扩容 (FRR 已知 wart)。预分
- * 配到位则 CHECK_SIZE 永不触发, 整块写入正确。
+ * 配到位则 CHECK_SIZE 永不触发, 整块写入正确 (上界过分配无害, endp 反映实际)。
  */
-static struct stream *midr_ctrl_build_rep_list(struct bgp_midr *mi,
+static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 					       struct in_addr dst)
 {
-	uint32_t n = listcount(mi->rep_dir);
+	struct bgp_midr *mi = bgp->midr_info;
+	struct list *derived = list_new();
 	struct stream *s;
 	struct listnode *node;
 	struct midr_rep_entry *r;
-	uint32_t count = 0;
+	struct midr_node_entry *ne;
+	uint32_t maxn;
+	uint32_t count = 0, n_dir = 0, n_derived = 0, n_dedup = 0;
 	size_t count_pos;
 
-	if (n > 65535)
-		n = 65535;
+	midr_rep_candidates(bgp, derived);
+	maxn = listcount(mi->rep_dir) + listcount(derived);
+	if (maxn > 65535)
+		maxn = 65535;
 	s = stream_new(sizeof(struct midr_ctrl_list_hdr) +
-		       (size_t)n * sizeof(struct midr_ctrl_rep_item));
+		       (size_t)maxn * sizeof(struct midr_ctrl_rep_item));
 
 	stream_putc(s, MIDR_CTRL_MSG_VERSION);
 	stream_putc(s, MIDR_CTRL_REP_LIST_RESP);
 	count_pos = stream_get_endp(s);
 	stream_putw(s, 0); /* count 占位, 末尾回填 */
 
+	/* 来源一: rep_dir 全量, 排前 (覆盖生效机制, 见函数头) */
 	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, node, r)) {
 		struct midr_ctrl_rep_item item;
 
 		if (count >= 65535) {
-			zlog_warn("midr_ctrl: rep_dir exceeds 65535 — REP_LIST_RESP truncated");
+			zlog_warn("midr_ctrl: rep directory exceeds 65535 — REP_LIST_RESP truncated");
 			break;
 		}
 		item.group_id = htonl(r->group_id);
@@ -326,11 +364,42 @@ static struct stream *midr_ctrl_build_rep_list(struct bgp_midr *mi,
 		item.rep_asn = htonl((uint32_t)r->rep_asn);
 		stream_put(s, &item, sizeof(item));
 		count++;
+		n_dir++;
+	}
+
+	/* 来源二: 推导候选 (has_transport_addr 已由 midr_rep_candidates 保证) */
+	for (ALL_LIST_ELEMENTS_RO(derived, node, ne)) {
+		struct midr_ctrl_rep_item item;
+
+		if (count >= 65535) {
+			zlog_warn("midr_ctrl: rep directory exceeds 65535 — REP_LIST_RESP truncated");
+			break;
+		}
+		if (midr_ctrl_rep_list_contains(s, count, ne->group_id,
+						ne->transport_addr)) {
+			n_dedup++;
+			continue;
+		}
+		item.group_id = htonl(ne->group_id);
+		item.rep_transport = ne->transport_addr;
+		item.rep_asn = htonl((uint32_t)ne->asn);
+		stream_put(s, &item, sizeof(item));
+		count++;
+		n_derived++;
+	}
+	list_delete(&derived);
+
+	if (count == 0) {
+		/* 沉默保重试 (见函数头); 客户端重试等收敛后再答 */
+		MIDR_LOG("midr_ctrl: rep directory empty (view not converged?) — not answering %pI4",
+			 &dst);
+		stream_free(s);
+		return NULL;
 	}
 
 	stream_putw_at(s, count_pos, (uint16_t)count);
-	MIDR_FLOW_LOG("midr_ctrl: sent REP_LIST_RESP (%u reps) to %pI4", count,
-		      &dst);
+	MIDR_FLOW_LOG("midr_ctrl: sent REP_LIST_RESP (%u reps: %u rep_dir + %u derived, %u deduped) to %pI4",
+		      count, n_dir, n_derived, n_dedup, &dst);
 	return s;
 }
 
@@ -520,9 +589,17 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 
 	switch (msg.type) {
 	case MIDR_CTRL_REP_LIST_REQ:
+		/* Only a bootstrap node answers (闸门照 MEMBER_LIST 的
+		 * GROUP_REP 模式, 无组匹配项; BOOTSTRAP 位由此升"闸门+通告+
+		 * 目录数据源"三职) */
+		if (!(mi->local_capabilities & MIDR_CAP_BOOTSTRAP)) {
+			MIDR_LOG("midr_ctrl: ignoring REP_LIST_REQ from %pI4 (caps 0x%x — not a bootstrap)",
+				 &remote, mi->local_capabilities);
+			return NULL;
+		}
 		MIDR_FLOW_LOG("midr_ctrl: REP_LIST_REQ from %pI4 — replying with rep directory",
 			      &msg.requester_transport);
-		return midr_ctrl_build_rep_list(mi, remote);
+		return midr_ctrl_build_rep_list(bgp, remote);
 	case MIDR_CTRL_MEMBER_LIST_REQ: {
 		uint32_t group = ntohl(msg.target_group);
 

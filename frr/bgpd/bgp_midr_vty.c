@@ -441,27 +441,18 @@ static const char *midr_caps_str(uint32_t caps, char *buf, size_t len)
 	return buf;
 }
 
-DEFUN(show_midr_nodes,
-      show_midr_nodes_cmd,
-      "show midr nodes",
-      SHOW_STR
-      "MIDR information\n"
-      "Show MIDR node table\n")
+/*
+ * 三个节点表视图命令 (nodes/reps/bootstraps) 共用的表格体: required_caps=0
+ * 列全部, 非 0 只列 capabilities 含全部所要位的节点。reps/bootstraps 是同一
+ * 张表的过滤视图, 含 expired 条目 (诊断命令要能看见异常; 协议侧 REP_LIST 组
+ * 装另用严过滤, 见 midr_rep_candidates)。
+ */
+static void midr_show_node_table(struct vty *vty, struct bgp *bgp,
+				 uint32_t required_caps)
 {
-	struct bgp *bgp = bgp_get_default();
 	struct midr_node_entry *entry;
 	char caps_buf[64];
 	time_t now = monotime(NULL);
-
-	if (!bgp) {
-		vty_out(vty, "%% No BGP instance found\n");
-		return CMD_WARNING;
-	}
-
-	if (!bgp->midr_info) {
-		vty_out(vty, "%% MIDR not initialized\n");
-		return CMD_WARNING;
-	}
 
 	vty_out(vty, "%-18s %-18s %-8s %-10s %-8s %s\n",
 		"Router-ID", "Transport-Addr", "ASN", "Group-ID", "Status",
@@ -474,6 +465,9 @@ DEFUN(show_midr_nodes,
 		bool active = entry->is_self ||
 			      (now - entry->last_seen) <= MIDR_NODE_EXPIRE_TIME;
 		char taddr[INET_ADDRSTRLEN];
+
+		if ((entry->capabilities & required_caps) != required_caps)
+			continue;
 
 		if (entry->has_transport_addr)
 			inet_ntop(AF_INET, &entry->transport_addr, taddr,
@@ -490,6 +484,90 @@ DEFUN(show_midr_nodes,
 			midr_caps_str(entry->capabilities, caps_buf,
 				      sizeof(caps_buf)));
 	}
+}
+
+DEFUN(show_midr_nodes,
+      show_midr_nodes_cmd,
+      "show midr nodes",
+      SHOW_STR
+      "MIDR information\n"
+      "Show MIDR node table\n")
+{
+	struct bgp *bgp = bgp_get_default();
+
+	if (!bgp) {
+		vty_out(vty, "%% No BGP instance found\n");
+		return CMD_WARNING;
+	}
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_show_node_table(vty, bgp, 0);
+
+	return CMD_SUCCESS;
+}
+
+DEFUN(show_midr_reps,
+      show_midr_reps_cmd,
+      "show midr reps",
+      SHOW_STR
+      "MIDR information\n"
+      "Show group representatives (nodes with the GROUP_REP capability)\n")
+{
+	struct bgp *bgp = bgp_get_default();
+	struct listnode *node;
+	struct midr_rep_entry *r;
+
+	if (!bgp) {
+		vty_out(vty, "%% No BGP instance found\n");
+		return CMD_WARNING;
+	}
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_show_node_table(vty, bgp, MIDR_CAP_GROUP_REP);
+
+	/* 本地 rep_dir (手配/学来, REP_LIST 应答排前的来源) 恒显示——一眼区
+	 * 分"全网视图"(上表, 按位推导)与"本地目录"(本段); 手配/学来的区分标
+	 * 记是未来项 F (from_config)。 */
+	vty_out(vty, "\nLocal rep directory (rep_dir, served first in REP_LIST):\n");
+	if (list_isempty(bgp->midr_info->rep_dir))
+		vty_out(vty, "  (none)\n");
+	else
+		for (ALL_LIST_ELEMENTS_RO(bgp->midr_info->rep_dir, node, r))
+			vty_out(vty, "  group %u -> %pI4 (AS %u)\n",
+				r->group_id, &r->rep_transport,
+				(unsigned int)r->rep_asn);
+
+	return CMD_SUCCESS;
+}
+
+DEFUN(show_midr_bootstraps,
+      show_midr_bootstraps_cmd,
+      "show midr bootstraps",
+      SHOW_STR
+      "MIDR information\n"
+      "Show bootstrap nodes (nodes with the BOOTSTRAP capability)\n")
+{
+	struct bgp *bgp = bgp_get_default();
+
+	if (!bgp) {
+		vty_out(vty, "%% No BGP instance found\n");
+		return CMD_WARNING;
+	}
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_show_node_table(vty, bgp, MIDR_CAP_BOOTSTRAP);
 
 	return CMD_SUCCESS;
 }
@@ -779,6 +857,11 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty, "    %sshow midr nodes%s\n", C_CMD, C_RST);
 	vty_out(vty,
 		"        显示 MIDR 节点表(由 BGP-LS Node NLRI 学到的所有节点)\n");
+	vty_out(vty, "    %sshow midr reps%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        列全网群代表(按 GROUP_REP 能力位过滤节点表) + 本地 rep 目录\n");
+	vty_out(vty, "    %sshow midr bootstraps%s\n", C_CMD, C_RST);
+	vty_out(vty, "        列全网引导节点(按 BOOTSTRAP 能力位过滤节点表)\n");
 	vty_out(vty, "    %sshow midr neighbors%s\n", C_CMD, C_RST);
 	vty_out(vty, "        显示已建立的 MIDR(BGP-LS)直连会话\n");
 	vty_out(vty, "    %sshow midr join%s\n", C_CMD, C_RST);
@@ -826,6 +909,8 @@ void bgp_midr_vty_init(void)
 	install_element(VIEW_NODE, &midr_help_cmd);
 	install_element(ENABLE_NODE, &midr_help_cmd);
 	install_element(VIEW_NODE, &show_midr_nodes_cmd);
+	install_element(VIEW_NODE, &show_midr_reps_cmd);
+	install_element(VIEW_NODE, &show_midr_bootstraps_cmd);
 	install_element(VIEW_NODE, &show_midr_neighbors_cmd);
 	install_element(VIEW_NODE, &show_midr_join_cmd);
 }

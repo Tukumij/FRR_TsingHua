@@ -115,7 +115,12 @@ struct midr_node_entry {
 	struct in_addr transport_addr;
 	bool has_transport_addr;
 	time_t last_seen;	/* last keepalive timestamp (local clock) */
-	bool is_group_rep;	/* node is a group representative */
+	/*
+	 * 接口设计文档 §2.3 规格字段，现实现未接线（全树零读写）——判断群
+	 * 代表一律用 capabilities & MIDR_CAP_GROUP_REP（rep 目录推导/闸门
+	 * 均如此）。裁撤或接线待与 CL owner 的 cap 位核对对话一并定。
+	 */
+	bool is_group_rep;
 	bool is_self;		/* this entry describes the local node */
 	/*
 	 * 是否为本节点的"邻居"：仅经 BGP-LS 泛洪收到（view-only）= false；
@@ -374,6 +379,13 @@ extern void midr_join_on_rep_list(struct bgp *bgp);
  */
 extern void midr_group_members(struct bgp *bgp, uint32_t group_id,
 			       struct list *out);
+
+/*
+ * Collect borrowed pointers to nodes qualified for the served rep directory
+ * (REP_LIST): GROUP_REP bit + alive + usable group/asn/transport.  Includes
+ * self.  Single source of truth for the derived directory view (任务甲).
+ */
+extern void midr_rep_candidates(struct bgp *bgp, struct list *out);
 
 /* Group-representative directory (bootstrap config + learned). */
 extern void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,

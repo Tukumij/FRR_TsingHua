@@ -952,6 +952,42 @@ void midr_group_members(struct bgp *bgp, uint32_t group_id, struct list *out)
 	}
 }
 
+/*
+ * rep 目录推导（任务甲）：收集有资格进 REP_LIST 应答的节点——GROUP_REP 位
+ * + 活性 + 群号/ASN/transport 三字段可用。含 self（引导节点自兼群代表）。
+ * 不走 midr_node_get_locator 回落：router-id 可能不可路由，rep 目录是新
+ * 节点入网第一跳，宁缺毋黑洞（比 MEMBER_LIST 组装的回落处理更严）。
+ * `out` 收 borrowed 指针（list 归调用方，条目归 hash）。
+ * 目前唯一消费者 = midr_ctrl_build_rep_list；未来 bootstrap failover /
+ * 目录持久化复用。数据源随传播面 backend 迁移（现 = 自有收包路径灌的
+ * global_view，迁移后换第二组 remote view）。
+ */
+void midr_rep_candidates(struct bgp *bgp, struct list *out)
+{
+	struct midr_node_entry *entry;
+	time_t now = monotime(NULL);
+
+	if (!bgp || !bgp->midr_info || !out)
+		return;
+
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+		if (!(entry->capabilities & MIDR_CAP_GROUP_REP))
+			continue;
+		/* 活性兜底；主防线是 expire 定时器删表（≤5s 扫描周期） */
+		if (!entry->is_self &&
+		    (now - entry->last_seen) > MIDR_NODE_EXPIRE_TIME)
+			continue;
+		if (entry->group_id == 0 || entry->asn == 0 ||
+		    !entry->has_transport_addr) {
+			MIDR_LOG("midr: rep 候选 %pI4 跳过 (group=%u asn=%u has_transport=%d)",
+				 &entry->node_id.u.prefix4, entry->group_id,
+				 entry->asn, entry->has_transport_addr);
+			continue;
+		}
+		listnode_add(out, entry);
+	}
+}
+
 /* ===========================================================================
  * Read-only getters (for external modules, e.g. ④ flooding control)
  * =========================================================================*/
