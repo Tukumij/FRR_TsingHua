@@ -11,8 +11,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 顶层结构：
 
 - `frr/` —— FRR 源码及本项目改动（核心在 `frr/bgpd/`）
-- `containerlab/` —— 3 路由器 BGP 测试拓扑，用于运行验证
-- `NDS接口对接文档v1.md` —— NDS 子模块的接口设计草案
+- `containerlab/` —— BGP 测试拓扑（3 路由器基础拓扑 + 10 节点 midr-join 拓扑），用于运行验证
+- `MIDR说明与对接v1.md` —— MIDR 主文档（架构/流程/§8 待办清单，持续维护）
+- `docs/` —— 设计决策记录（`decisions/`）与验证文档
+- `Other/` —— 队友维护的权威接口文档（以 `接口设计文档v1_fixed.md` 为准）
 
 ## 构建
 
@@ -47,7 +49,7 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 
 2. **PM 性能测量** `bgp_midr_pm.{c,h}` —— UDP 探测、EWMA/丢包/带宽统计（移植自 link-perf）。**当前为 stub**：`midr_pm_add_target`(I-1)、`midr_pm_remove_target`(I-2) 仅打日志，探测逻辑待落地。
 
-3. **CL 节点分群** `bgp_midr_cl.{c,h}` —— 聚类决策。**当前为 stub**：注册 I-3 回调 `midr_cl_on_global_view`，按 trigger 分支，决策逻辑（选代表/入群/分裂）待落地。
+3. **CL 节点分群** `bgp_midr_cl.{c,h}` —— 聚类决策。**双段决策编排已接通**（I-3 回调 `midr_cl_on_global_view` 按 trigger 分支：REP_PROBE_DONE→I-7 RECOMMEND 选群、MEMBER_PROBE_DONE→I-7 JOIN 入群，配合 join_phase 状态机）；**判定算法仍为占位**（选代表=取目录首条、入群=默认满足，真实算法待队友填充；选代表/分裂/CREATE 条件同待）。
 
 4. **TLV setter** `bgp_midr_tlv.{c,h}` —— `midr_tlv_set_group_id/node_cap/link_perf`，只负责"填 `bgp_ls_attr` 字段 + 置 present_tlvs 位"，**不含 wire 编解码**（那层在 `bgp_ls_nlri.c`）。
 
@@ -82,7 +84,7 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 
 ### 现状说明
 
-MIDR 当前处于**骨架阶段**：NDS 节点表与定时器、收发包链路、CLI 已可运行；PM 探测与 CL 聚类为 stub（仅日志）。**改动 MIDR 相关代码前应先读接口设计/实现文档与 `NDS接口对接文档v1.md`**，避免与尚未落地的接口约定冲突。
+MIDR 当前处于**骨架阶段**：NDS 节点表与定时器、收发包链路、CLI 已可运行；PM 探测为 stub（仅日志）；CL 的**双段决策编排已接通**（RECOMMEND/JOIN + join_phase，选群/入群判定的真实算法待队友填充）。**改动 MIDR 相关代码前应先读 `Other/接口设计文档v1_fixed.md`（组内权威）与 `MIDR说明与对接v1.md`**，避免与尚未落地的接口约定冲突。
 
 ## 测试 / 运行验证
 
