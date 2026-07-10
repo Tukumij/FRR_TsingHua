@@ -184,3 +184,31 @@ X 崩溃 → (1) X 的邻居 BGP 会话超时判死【BGP keepalive/hold timer =
 曾考虑给 `midr_node_update`/`midr_link_update` 加事件种类枚举。**决定不提**——设计红线：这套接口是**状态型**（upsert 全量字段 + version），健壮性来自"收方按字段 diff 自行判断"；枚举一旦被对方当判断依据即成第二真相源（一次 upsert 多字段变化而枚举只标一种 → 丢更新）。且对方为 version 过滤本就存旧副本，diff 零成本。
 
 替代方案（已有现成架构）：reason 留在 `midr_propagate_self(bgp, reason)` 这层（`midr_origin_reason` 枚举 + 日志今天就有）——迁移时只换其内部后端（`bgp_ls_originate_*` → 填 update + 调 upsert），reason 日志原地保留；**wrapper 日志带上本次 upsert 的 version**，与对方 version 过滤日志按 `(node_id, version)` 关联即可跨边界追链路。跨界排查真痛了再提"可选 event_reason 字段"（语义=诊断提示、不承载判断），门留着。
+
+---
+
+## 2026-07-10 补充 2：角色机制（含 cap 位分配表草案）
+
+### cap 位分配表（草案，我组权威；待 GROUP_REP 核对 + 提交对方附录 A）
+
+| bit | 名称 | 含义 | 来源 |
+|---|---|---|---|
+| 0 | SRV6 | SRv6 能力 | 接口文档 I-1 |
+| 1 | ROUTING | 路由节点 | 接口文档 I-1 |
+| 2 | BOOTSTRAP | 引导节点（答 REP_LIST 资格闸门 + 角色目录数据源） | 接口文档 I-1"引导节点"；闸门为本轮新语义 |
+| 3 | GROUP_REP | 群代表（答 MEMBER_LIST 资格闸门 + rep_dir 数据源） | **分层发现实现时自创，待 CL owner 核对** |
+| 4-31 | 保留 | 未分配必须为 0 | — |
+| 32-63 | 保留（扩展） | 对方原样保存透传、不清零 | 新接口文档附录 A |
+
+代码现值对照：`bgp_ls_nlri.h:374-377`（`SRV6=1<<0, ROUTING=1<<1, BOOTSTRAP=1<<2, GROUP_REP=1<<3`），与本表一致。分配权依据：新接口文档附录 A"cap_flags 位含义由第一组维护，bit 0-31 兼容现有、32-63 预留扩展"。
+
+### 角色机制四点结论
+
+1. **引导节点动态产生 = 零新机制**：任意节点置 BOOTSTRAP 位 + 自通告（`midr role bootstrap` 命令现成；现走 propagate_self/TLV 1187，迁移后走 node_upsert）即全网可见。多引导节点天然支持（多节点设位即可）。
+2. **接收侧"引导节点表" = 视图不是新表**：global_view 节点表已有 capabilities 字段，按 BOOTSTRAP 位过滤即得——与 rep 目录自动化（按 GROUP_REP 位过滤）**同构**，故合并为一个任务「**角色目录自动化**」，配对称命令 `show midr reps` / `show midr bootstraps`。**该任务无前置**：位由 `midr role` 手动设置即可支撑推导（CL 选举只是将来"谁设位"的另一种方式，与"读位推导目录"解耦）；GROUP_REP 核对与之**并行**，被拒的最坏返工=换推导循环里那一行 `if (caps & GROUP_REP)` 判断条件。
+3. **选举落地通道（I-7 REP_ELECT/REP_RESIGN）= 装插座**：CL 判"我当选/卸任"目前在 I-7 枚举中无对应类型、无处生效；扩枚举是共享契约变更，**先与 CL owner 对齐再做**（提案表见 §8 对应条目；与 GROUP_REP 核对同一次对话）。ownership：能力位只能自己改，各节点各自跑 CL 判自己角色。
+4. **持久化与 failover（未来项，均未实现）**：持久化解决"目录在内存、重启归零又要人工喂种子"——学来的角色目录落盘（`bgp_neighbor_store` SQLite 骨架的复活用例；不进 frr.conf，学来的是运行状态非配置）；bootstrap 列表+failover 解决"单引导节点宕机则新节点无法入网"——新节点侧多引导节点逐个尝试（网内已可多点，缺的只是多选一逻辑）。
+
+### 拆分与顺序（三轮批注定稿）
+
+落档按主题一起写，实现按独立性拆：**任务甲**（角色目录自动化+闸门捎带，无前置随时开工）与**任务丙**（I-7 执行通道，待对齐）无实现耦合，分开提交。cap 表草案本轮落档；剩余动作=一次 CL owner 对话（GROUP_REP 核对 + I-7 提案合并问）+ 下次对接提交附录 A。CREATE 清理修正为"detach 不删除"（p-1 下节点条目删了也会重学；要清的只是 is_adjacent/探测/link_entry 邻居化残留，detach 恰是此语义）。
