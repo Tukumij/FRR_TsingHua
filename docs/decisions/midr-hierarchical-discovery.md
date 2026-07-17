@@ -68,7 +68,7 @@ tcpdump（UDP 5859）包长与协议精确对应，可作硬证据：请求帧 2
 
 ## 已知问题与后续改进
 
-- **连接碰撞（红色 ERR，可忽略）**：双向 PEER_REQUEST 使同一对 peer 几乎同时发起 TCP，产生两条连接；BGP 内置碰撞消解保留一条、reset 另一条，日志刷 `bgp_read_packet error: Connection reset by peer` / `BGP OPEN receipt failed for peer ...(Incoming)`。会话最终正常建立（EOR 为证），属一过性、自愈。**改进方向**：按 router-id 大小只让一端发起 TCP、另一端只等回连，从根消除碰撞。
+- **连接碰撞（红色 ERR，可忽略）**：双向 PEER_REQUEST 使同一对 peer 几乎同时发起 TCP，产生两条连接；BGP 内置碰撞消解保留一条、reset 另一条，日志刷 `bgp_read_packet error: Connection reset by peer` / `BGP OPEN receipt failed for peer ...(Incoming)`。会话最终正常建立（EOR 为证），属一过性、自愈。~~**改进方向**：按 router-id 大小只让一端发起 TCP、另一端只等回连，从根消除碰撞。~~ → **该改进方向已于 2026-07-13 重评撤销**（与第二组接口 §3 对称调用模型冲突且迁移后无落点，见文末「2026-07-13 重评」节）；本条保留作日志现象说明——reset ERR 属预期良性噪声。
 - **数据面未收敛**：本特性实现的是**控制面**按需发现。当前 BGP-LS 仍全局泛洪，新节点与本群成员建会话后，`show midr nodes` 仍会显示全网节点。控制面已定向（主动只建本群会话），数据面收敛留待 BGP-LS 传播范围改造——届时 `midr_group_members` 抽象不变。
 
 ## 部署顺序坑
@@ -77,6 +77,26 @@ newnode 的 join 是**开机一次性触发**：frr.conf 里的 `midr bootstrap 
 
 - 若此时引导节点还是**旧 bgpd**（不认识 REP_LIST_REQ），不回应；newnode 重传 5 次（每 3s）耗尽即放弃。之后再重启引导**不会**重新触发 newnode 的 join。
 - **正确顺序**：先 cp+restart 所有引导/群代表节点（尤其 g1a 先就绪），**newnode 最后**部署；或不重启 newnode，直接 vtysh 重跑一次 `midr bootstrap 10.0.9.1 remote-as 65011` 手动重触发（幂等）。
+
+## 2026-07-13 重评：碰撞消除方案撤销
+
+**先把问题本身说清（白话）**：两端同时发起连接，**功能上不会出任何问题**——BGP 协议本身就预料到了这种情况，内置了"连接碰撞消解"（RFC 4271 §6.8）：当一对 peer 之间同时建起两条 TCP 连接时，双方比较 router-id，保留其中一条、把另一条 reset 掉，会话在保留的那条上正常建立（我们 10 节点实测每次都正常收敛，EOR 为证）。**唯一的"代价"是被 reset 的那条连接会在日志里刷两行红色 ERR**（`Connection reset by peer` 等），看着像出错了、其实是协议的正常收敛动作。所以原方案的动机从来不是"修故障"，而是"让这两行吓人的日志消失"（从根上避免同时建连：按 router-id 约定只让一端发起）。本次重评回答的问题是：**为了消掉两行日志，值不值得跟对方接口模型对着干**——结论是不值，撤销，理由见下。
+
+**原方案（07 上旬成稿，未实施）**：按 router-id 大小只让一端发起 TCP、另一端置 PASSIVE 等回连，从根消除双向 PEER_REQUEST 几乎同时建 TCP 导致的一过性 reset 噪声；实现落点=`midr_ctrl_connect` 两道去重之后按 rid 比大小，`midr neighbor`/`midr bootstrap` 不走此路径故无需豁免。07-10 发现疑与第二组新接口文档冲突，标记待重评；本次重评**结论：撤销**。
+
+**重评依据（第二组《邻居关系构建‐链路状态传播接口文档》§3，逐条对照；一句话版=对方推荐的模型就是"两端都发起、碰撞交给 BGP 自己解"，我们的单端方案与之相反且迁移后实现不了）**：
+
+1. **责任声明直接抵触**：§3 开篇——"第一组负责决定何时、向谁建立 MIDR BGP session，并负责通过邻居发现机制**确保两端都触发建连请求**"。单端方案的本质是"一端刻意不发起"，与这句责任分工正面冲突。
+2. **对称调用是对方推荐模型而非疏漏**：§3 明文"v1 推荐采用两端对称调用模型"（A 本地调 `midr_peer_session_request(B)` → 第一组 NDS 机制通知 B → B 本地调 `midr_peer_session_request(A)`）。两端都配 peer 后，TCP 层同时建连由 bgpd FSM 的 BGP 内置碰撞消解（RFC 4271 §6.8，恰好也按 router-id 比大小收敛）处理——**原方案要"消除"的行为，在对方模型里是预期机制**。我们现有流程（本端建 peer + UDP PEER_REQUEST nudge 对端回建）正是该模型的实例，§3 也点名 PEER_REQUEST 可作"通知对端"的途径。
+3. **迁移后无落点**：`struct midr_peer_session_request_info` 字段仅 remote_address / remote_as / afi / safi / update_source / ebgp_multihop / password / policy_tags，**无 passive 语义**——"配 peer 但不主动发起、只等回连"迁移后无 API 可表达。保留单端方案须请对方给共享接口加字段。
+4. **收益重估=纯美观**：单端方案消除的只是两行一过性 ERR 日志（`Connection reset by peer` / `BGP OPEN receipt failed ...(Incoming)`），会话最终正常建立（10 节点实测 EOR 为证），无功能/正确性收益。为此改共享接口不成比例。
+
+**结论与处置**：
+
+- **撤销**"单端发起 + PASSIVE"方案，接受"两端对称调用 + BGP 内置碰撞消解"为长期形态；一过性 reset 噪声降级为**已知良性现象**（上文"已知问题"条保留作日志说明，排查时勿误诊）。
+- **迁移前同样不实施**：现在做了，迁移即拆，纯沉没成本。
+- **残留出口**：若规模化后噪声真成问题（日志量/监控误报），改走"请第二组给 `request_info` 加 passive/单端语义字段"的接口提案，届时另起决策——默认不提。
+- **正交性说明**：既有两道建连去重（transport 匹配 + router-id 反查，见 `midr-connect-dedup-router-id.md`）不受影响——去重管"别建重复会话"，碰撞消解管"同时建连怎么收敛"，两层各管一段。
 
 ## 相关文件
 

@@ -4,3 +4,4 @@
 *.out
 build/
 containerlab/logs-midr/**/*.log
+.claude/

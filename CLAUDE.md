@@ -107,7 +107,7 @@ clab deploy -t containerlab/topo.clab.yaml
 - `show-midr-neighbors.md` —— 新增 `show midr neighbors` 命令，选用方案 A（列所有激活了 BGP-LS 的 peer）。
 - `midr-help-command.md` —— 新增 `midr help [plain]` 命令（命令一览），用单词 token 而非 `-h`，默认彩色、`plain` 走纯文本。
 - `SUPERSEDED-midr-periodic-discovery.md` —— **已废止**（被 `midr-propagation-plane-and-gossip.md` 取代）：原"不引入周期性节点发现"，p-1(全网互知)/p-2(NLRI 归第二组)使其前提失效，仅留档。
-- `midr-hierarchical-discovery.md` —— 引导节点 UDP 目录 + 群代表成员表替代 BGP-LS 全量倒入；含大流程(REP_LIST/MEMBER_LIST)+实测日志、`debug bgp midr [discovery]` 调试频道、连接碰撞改进方向、部署顺序坑。
+- `midr-hierarchical-discovery.md` —— 引导节点 UDP 目录 + 群代表成员表替代 BGP-LS 全量倒入；含大流程(REP_LIST/MEMBER_LIST)+实测日志、`debug bgp midr [discovery]` 调试频道、部署顺序坑；**连接碰撞单端消除方案 07-13 重评撤销**（与第二组 §3"两端对称调用"模型冲突+`request_info` 无 passive 迁移后无落点+收益纯美观，reset 噪声=已知良性现象，见文内「2026-07-13 重评」节）。
 - `midr-connect-dedup-router-id.md` —— 建连去重补第二道 router-id 匹配根治直连双会话（直连复用静态链路会话，非直连才建 transport 多跳）；含"两道过滤各守一段时间窗"论证、`show midr neighbors` 改 remote_id 反查、10 节点实测。
 - `midr-group2-topology-interface-review.md` —— 评审第二组《邻居关系构建‐链路状态传播接口》提案：同意 origination/TLV 移交但立四条件（三元指标可编码/transport 传播不串号/收方向回调/回归基线）；去抖归第一组（线上共识成文）；midrd 进程形态 A/B/C 待项目层确认；含对外反馈 11 条与函数归属表。
    - `midr-preexchange-transport-udp-vs-tcp.md` —— **✅ 已实施（07-10）方案 C**：REP_LIST/MEMBER_LIST 列表交换迁 **TCP 短连接**（用完即断），PEER_REQUEST/PM 留 UDP。定向依据=网络规模成百上千节点落定输入①（REP_LIST ~122 群撞单帧极限、MEMBER_LIST >91 分片、UDP 5 次重传即弃+超 80 静默截断）；输入②随 TCP 流式消解。实施落地：新增 `bgp_midr_ctrl_tcp.c` 传输层、`LIST_MAX` 已删、10 节点实测 203 条目录完整传输；踩坑与要点见文内「2026-07-10 实施」节（含 stream_put wart）。TLS 未做（既定）。
