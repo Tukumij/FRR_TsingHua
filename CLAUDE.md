@@ -13,7 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `frr/` —— FRR 源码及本项目改动（核心在 `frr/bgpd/`）
 - `containerlab/` —— BGP 测试拓扑（3 路由器基础拓扑 + 10 节点 midr-join 拓扑），用于运行验证
 - `MIDR说明与对接v1.md` —— MIDR 主文档（架构/流程/§8 待办清单，持续维护）
-- `docs/` —— 设计决策记录（`decisions/`）与验证文档
+- `docs/` —— 设计决策记录（`decisions/`）、验证文档，与操作手册：`合并协作规范.md`（多人协作合并的工作流/解冲突规矩/核对方法学）、`上传组仓库操作手册.md`（交付组仓库命令清单）
 - `Other/` —— 队友维护的权威接口文档（以 `接口设计文档v1_fixed.md` 为准）
 
 ## 构建
