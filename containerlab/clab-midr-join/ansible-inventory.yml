@@ -8,21 +8,21 @@ all:
     linux:
       hosts:
         clab-midr-join-g1a:
-          ansible_host: 172.20.20.14
-        clab-midr-join-g1b:
           ansible_host: 172.20.20.6
+        clab-midr-join-g1b:
+          ansible_host: 172.20.20.2
         clab-midr-join-g1c:
           ansible_host: 172.20.20.11
         clab-midr-join-g2a:
-          ansible_host: 172.20.20.3
-        clab-midr-join-g2b:
           ansible_host: 172.20.20.12
+        clab-midr-join-g2b:
+          ansible_host: 172.20.20.5
         clab-midr-join-g2c:
-          ansible_host: 172.20.20.2
-        clab-midr-join-g3a:
-          ansible_host: 172.20.20.8
-        clab-midr-join-g3b:
           ansible_host: 172.20.20.13
+        clab-midr-join-g3a:
+          ansible_host: 172.20.20.4
+        clab-midr-join-g3b:
+          ansible_host: 172.20.20.9
         clab-midr-join-g3c:
           ansible_host: 172.20.20.7
         clab-midr-join-newnode:

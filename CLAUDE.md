@@ -49,7 +49,7 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 
 2. **PM 性能测量** `bgp_midr_pm.{c,h}` —— UDP 探测、EWMA/丢包/带宽统计（移植自 link-perf）。**当前为 stub**：`midr_pm_add_target`(I-1)、`midr_pm_remove_target`(I-2) 仅打日志，探测逻辑待落地。
 
-3. **CL 节点分群** `bgp_midr_cl.{c,h}` —— 聚类决策。**双段决策编排已接通**（I-3 回调 `midr_cl_on_global_view` 按 trigger 分支：REP_PROBE_DONE→I-7 RECOMMEND 选群、MEMBER_PROBE_DONE→I-7 JOIN 入群，配合 join_phase 状态机）；**判定算法仍为占位**（选代表=取目录首条、入群=默认满足，真实算法待队友填充；选代表/分裂/CREATE 条件同待）。
+3. **CL 节点分群** `bgp_midr_cl.{c,h}` —— 聚类决策。**双段决策编排已接通**（I-3 回调 `midr_cl_on_global_view` 按 trigger 分支：REP_PROBE_DONE→I-7 RECOMMEND 选群、MEMBER_PROBE_DONE→I-7 JOIN 入群，配合 join_phase 状态机）；**判定算法仍为占位**（选代表=取目录首条、入群=默认满足，真实算法待队友填充；选代表/分裂/CREATE 条件同待）。**I-7 JOIN 与手动 `midr group-id` 改组共用编排 `midr_group_reconverge`**（07-17，见决策 `midr-group-change-reconverge.md`）：改群号+重通告→建新群→拆旧群一体化，JOIN 由此获得拆旧群能力；LEAVE 分支仍 stub。
 
 4. **TLV setter** `bgp_midr_tlv.{c,h}` —— `midr_tlv_set_group_id/node_cap/link_perf`，只负责"填 `bgp_ls_attr` 字段 + 置 present_tlvs 位"，**不含 wire 编解码**（那层在 `bgp_ls_nlri.c`）。
 
@@ -112,6 +112,7 @@ clab deploy -t containerlab/topo.clab.yaml
 - `midr-group2-topology-interface-review.md` —— 评审第二组《邻居关系构建‐链路状态传播接口》提案：同意 origination/TLV 移交但立四条件（三元指标可编码/transport 传播不串号/收方向回调/回归基线）；去抖归第一组（线上共识成文）；midrd 进程形态 A/B/C 待项目层确认；含对外反馈 11 条与函数归属表。
    - `midr-preexchange-transport-udp-vs-tcp.md` —— **✅ 已实施（07-10）方案 C**：REP_LIST/MEMBER_LIST 列表交换迁 **TCP 短连接**（用完即断），PEER_REQUEST/PM 留 UDP。定向依据=网络规模成百上千节点落定输入①（REP_LIST ~122 群撞单帧极限、MEMBER_LIST >91 分片、UDP 5 次重传即弃+超 80 静默截断）；输入②随 TCP 流式消解。实施落地：新增 `bgp_midr_ctrl_tcp.c` 传输层、`LIST_MAX` 已删、10 节点实测 203 条目录完整传输；踩坑与要点见文内「2026-07-10 实施」节（含 stream_put wart）。TLS 未做（既定）。
 - `midr-propagation-plane-and-gossip.md` —— 传播面抽象层 + gossip 降为 C 计划 backend：p-1 摘要粒度由第二组 §8 全局泛洪交付；d-2 五用例拆形状（属性→node_upsert / 定向→UDP:5859 / 周期刷新被 §9 事件活性替代）；三个传播面单点（propagate_self / on_node_nlri / e1_write）declare 为 backend 替换边界；含 keepalive 心跳两道闸失效论证、角色机制（cap 位表草案「补充 2」；**任务甲角色目录自动化 07-10 已实施**——rep/引导目录按能力位推导、REP_LIST 加 BOOTSTRAP 闸门、排前=覆盖/空目录沉默/无 transport 不回落三条裁量落档）、对第二组待确认清单 4 条。
+- `midr-group-change-reconverge.md` —— **✅ 已实施（07-17）**：`midr group-id` 改组重收敛。手动改组=运维强制切换、CL 决策走 I-7，两通道共用编排核心 `midr_group_reconverge`（改群号+重通告→connect_group 建新群→按「邻接却已不同群」detach 拆旧群）；`on_node_nlri` 加对端改组对称反应；新增 `join_intent` 堵「手动换组后迟到 REP_LIST_RESP 重启 join」；顺手修 `midr_ctrl_connect_group` 漏置 `is_adjacent` 致会话泄漏的真 bug。10 节点旧败新过（含确定性 join-abort race）。LEAVE 分支仍 stub（离群后状态语义待 CL owner）。
 
 ## ⛔ 提交红线
 
