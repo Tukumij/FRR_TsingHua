@@ -2,7 +2,7 @@
 
 > 本文档随 MIDR 源码一并进入项目组仓库，**自包含**——读这一份即可：把它跑起来、知道改了原始 FRR 的哪里、知道哪些函数留待填充。
 >
-> **首要目标是让整条 workflow 流畅跑起来**。当前 PM（性能测量）与 CL（节点分群）是**占位骨架**（喂合成数据 / 只打日志），但 NDS 主链路、收发包、TLV、分层发现、实验拓扑都**已经能跑**——先跑通，再逐步把占位逻辑替换成真实算法。
+> **首要目标是让整条 workflow 流畅跑起来**。2026-07-18 起 PM（性能测量）与 CL（节点分群）已**真实化**（真实 UDP 探测 + 真实选群/入群判定，cl-test/pm-test 实测全 PASS）——NDS 主链路、收发包、TLV、分层发现、实验拓扑与 PM/CL 主算法**都已能跑**；剩余占位仅 CL 稳态三分支、SPLIT/换届与 I-7 LEAVE 分支（见 §8）。
 
 ---
 
@@ -16,8 +16,8 @@ MIDR 状态整体挂在 `bgp->midr_info`（`struct bgp_midr`），与 BGP-LS 的
 flowchart TB
     subgraph MIDR["MIDR（bgp 实例的 midr_info）"]
         NDS["NDS 邻居发现与选择<br/>bgp_midr.c — 节点表 / 全局视图 / 编排 / 定时器"]
-        PM["PM 性能测量<br/>bgp_midr_pm.c — 探测（现：合成指标）"]
-        CL["CL 节点分群<br/>bgp_midr_cl.c — 聚类决策（现：stub）"]
+        PM["PM 性能测量<br/>bgp_midr_pm.c — 真实 UDP 探测"]
+        CL["CL 节点分群<br/>bgp_midr_cl.c — 聚类决策（真算法，稳态分支待补）"]
         TLV["TLV setter<br/>bgp_midr_tlv.c"]
         CTRL["控制层（默认关）<br/>bgp_midr_ctrl.c"]
         VTY["VTY / CLI<br/>bgp_midr_vty.c"]
@@ -41,8 +41,8 @@ flowchart TB
 | 文件 | 职责 | 现状 |
 |------|------|------|
 | `bgpd/bgp_midr.{c,h}` | **NDS 核心**：节点表、全局视图、本地身份、keepalive/expire 定时器、新节点加入编排 | 可运行 |
-| `bgpd/bgp_midr_pm.{c,h}` | **PM 性能测量**：UDP 探测 / EWMA 等 | **占位**：合成指标 |
-| `bgpd/bgp_midr_cl.{c,h}` | **CL 节点分群**：聚类决策 | **占位**：日志 + join 时随机选群 |
+| `bgpd/bgp_midr_pm.{c,h}` | **PM 性能测量**：UDP 探测 / EWMA 等 | **真实探测已落地**（2026-07-18，合成指标已删） |
+| `bgpd/bgp_midr_cl.{c,h}` | **CL 节点分群**：聚类决策 | **真算法已落地**（2026-07-18，选群/入群阈值判定；稳态三分支仍 stub） |
 | `bgpd/bgp_midr_tlv.{c,h}` | **TLV setter**：只负责“填 `bgp_ls_attr` 字段 + 置 present 位”，**不含 wire 编解码** | 可运行 |
 | `bgpd/bgp_midr_ctrl.{c,h}` | **控制层（语义层）**：控制通道消息构造/资格闸门/列表组装/pending 重试 + 按节点表自动建/拆 eBGP 会话（后者不在 NDS/PM/CL 设计内） | 通道可运行；自动 peering **默认关**（调用入口被注释） |
 | `bgpd/bgp_midr_ctrl_tcp.c` | **控制层（TCP 传输层，2026-07-10 增）**：列表交换（REP/MEMBER_LIST）的 TCP 短连接机制——连接生命周期/监听/非阻塞 connect/4B 长度前缀分帧/超时；无独立 .h，接口在 `bgp_midr_ctrl.h` | 可运行 |
@@ -55,8 +55,8 @@ flowchart TB
 
 | 状态 | 内容 |
 |------|------|
-| ✅ **已接通并运行** | NDS 节点表 + 自通告/老化；BGP-LS 收发包 + MIDR 自定义 TLV；分层发现（引导目录 + 群代表成员表）；**I-3 / I-5 整条流水线**（PM 推合成指标、CL 回调被触发，端到端能跑） |
-| ⚠️ **仅占位逻辑** | PM 真实探测（现为合成指标）；CL 真实聚类（多为日志，仅 join 时随机选群）；E-1 的 1186 Link NLRI **已端到端发出/传播**，但携带的是 PM 合成指标（编码口径待对齐 spec，见 §7.5(2)） |
+| ✅ **已接通并运行** | NDS 节点表 + 自通告/老化；BGP-LS 收发包 + MIDR 自定义 TLV；分层发现（引导目录 + 群代表成员表）；**I-3 / I-5 整条流水线**（PM 真实探测 + CL 真实决策，端到端 cl-test/pm-test PASS）；**PM 真实探测**（真实 UDP + EWMA/滑窗丢包/带宽）；**CL 选群/入群真算法**（评分选 rep + 20ms/5%/≥5 阈值 + 60s 热身）；E-1 的 1186 Link NLRI **已端到端发出/传播**（现携带真实探测指标，编码口径待对齐 spec 见 §7.5(2)） |
+| ⚠️ **仅占位逻辑** | CL 稳态三分支（CAPABILITY_UPDATE/PERIODIC_SYNC/NODE_CHANGE）；SPLIT/换届判定；I-7 LEAVE 分支 |
 | ❌ **未接通 / 待办** | 只读 getter；控制层自动 peering（默认关）。详见 §8 |
 
 ### 0.4 阅读路线
@@ -138,7 +138,7 @@ docker exec -it clab-midr-join-newnode vtysh       # 进某节点
 | `show midr join` | 看新节点加入流程的进度/状态 |
 | `midr help [plain]` | MIDR 命令一览（默认彩色，`plain` 走纯文本） |
 | `debug bgp midr [discovery]` | 打开 MIDR 大流程 / 分层发现调试频道 |
-| `debug bgp linkstate` | 看 BGP-LS 以及 PM/CL stub 日志 |
+| `debug bgp linkstate` | 看 BGP-LS 以及 PM/CL 日志（2026-07-18 起为真实探测/决策日志） |
 
 **命令在哪个模式用**：`midr help [plain]` 可查看 MIDR 命令一览（含各自所在模式），默认彩色、`plain` 走纯文本。其余待补充（作者）。
 
@@ -225,7 +225,7 @@ enum midr_join_phase {                   /* 【本次新增】加入流程当前
 | TLV | 名称 | 挂哪个 NLRI | 大小 | 内容 | 接通状态 |
 |-----|------|-------------|------|------|----------|
 | **1185** | group-id | **Node** | 4B | 分群标识 `uint32` | ✅ 收发已通 |
-| **1186** | link-performance | **Link** | 20B | delay(4) + loss(4) + bw_score(4) + seqno(8) | ✅ wire codec 就绪，**origination 已接通并实测端到端传播**（各节点 RIB 互见：json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`）；携带 PM 合成指标，编码口径待对齐 spec（见 §7.5(2)） |
+| **1186** | link-performance | **Link** | 20B | delay(4) + loss(4) + bw_score(4) + seqno(8) | ✅ wire codec 就绪，**origination 已接通并实测端到端传播**（各节点 RIB 互见：json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`）；2026-07-18 起携带真实探测指标，仅编码口径待对齐 spec（见 §7.5(2)） |
 | **1187** | node-capability | **Node** | 12B | caps(4) + seqno(8) | ✅ 收发已通，seqno 防回退 |
 | **1188** | transport-address | **Node** | 4B | 节点可达地址（IPv4，实际填 loopback） | ✅ 收发已通；**show 已渲染**（json `midrTransportAddr` / 纯文本 `MIDR Transport:`） |
 
@@ -263,10 +263,10 @@ sequenceDiagram
     Note over NEW: === 第一段：探测群代表 → CL 选群 ===
     loop 每个群代表
         NEW->>PM: I-1 启动探测
-        PM-->>NEW: I-5 链路指标（stub：合成）
+        PM-->>NEW: I-5 链路指标（真实 UDP 探测）
     end
-    NEW->>CL: I-3 全局视图（trigger=REP_PROBE_DONE）
-    Note over CL: 骨架：取目录首条代表<br/>真实：基于指标选最优（待填充）
+    NEW->>CL: I-3 全局视图（trigger=REP_PROBE_DONE，60s 热身后）
+    Note over CL: 真算法：按 RTT/loss/bw 评分选最优代表
     CL-->>NEW: I-7 RECOMMEND（推荐群 X 的代表）
 
     NEW->>NEW: join_phase = PROBING_MEMBERS
@@ -277,8 +277,8 @@ sequenceDiagram
     loop 每个成员
         NEW->>NEW: 灌入 global_view（is_adjacent=1）+ I-1 启动探测
     end
-    NEW->>CL: I-3 全局视图（trigger=MEMBER_PROBE_DONE）
-    Note over CL: 骨架：默认满足入群<br/>真实：≥5节点阈值（待队友填）
+    NEW->>CL: I-3 全局视图（trigger=MEMBER_PROBE_DONE，60s 热身后）
+    Note over CL: 真算法：好链路≥5（RTT<20ms/loss<5%）则 JOIN 否则 CREATE
     CL-->>NEW: I-7 JOIN group=X
     NEW->>NEW: 入群后才通告群号（TLV1185 = group X，group-id 0→X re-originated）
     loop 每个成员（含代表）
@@ -307,8 +307,8 @@ flowchart LR
 graph LR
     subgraph S1["Stage1 邻居关系构建"]
         NDS["NDS 邻居发现与选择<br/>（节点表/全局视图/编排）"]
-        PM["PM 性能测量<br/>（stub：合成指标）"]
-        CL["CL 节点分群<br/>（骨架：选代表+入群判定）"]
+        PM["PM 性能测量<br/>（真实 UDP 探测）"]
+        CL["CL 节点分群<br/>（真算法：选代表+入群判定）"]
     end
     NDS -->|"I-1 启动探测 / I-2 停止"| PM
     PM -->|"I-5 短期+长期链路状态"| NDS
@@ -326,7 +326,7 @@ PM 的实现集中在这个文件，它与 NDS 的接缝是双向的：
 
 - **NDS → PM（入口）**：`midr_pm_add_target(bgp, node_id, source, caps)`（I-1，开始探一个目标）、`midr_pm_remove_target(bgp, node_id, reason)`（I-2，停止）。真实探测逻辑在这里填充。
 - **PM → NDS（出口）**：在 `bgp_midr_pm.c` 里调 `midr_nds_on_link_update(bgp, node_id, status, ..., short_term, long_term)`（I-5），把指标回灌给 NDS。
-- **现状**：`midr_pm_fake_metrics()` 造合成指标（随机 RTT / 0 丢包 / 定值带宽），`midr_pm_probe_timer()` 周期性遍历已建会话的节点推 I-5，让 I-5 管道先端到端跑通。这两处后续替换为真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数。
+- **现状（2026-07-18 已真实化）**：`midr_pm_fake_metrics()` 合成指标已删，`midr_pm_probe_timer()` 现走真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数并经 I-5 回灌；pm-test 三轮实测 PASS。下文「关于异步」等填充指南保留作接缝参考。
 
 **`add_target` 的调用来源**：有三处——发现阶段决定探测时、join 第一段（探群代表）、join 第二段（探群成员）。PM 只管”给我一个地址，告诉我指标”，不关心这个地址是代表还是成员。**REP_PROBE_DONE / MEMBER_PROBE_DONE 不在 I-5 回灌时由 NDS 推导，而是由编排层（`midr_join_on_rep_list` / `recv_member_list`）在“探完一整批”后显式 `notify_cl` 发出**；`on_link_update`(I-5) 只更新 link_entry + E-1、不掺 trigger 判断。`join_phase` 仅用于 `on_cluster_decision` 幂等 guard + `show midr join`。
 
@@ -345,20 +345,20 @@ I-3 是**一对**，归属要分清，别写重：
 
 回调拿到全局视图，再按 `trigger`（“为什么叫我”）`switch` 分支处理——这就是所谓“按 trigger 分支”：
 
-| trigger | 含义 | 当前行为 |
+| trigger | 含义 | 当前行为（2026-07-18 更新） |
 |---------|------|----------|
-| `REP_PROBE_DONE` | 群代表探测完成 | 从群代表目录选一个代表 → 回 I-7 RECOMMEND（骨架：取首条；真实算法基于指标选最优待队友填） |
-| `MEMBER_PROBE_DONE` | 目标群成员探测完成 | 评估是否入群 → 回 I-7 JOIN（骨架：默认满足入群；真实 ≥5 节点阈值待队友填） |
-| `CAPABILITY_UPDATE` | 收到 TLV 1187 能力更新 | 仅日志（stub） |
-| `PERIODIC_SYNC` | 周期同步定时器 | 仅日志（stub） |
-| `NODE_CHANGE` | 节点加入/离开/失效 | 仅日志（stub） |
+| `REP_PROBE_DONE` | 群代表探测完成 | ✅ 真算法：按 RTT/loss/bw 链路指标评分选最优代表 → 回 I-7 RECOMMEND |
+| `MEMBER_PROBE_DONE` | 目标群成员探测完成 | ✅ 真算法：好链路（RTT<20ms/loss<5%）≥5 则 JOIN、否则 CREATE → 回 I-7 |
+| `CAPABILITY_UPDATE` | 收到 TLV 1187 能力更新 | 仅日志（stub，待 CL owner） |
+| `PERIODIC_SYNC` | 周期同步定时器 | 仅日志（stub，稳态留群体检待 CL owner，注释已写明意图） |
+| `NODE_CHANGE` | 节点加入/离开/失效 | 仅日志（stub，待 CL owner） |
 
-**需要填什么**：CL 只改这一个文件 `bgp_midr_cl.c`，入口 `midr_cl_on_global_view`。拿到的 `global_view` 里，`is_adjacent=true` 的节点携带能力位/群号等信息，`links` 链表有每条探测过链路的 short_term/long_term 指标和对面节点能力。两个主填充点：
+**已填充（2026-07-18 队友交付）**：入口 `midr_cl_on_global_view`（`bgp_midr_cl.c`）两个主判定点已真实化，下述为其算法描述：
 
-1. **REP_PROBE_DONE → 选最优 rep**：基于 `is_adjacent` 邻居到各代表的链路指标（delay/loss/bw），选出性能最好的代表，填 `MIDR_DECISION_RECOMMEND`。
-2. **MEMBER_PROBE_DONE → 入群/建群判定**：基于成员链路指标判断是否满足入群条件（如群内 ≥5 节点满足长期 RTT<20ms 则 JOIN，否则尝试次优代表或 CREATE 自建），填 `JOIN` 或 `CREATE`。
+1. **REP_PROBE_DONE → 选最优 rep**：基于 `is_adjacent` 邻居到各代表的链路指标（delay/loss/bw）综合评分，选性能最好的代表，填 `MIDR_DECISION_RECOMMEND`。
+2. **MEMBER_PROBE_DONE → 入群/建群判定**：好链路（长期 RTT<20ms、loss<5%）≥5 条则 JOIN，否则 CREATE 自建（60s 热身窗，rtt=0 视为未探到不计好链路），填 `JOIN` 或 `CREATE`。
 
-填好 `struct midr_cluster_decision`，调 `midr_nds_on_cluster_decision` 回灌即可。
+判定结果填 `struct midr_cluster_decision`，调 `midr_nds_on_cluster_decision` 回灌。**仍待 CL owner**：稳态三分支、SPLIT/换届、次优代表回退。
 
 ### 4.4 BGP-LS 调用关系
 
@@ -383,7 +383,7 @@ I-3 是**一对**，归属要分清，别写重：
 
 ### 5.2 事件如何通知
 
-I-3 / I-5 整条通知链路是通的，只是数据/决策当前是占位（见 §0.3）。
+I-3 / I-5 整条通知链路是通的，数据/决策自 2026-07-18 起为真实探测/判定（仅 CL 稳态分支仍占位，见 §0.3）。
 
 | 事件来源 | 触发什么 | 通路 |
 |----------|----------|------|
@@ -708,14 +708,14 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 
 > **本轮（2026-07-04）清仓分拣**：趁与第二组接口移交待其回复的间隙，清掉不依赖对方回复、也不依赖 PM/CL 真实化的项。四类标注：**✅ 本轮完成**（links 清理 / 1188 渲染 / underlay 可达性明示）；**⏸ 冻结·等第二组**（凡随 Link NLRI origination 移交而失去意义的编码类项，谈崩才恢复；依据 `docs/decisions/midr-group2-topology-interface-review.md` 与《第二组接口文档反馈v1》）；**⏳ 等 PM/CL 真实化**；**⏭ 下一轮**（~~改组重收敛 B~~【07-17 完成】/ ~~碰撞消除 C~~【07-13 撤销】/ 配置写回 F，设计已成稿）。🤔 **疑惑**（感觉可以做又感觉得等真实化）。**❓没看懂**。→ **07-13 批注答疑轮**：🤔/❓ 各条已逐条裁决/解释（各条尾部「判定（07-13）」行），标记随之移除；本轮另做 725+728 合并、735 拆 genesis、737 未来项拆条、721 复开等重组，只重组不删事实。
 
-- [ ] ⏸ **E-1 的 TLV 1186 Link NLRI 打磨**（origination 本身已接通）：实测已端到端构造/发出 Link NLRI 并跨节点传播（各节点 RIB 互见：json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`）。**本轮冻结**：Link NLRI 的 origination 与 TLV 编码将随接口移交第二组（反馈条 4：接口直接带 rtt/loss/bw+seqno 三元指标、由对方编码），我方再拆 1114/1117/1186 属白做——谈崩（移交不成、收包钩子留我侧）才恢复。剩余口径对齐（delay→1114 / loss→1117 / bw→1186，见 §7.5(2)）与 ① 1186 合成指标（loss=0、bw=1000、rtt 假数据）→ PM 真实化 一并随移交结论/PM 落地处理。
+- [ ] ⏸ **E-1 的 TLV 1186 Link NLRI 打磨**（origination 本身已接通）：实测已端到端构造/发出 Link NLRI 并跨节点传播（各节点 RIB 互见：json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`）。**本轮冻结**：Link NLRI 的 origination 与 TLV 编码将随接口移交第二组（反馈条 4：接口直接带 rtt/loss/bw+seqno 三元指标、由对方编码），我方再拆 1114/1117/1186 属白做——谈崩（移交不成、收包钩子留我侧）才恢复。剩余口径对齐（delay→1114 / loss→1117 / bw→1186，见 §7.5(2)）与 ① 1186 合成指标（loss=0、bw=1000、rtt 假数据）→ PM 真实化 一并随移交结论/PM 落地处理。**07-18 注**：PM 真实化已落地，1186 携带的已是真实探测指标——「① 合成指标」半条自然了结；本条剩余仅编码口径对齐，维持 ⏸ 等移交结论。
 - [x] **BGP-LS 传播范围契约**：与 ④ 洪泛控制敲定”连通拓扑内是否保证每节点最终收到任意节点的 Node NLRI”。
-- [ ] ⏳ **PM 真实探测**：现为合成指标（`midr_pm_fake_metrics`），替换为真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数。PM 异步化后”读指标→建连→通知 CL”须改为 I-5 continuation（§4.2）。
-- [ ] ⏳ **CL 真实算法**：选最优 rep（基于 is_adjacent 邻居链路指标）、入群 ≥5 节点阈值、CREATE/SPLIT 条件。
-- [ ] **join 两段”等探齐”异常**（等 PM 真实化）：join 两段各自依赖 PM 反馈触发 DONE——一段是 REP_PROBE_DONE（等群代表探测完成），二段是 MEMBER_PROBE_DONE（等成员探测完成）——若某目标节点中途下线，对应的 DONE 可能永不触发。当前靠”探到即推进”跑正常流程，超时/计数兜底待 PM 异步化（I-5 continuation）一起做。**判定（07-13）**：等 PM 异步化——stub 下探测同步完成，"DONE 永不触发"复现不出来，现在写兜底=不可测死代码；且"超时后带残缺数据推进还是放弃"是 CL 语义，须配套定。
+- [x] ✅ **PM 真实探测（2026-07-18 队友交付合并）**：真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数已落地，合成指标 `midr_pm_fake_metrics` 已随之删除；join 期「读指标→通知 CL」改由 60s 热身定时器承接（`t_rep_probe_done`/`t_member_probe_done`，1 探/秒积累 EWMA 样本、到点必触发），不再依赖同步回灌。**实证**：pm-test 三轮 PASS（基线 rtt≈41.5ms / 8M 亚饱和无扰动 / 12M 超饱和 rtt→89.8ms 与理论吻合）、cl-test 全链 PASS（跑法见 `docs/midr-test运行手册.md`）。
+- [ ] **CL 真实算法（2026-07-18 部分交付）**：✅ 已交付——选最优 rep（按 RTT/loss/bw 链路指标综合评分）与入群判定（长期 RTT<20ms、loss<5%、好链路 ≥5 条则 JOIN 否则 CREATE；配 60s 热身窗，rtt=0 视为未探到不计好链路），cl-test 实测 JOIN 群 1 PASS、CREATE 判定亦实测触发过。⏳ 剩余——SPLIT/换届判定仍无（挂任务丙对话问排期）；稳态三分支（CAPABILITY_UPDATE/PERIODIC_SYNC/NODE_CHANGE）为队友显式 stub（注释已写明稳态意图：留群条件 RTT<40ms/≥3 节点等），归 CL owner 后续。
+- [x] ✅ **join 两段”等探齐”异常（2026-07-18 随队友 60s 定时器设计化解；正式关闭待队友确认）**：原担心——join 两段各自依赖 PM 反馈触发 DONE（REP_PROBE_DONE / MEMBER_PROBE_DONE），若某目标节点中途下线，DONE 可能永不触发。**化解**：热身定时器把 DONE 改为「收到列表起 60s、到点无条件通知 CL」——DONE 由定时器保证必触发，不再依赖”每个目标都探到”；目标下线只表现为该链路 rtt=0，CL 视为未探到不计好链路，数据残缺则走 CREATE 兜底（”带残缺数据推进还是放弃”的 CL 语义已随之给出答案）。07-13 判定”等 PM 异步化”的前提已随真 PM 落地消失。留待：与队友口头确认后正式关闭（挂 CL owner 打包对话）。
 - [ ] **discovery 阶段 notify 聚合（debounce）**：join 期已改为编排层“探完一批一次 notify”（不再每目标一次）；稳态发现仍是每个新同群邻居各 notify(NODE_CHANGE) 一次，低频可接受（CL 现为 stub，多叫零代价），需要时再加 debounce。**判定（07-13）**：等 CL 真实化后按实际回调开销定，现在做纯属猜阈值。注意此 notify 是 I-3 进程内回调（`midr_nds_notify_cl`→CL），不发任何 NLRI，也**不会被第二组 upsert 替代**（upsert 换的是对外传播面，I-3 是 NDS→CL 对内接口，迁移后原样保留）。
 - [ ] **主动/被动下线处理不完善**：节点主动下线（graceful）处理不全；被动下线（失联）尚未处理。`on_link_update` 瘦身后，链路 DOWN 的“询问其他邻居确认失效”也无处触发。**注**：下线路径的 **link_entry 表清理已随本轮 A 补齐**（withdraw / expire 删 node 时同步删 link_entry），本条剩余的是"被动失联判定 + 询问确认"这层语义。**判定（07-13）拆两半**：①**主动下线闭环可自行做**（候选小活，无外部依赖）——withdraw 路径 + `midr shutdown` + detach 清理已有底子，剩余补全"下线前主动通告 + 对端收 withdraw 的完整反应"；②**被动下线落码等真实 PM**（stub 永远探测成功，失败信号无从产生），参考草案先留档：PM 连续 N 次探测失败→标 SUSPECT→经 5859 通道问其他邻居"你还探得到它吗"（新消息类型如 CONFIRM_REQ）→多数探不到→判 DEAD→`midr_nds_detach_node` + withdraw/upsert 对外通告——与第二组"多数确认判下线"想法同源，对接时合并聊（信号分工见下"双源仲裁"条）。
-- [x] ✅ **links 表条目清理（本轮 A 完成）**：① 下线（`on_node_withdraw` / expire）删 node 时同步删对应 link_entry；② `on_node_discovered` 中 should_peer=false 的节点探测后也清残留 link_entry。实现：新增 `midr_global_view_del_link` + `midr_nds_detach_node`（I-2 停探 + 双键清 link + 清 is_adjacent + 可选拆会话），三处调用点统一走它。**双键**：发现探测按 locator 键、PM 周期 loop 按 node_id 键各建一条，detach 两键都删。10 节点实测：稳态 link 占用 12→6，下线时 node 与 link 同步回收（改前 node 降 link 恒定=泄漏）。根治（统一键）待 PM 真实化。
+- [x] ✅ **links 表条目清理（本轮 A 完成）**：① 下线（`on_node_withdraw` / expire）删 node 时同步删对应 link_entry；② `on_node_discovered` 中 should_peer=false 的节点探测后也清残留 link_entry。实现：新增 `midr_global_view_del_link` + `midr_nds_detach_node`（I-2 停探 + 双键清 link + 清 is_adjacent + 可选拆会话），三处调用点统一走它。**双键**：发现探测按 locator 键、PM 周期 loop 按 node_id 键各建一条，detach 两键都删。10 节点实测：稳态 link 占用 12→6，下线时 node 与 link 同步回收（改前 node 降 link 恒定=泄漏）。根治（统一键）待 PM 真实化。**07-18 尾注（dual-ctx 实测观察）**：PM 真实化后根治条件已成熟（真 PM 探测 ctx 已统一按 node_id 键），且真 PM 下双键局面冒出新症状——cl-test 实测：join 占位条目（rep 目录无 router-id，以 transport 地址冒充 node_id 建条目起探测）与后到 Node NLRI 的真名条目指向同一物理节点，两个探测 ctx 朝同一地址发包，PM 回复按源地址反查只命中其一，另一 ctx 永远超时报 st_loss=1.0 假失败（不影响判定，脏日志）。根治方案已定：REP_LIST 应答加 router-id 字段（拿不到 rid 的条目填 0、客户端回落旧占位路径，向后兼容），列 A 类开工清单；因牵动队友 PM/CL 配套（响应归属/按地址查链路），落地当天知会队友。
 - [x] ✅ **`midr group-id` 改组重收敛（2026-07-17 完成）**：改组后动态会话现随群号重收敛（建新群 + 拆旧群 + 对端对称反应）。**07-17 重评落地**：四条待重评顾虑逐条化解——① 职责边界定为「手动 `midr group-id` = 运维强制切换（绕过 CL 直切），CL 决策改组走 I-7，两通道共用同一套底层编排」；② 重通告走 `midr_propagate_self` 传播面单点（backend 替换边界），迁第二组 upsert 不受牵连；③ 对端改组由 NDS 在 `on_node_nlri` 就地对称反应（不等 CL）；④ rep 目录自然跟随（应答现算 `midr_rep_candidates` + self entry 群号由 `local_node_update` 刷新），手配 rep_dir 滞留属运维责任。**实现**：新增编排核心 `midr_group_reconverge`（改群号+重通告 → `connect_group` 建新群 → 遍历 global_view 对「邻接却已不同群」的节点 detach 拆旧群，次序讲究=建连须在改群号后因 PEER_REQUEST 按 local_group_id 过滤）；`midr_nds_set_group_id` 重写为「old==new 短路 → 中止在途 join（作废 `join_intent`）→ reconverge」；I-7 JOIN 分支改调同一 reconverge（顺手补上旧版「只建不拆」缺口）；`on_node_nlri` 加对端改组对称反应（原同群→离群拆连、进本群建连）；vty 空群提示「本节点将成为该群首个成员」。**顺手修真 bug**：`midr_ctrl_connect_group` 原不置 `is_adjacent`，导致其建的会话在后续换组时按 is_adjacent 判据的拆连找不到 → 会话泄漏（JOIN 路径亦潜在受影响），已补 `entry->is_adjacent = true`。**新增字段**：`join_intent`（尚未落定的加入意图，配 bootstrap 置起、join 落定或手动换组作废），`midr_join_on_rep_list` 据此丢弃「意图作废后才迟到的 REP_LIST_RESP」，防运维强制切换被 join 静默覆盖。**10 节点实测（旧败自证：旧 set_group_id 仅两行只重通告不碰会话）新过**：手动改组本地拆旧建新 + 对端对称收敛；往返幂等；同值短路；空群提示 0 建连；泄漏修复（往返后无残留 g2* 会话）；中止在途 join 确定性 race（迟到 RESP 被丢弃、群号不被覆盖）；I-7 JOIN 走重收敛（FLOW「经重收敛编排」）；回归 shutdown 守卫抑制重通告 / `show midr join` / `no router bgp` 不崩。决策见 `docs/decisions/midr-group-change-reconverge.md`。
 - [x] 【已废弃】**控制层自动 peering 默认关**（`bgp_midr_ctrl.*`：自动 peering 入口被注释、未启用；本就不在 NDS/PM/CL 设计内）。
 - [ ] **补鉴权**：控制通道（UDP PEER_REQUEST + TCP 列表交换）目前**无任何鉴权**——伪造 PEER_REQUEST 可诱导节点向任意地址建连、伪造列表应答可污染目录（TLS 既定不做，随安全需求再议方案）。**07-13 注**：列表交换已迁 TCP（07-10），但迁移只换传输、不带鉴权，本条继续开着（原被误勾为"改为 TCP 了"，已复开）。

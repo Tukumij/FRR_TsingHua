@@ -1,0 +1,140 @@
+# midr-test 运行手册（队友 PM/CL 测试套件）
+
+> `frr-nss/midr-test/` 是队友随 `feat/nd-pm-cl` 分支提交的两套功能测试（合并时整目录新增）。
+> 两套测试**都直接使用仓库里刚编译出的 bgpd 二进制**（`bgpd/.libs/bgpd`），没有容器、没有 docker cp、没有 frrinit restart——**改完代码 `make bgpd/bgpd` 重编，下一次运行自动就是新代码**。这一点与我们 TsingHua 的 containerlab 流程（deploy + cp + restart）完全不同，别混。
+> 本手册基于 2026-07-18 合并验证时的实跑经验写成，坑都踩过一遍。
+
+## 0. 环境前置（每次跑前按顺序过一遍）
+
+| # | 检查项 | 命令 | 说明 |
+|---|--------|------|------|
+| 1 | 编译最新 | `cd /home/tukumi/SYN/frr-nss && make bgpd/bgpd -j$(nproc)` | 测试用 `bgpd/.libs/bgpd`，重编=部署 |
+| 2 | ⚠ **停宿主 FRR** | `systemctl stop frr`，验证 `pgrep zebra` 为空 | **不停必全灭**，原因见 §4 坑 1；测完 `systemctl start frr` 恢复 |
+| 3 | root | whoami | netns / tc / rattan 都要 |
+| 4 | pm-test 依赖 | `rattan --version`（0.1.1）、`which iperf3` | 安装方法见 §3 |
+
+## 1. 两套测试是什么（30 秒总览）
+
+| | cl-test | pm-test |
+|---|---------|---------|
+| 验什么 | **CL 入群决策端到端**：新节点从 bootstrap 问路 → 探两群代表 → 选群 → 探成员 → JOIN | **PM 测量精度**：PM 探出的 rtt/loss/bw 与链路设定值是否吻合 |
+| 拓扑由谁搭 | `setup.sh` 用 netns+veth+tc 搭 8 节点星型 | `rattan` 模拟器搭 2 节点链路 |
+| 顺带覆盖 | TCP 列表交换、learn_requester/ANNOUNCE、真实 PM 探测链 | I-1 键约定（node_id 建 ctx→transport 探测）、EWMA |
+| 耗时 | ≈190s（两段 60s EWMA 热身是硬等待） | 限时自定（90–100s 够） |
+
+## 2. cl-test 详解
+
+### 2.1 拓扑与角色
+
+```
+                 ns-hub（L3 转发）
+   3ms↓    3ms↓   3ms↓   3ms↓   3ms↓   50ms↓  50ms↓   0ms↓
+   g1a     g1b    g1c    g1d    g1e    g2a    g2b    newnode
+  .11.2   .12.2  .13.2  .14.2  .15.2  .21.2  .22.2   .99.2   （10.10.X.2/30）
+```
+
+- 时延加在 hub→节点出口；CL 好链路阈值 20ms 恰好卡在两群（3ms vs 50ms）中间。
+- **g1a**：群 1 代表 + bootstrap，配置里静态写了 2 条 rep 目录（群1→自己、群2→g2a）；它与 g1b–g1e、g2a 有 eBGP multihop + BGP-LS 会话——**靠这个学到群 1 成员的 transport，才答得出成员表**。
+- **newnode**：无静态邻居，配置里 `midr bootstrap 10.10.11.2 remote-as 65011` 开机即触发加入流程。
+- 配置文件在 `configs/bgpd-*.conf`（8 份，就是普通 bgpd 配置，不是 clab 拓扑）。
+
+### 2.2 预期时序（判读时对照）
+
+| 时刻 | 事件 |
+|------|------|
+| t=0 | 7 个群节点起，15s 等 BGP-LS 收敛 |
+| t≈15 | newnode 起，立即 REP_LIST_REQ → g1a（TCP） |
+| t≈15+ | 对两群代表启动探测（占位条目+ANNOUNCE） |
+| t≈75 | REP_PROBE_DONE（60s EWMA 热身）→ CL RECOMMEND 群 1 → MEMBER_LIST_REQ |
+| t≈135 | MEMBER_PROBE_DONE（又 60s）→ 5/5 好链路 → **JOIN 群 1** → connect_group 建连 |
+
+### 2.3 怎么跑
+
+```bash
+cd /home/tukumi/SYN/frr-nss/midr-test/cl-test
+bash run_test.sh            # 内部自动先跑 setup.sh 搭拓扑
+```
+
+- ⚠ **别接管道**（`| tee` / `| tail`）：脚本结束后后台 bgpd 还持着 stdout，管道永不 EOF，看起来像卡死（坑 2）。要么直接前台跑看进度，要么后台跑轮询日志：`grep 'JOIN 群' logs/bgpd-newnode.log`。
+
+### 2.4 判读
+
+```bash
+bash check_result.sh
+```
+- **PASS**：`newnode JOIN group 1 ✓`（newnode 日志出现 `MIDR CL: MEMBER_PROBE_DONE → JOIN 群 1`）。
+- **INFO: CREATE new group N**：不算过——脚本作者注明常见原因是"EWMA 未收敛或好链路 <5"；先查 §4 坑 1（宿主 FRR），再看 g1a 回的成员表条数（`grep MEMBER_LIST_RESP logs/bgpd-g1a.log`，应为 5 members；只回 1=g1a 视图空=群内 BGP 会话没建立）。
+
+### 2.5 收尾（顺序别反）
+
+```bash
+cp logs/*.log <存档目录>/   # ⚠ 先存档：teardown 最后一行会 rm logs/*.log（坑 3）
+bash teardown.sh            # 杀 bgpd + 删 netns
+```
+
+### 2.6 可选加测：你方架构点测（07-18 全绿的流程）
+
+拓扑活着时（teardown 前）用 vtysh 直连任一节点（unix socket 穿 netns，无需 `ip netns exec`）：
+
+```bash
+V="/home/tukumi/SYN/frr-nss/vtysh/.libs/vtysh --vty_socket /tmp/midr-cl-vty/newnode"
+$V -c 'show midr nodes'; $V -c 'show midr neighbors'          # 视图健全性
+$V -c 'conf t' -c 'router bgp 65099' -c 'midr group-id 2'     # 改组：拆群1×5、建群2×2
+$V -c 'conf t' -c 'router bgp 65099' -c 'midr group-id 1'     # 往返幂等
+$V -c 'conf t' -c 'router bgp 65099' -c 'midr shutdown'       # 优雅下线：对端 removing peer、本端会话清零
+```
+判读点：改组日志 `MIDR 换组重收敛：群 X -> Y（建连 N 个…拆除 M 个…）`；改组后 newnode 日志**不应再出现**对旧群成员（10.0.1x.1）的 `MIDR PM I-5`（=停探键 node_id 修复的直接证据）；shutdown 后 `show midr neighbors` 应空、各对端日志出现 `removing peer 10.0.99.1 (node gone)`。
+
+## 3. pm-test 详解
+
+### 3.1 拓扑与依赖
+
+- rattan 按 `midr-pm-test.toml` 搭 2 节点链路：**每向 20ms 时延（RTT≈40ms）+ 10Mbps 带宽 + 可调丢包**，HTTP API 占 8086 端口；A/B 两 bgpd（`bgpd-a/b.conf`）建 BGP-LS 会话后互探。
+- 依赖安装（一次性）：
+  - `apt install iperf3`
+  - rattan：GitHub release `rattan-v0.1.1` 下载 **musl 静态版**（`rattan-x86_64-unknown-linux-musl.tar.xz`，sha256 校验后解压，二进制放 `/usr/local/bin/`）。⚠ **gnu 版在 Ubuntu 20.04 跑不了**（要 glibc≥2.32，本机 2.31，报 `GLIBC_2.32 not found` 就是拿错版本了，坑 4）。
+
+### 3.2 怎么跑（三轮定式）
+
+```bash
+cd /home/tukumi/SYN/frr-nss/midr-test/pm-test
+bash run_test.sh -d 90                                                        # ①基线：无负载
+bash run_test.sh -d 100 --iperf --iperf-start-time 40 --iperf-duration 30 \
+                 --iperf-bandwidth 8M                                         # ②亚饱和：8M<10M
+bash run_test.sh -d 100 --iperf --iperf-start-time 40 --iperf-duration 30 \
+                 --iperf-bandwidth 12M                                        # ③超饱和：12M>10M
+```
+`-d` 限时自动收尾（SIGINT 交给 rattan 清理，末尾的 `ERROR … SIGINT` 是正常现象）。
+
+### 3.3 判读
+
+```bash
+grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
+```
+- ①基线：`st_rtt_us≈41000`（40ms 设定+转发开销，偏差 ~4% 正常）、`loss=0`、bw score 双侧对称；
+- ②亚饱和：**应无明显扰动**（不误报劣化才是对的）；
+- ③超饱和：iperf 摘要应见丢包，I-5 的 loss/bw 应现劣化、撤流后回落（PM 感知劣化的正证据）。
+- ⚠ `bgpd-a.log` **跨轮追加**（坑 5）：按时间戳分轮读，或每轮前手动删。
+- 出图（可选，需 matplotlib）：`python3 plot_pm.py bgpd-a.log --output pm_results.png`
+
+## 4. 坑速查表（全部实测踩过）
+
+| # | 坑 | 症状 | 解法 |
+|---|----|------|------|
+| 1 | **宿主机 FRR 服务在跑** | cl-test 全部 BGP 会话建不起来（`nexthop_set failed … resetting connection`），g1a 只回 1 成员 → CREATE | `systemctl stop frr` 再跑。机理：`-Z` 并不阻止 bgpd 连 zebra（`bgp_zebra_init` 无条件连 `/var/run/frr/zserv.api`），unix socket 穿 netns，连上宿主 zebra 拿到宿主接口表 → `bgp_zebra.c` 的 `zclient_num_connects ? false : true` 裁决行判死。队友机器无常驻 FRR 所以他们能过 |
+| 2 | run_test.sh 接管道 | 命令看似永不结束 | 后台 bgpd 持 stdout；别接管道，改轮询日志 |
+| 3 | teardown 删日志 | 复盘时日志没了 | `teardown.sh` 末行 `rm logs/*.log`——先存档再 teardown |
+| 4 | rattan gnu 版 glibc 不兼容 | `GLIBC_2.32 not found` | 用 musl 静态版 |
+| 5 | pm-test 日志跨轮追加 | 数据串轮 | 按时间戳分轮或轮前删 |
+| 6 | 8086 被占 | rattan HTTP API 起不来 | `ss -tlnp \| grep 8086` 先查 |
+
+## 5. 与 TsingHua 10 节点 clab 老回归的关系
+
+老 midr-join 判据是**对着 stub CL** 写的（选群=取首条、入群=默认满足、probe-done 立即触发）；合并真 CL 后语义变了（60s×2 热身 + "≥5 条好链路"，而老拓扑每群只有 3 节点 → 天然 CREATE）。**暂不原样重跑**，其判据适配已列入遗留待办；你方独有的手动通道（改组/下线/show）已由 §2.6 点测覆盖。
+
+## 6. 2026-07-18 本机实测基线（合并 commit `1cdfcde765`）
+
+- cl-test：**PASS，newnode JOIN group 1 ✓**（群 1 五成员 RTT≈3.5ms 全探通，群 2 50ms 正确排除）
+- §2.6 点测：改组重收敛 ✓ / 往返幂等 ✓ / 旧群停探（④键修复实证）✓ / shutdown 零泄漏 ✓
+- pm-test：①rtt≈41.5ms、loss=0、bw 双侧对称 ✓；②8M 亚饱和无扰动 ✓；③12M 超饱和（结果见当日会话记录）
+- 已知小毛病（队友侧既有，不阻塞）：join 占位条目与 rid 条目同 transport 时两个探测 ctx 并存，探测响应只归属其一，另一个 `st_loss=1.0` 假失败——待反馈队友

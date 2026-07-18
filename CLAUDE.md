@@ -47,9 +47,9 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
    - 节点表 `struct midr_node_entry` 以 `struct prefix node_id`（节点 IP）为键，由收到的 BGP-LS Node NLRI 填充（TLV 1185 group-id、TLV 1187 capabilities，带 cap_seqno 防回退）。keepalive 每 5s 重发本地 Node NLRI，expire-check 每 15s 阈值判失效并移除（触发 `NODE_CHANGE`）。
    - 关键函数：`midr_nds_on_node_nlri`（收包入口）、`midr_nds_local_node_update`、`midr_nds_set_group_id/capability`、`midr_nds_on_link_update`(I-5)、`midr_nds_notify_cl`(I-3)、`midr_nds_on_cluster_decision`(I-7)、`midr_originate_group_update`、`bgp_midr_init/finish`。
 
-2. **PM 性能测量** `bgp_midr_pm.{c,h}` —— UDP 探测、EWMA/丢包/带宽统计（移植自 link-perf）。**当前为 stub**：`midr_pm_add_target`(I-1)、`midr_pm_remove_target`(I-2) 仅打日志，探测逻辑待落地。
+2. **PM 性能测量** `bgp_midr_pm.{c,h}` —— UDP 探测、EWMA/丢包/带宽统计（移植自 link-perf）。**真实探测已落地（2026-07-18 合并队友交付）**：真实 UDP 探测 + EWMA RTT / 滑窗丢包 / 带宽分数经 I-5 回灌，join 期配 60s 热身定时器（`t_rep_probe_done`/`t_member_probe_done`，到点必触发 DONE），合成指标 `midr_pm_fake_metrics` 已删；pm-test 三轮实测 PASS（基线 rtt≈41.5ms / 超饱和劣化感知与理论吻合）。
 
-3. **CL 节点分群** `bgp_midr_cl.{c,h}` —— 聚类决策。**双段决策编排已接通**（I-3 回调 `midr_cl_on_global_view` 按 trigger 分支：REP_PROBE_DONE→I-7 RECOMMEND 选群、MEMBER_PROBE_DONE→I-7 JOIN 入群，配合 join_phase 状态机）；**判定算法仍为占位**（选代表=取目录首条、入群=默认满足，真实算法待队友填充；选代表/分裂/CREATE 条件同待）。**I-7 JOIN 与手动 `midr group-id` 改组共用编排 `midr_group_reconverge`**（07-17，见决策 `midr-group-change-reconverge.md`）：改群号+重通告→建新群→拆旧群一体化，JOIN 由此获得拆旧群能力；LEAVE 分支仍 stub。
+3. **CL 节点分群** `bgp_midr_cl.{c,h}` —— 聚类决策。**双段决策编排已接通**（I-3 回调 `midr_cl_on_global_view` 按 trigger 分支：REP_PROBE_DONE→I-7 RECOMMEND 选群、MEMBER_PROBE_DONE→I-7 JOIN 入群，配合 join_phase 状态机）；**判定算法已真实化（2026-07-18 合并队友交付）**：选 rep=按 RTT/loss/bw 链路指标综合评分，入群=长期 RTT<20ms、loss<5%、好链路 ≥5 条则 JOIN 否则 CREATE（60s 热身窗，rtt=0 视为未探到），cl-test 实测 JOIN PASS；**仍缺** SPLIT/换届判定，稳态三分支（CAPABILITY_UPDATE/PERIODIC_SYNC/NODE_CHANGE）为队友显式 stub。**I-7 JOIN 与手动 `midr group-id` 改组共用编排 `midr_group_reconverge`**（07-17，见决策 `midr-group-change-reconverge.md`）：改群号+重通告→建新群→拆旧群一体化，JOIN 由此获得拆旧群能力；LEAVE 分支仍 stub。
 
 4. **TLV setter** `bgp_midr_tlv.{c,h}` —— `midr_tlv_set_group_id/node_cap/link_perf`，只负责"填 `bgp_ls_attr` 字段 + 置 present_tlvs 位"，**不含 wire 编解码**（那层在 `bgp_ls_nlri.c`）。
 
@@ -65,7 +65,7 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 - I-3：NDS→CL，全局视图递交（`midr_nds_notify_cl` → `cl_callback`）
 - I-5：PM→NDS，短期+长期链路状态（`midr_nds_on_link_update`）
 - I-7：CL→NDS，分群推荐与决策（`midr_nds_on_cluster_decision`）
-- E-1：NDS→BGP-LS 数据库，把短期指标 TLV 编码写入（`midr_e1_write_to_bgpls`）。1186 链路性能的 Link NLRI origination **已接通并实测端到端传播**（各节点 RIB 互见带 1186 的 Link NLRI）。**TODO**：① 编码口径对齐组内 spec（delay→1114 / loss→1117 / bw→1186），② 1186 当前携带 PM 合成指标，待 PM 真实化
+- E-1：NDS→BGP-LS 数据库，把短期指标 TLV 编码写入（`midr_e1_write_to_bgpls`）。1186 链路性能的 Link NLRI origination **已接通并实测端到端传播**（各节点 RIB 互见带 1186 的 Link NLRI）。**TODO**：编码口径对齐组内 spec（delay→1114 / loss→1117 / bw→1186）；原「② 合成指标待 PM 真实化」已随 2026-07-18 真 PM 合并了结，1186 现携带真实探测指标
 
 ### 关键挂接点（理解数据流必读，跨多个文件）
 
@@ -80,11 +80,11 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 字段定义于 `bgp_ls_nlri.h`（`struct bgp_ls_attr` 的 `midr_*` 成员 + `BGP_LS_ATTR_MIDR_*_BIT` present 位）；**wire 编解码已完整实现于 `bgp_ls_nlri.c`**（编码约 2875、解码约 4474、parse 分发约 5649，TLV 1186/1187 带 seqno 回退保护）。
 
 - 1185 group-id、1187 node-capability：挂在 **Node NLRI**，发包侧已接通。
-- 1186 link-performance（delay/loss/bw_score/seqno）：挂在 **Link NLRI**，wire codec 已就绪，origination（E-1 构造 Link NLRI）**已接通并实测各节点 RIB 互见带 1186 的 Link NLRI**（json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`——两条渲染路径均已实现；**1188 transport 两条路径均不渲染**，排查 transport 只能靠 `show midr` 命令）。待办：编码口径对齐 spec（1114/1117/1186）+ 把 PM 合成指标换成真实探测值。
+- 1186 link-performance（delay/loss/bw_score/seqno）：挂在 **Link NLRI**，wire codec 已就绪，origination（E-1 构造 Link NLRI）**已接通并实测各节点 RIB 互见带 1186 的 Link NLRI**（json 看 `midrLinkPerf`，纯文本属性视图看 `MIDR Perf:`——两条渲染路径均已实现；**1188 transport 两条路径均不渲染**，排查 transport 只能靠 `show midr` 命令）。待办：编码口径对齐 spec（1114/1117/1186）；「合成指标换真实探测值」已随 2026-07-18 真 PM 合并完成。
 
 ### 现状说明
 
-MIDR 当前处于**骨架阶段**：NDS 节点表与定时器、收发包链路、CLI 已可运行；PM 探测为 stub（仅日志）；CL 的**双段决策编排已接通**（RECOMMEND/JOIN + join_phase，选群/入群判定的真实算法待队友填充）。**改动 MIDR 相关代码前应先读 `Other/接口设计文档v1_fixed.md`（组内权威）与 `MIDR说明与对接v1.md`**，避免与尚未落地的接口约定冲突。
+MIDR 主链路已**真实化运行**（2026-07-18 合并队友 nd-pm-cl 分支，cl-test/pm-test 全 PASS）：NDS 节点表与定时器、收发包链路、CLI 可运行；PM 真实 UDP 探测已落地（EWMA/滑窗丢包/带宽分数）；CL 双段决策接真算法（选 rep 评分 + 入群 20ms/5%/≥5 阈值 + 60s 热身）。**仍为 stub**：CL 稳态三分支、SPLIT/换届、I-7 LEAVE 分支。**改动 MIDR 相关代码前应先读 `Other/接口设计文档v1_fixed.md`（组内权威）与 `MIDR说明与对接v1.md`**，避免与尚未落地的接口约定冲突。
 
 ## 测试 / 运行验证
 
@@ -98,7 +98,9 @@ clab deploy -t containerlab/topo.clab.yaml
 
 `configs/router1/frr.conf` 已含 `address-family link-state link-state` + `distribute bgp-fabric-link-state`，`midr group-id` 一行被注释，可作为启用 MIDR 的样板。
 
-验证 MIDR：进容器执行 `vtysh`，运行 `show midr nodes`，观察各节点是否互相学习到对端 router-id / group-id / 能力；开 `debug bgp linkstate` 可看到 PM/CL 的 stub 日志。
+验证 MIDR：进容器执行 `vtysh`，运行 `show midr nodes`，观察各节点是否互相学习到对端 router-id / group-id / 能力；开 `debug bgp linkstate` 可看到 PM/CL 日志（2026-07-18 起为真实探测/决策日志，不再是 stub）。
+
+**netns 快速回归（2026-07-18 增，不依赖 containerlab）**：`frr/midr-test/` 含两套脚本——cl-test（8 节点 join/CL 全链验证）与 pm-test（rattan 弱网下 PM 指标验证），跑法/依赖/全部坑见 `docs/midr-test运行手册.md`。⚠ 跑前必须 `systemctl stop frr`：宿主常驻 FRR 的 zebra/socket 会穿透 netns 毁掉测试（症状=TCP 通但 BGP 会话全灭）。
 
 ## 设计决策记录
 
