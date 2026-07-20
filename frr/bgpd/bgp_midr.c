@@ -28,13 +28,19 @@
 #include "bgpd/bgp_midr_cl.h"
 #include "bgpd/bgp_midr_pm.h"
 #include "bgpd/bgp_midr_tlv.h"
+#include "bgpd/bgp_midr_store.h"
 #include "bgpd/bgp_debug.h"
+
+/* §8.31 bootstrap 种子持久化参数 */
+#define MIDR_STORE_SEED_KEEP	  32 /* 种子库最多留几条（防膨胀，prune 上限） */
+#define MIDR_BOOTSTRAP_SELF_BOOT_SECS 10 /* 启动后延迟自举的等待秒数（等网络就绪） */
 
 DEFINE_MTYPE_STATIC(BGPD, BGP_MIDR, "MIDR instance");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_GLOBAL_VIEW, "MIDR global view");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_NODE_ENTRY, "MIDR node entry");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_LINK_ENTRY, "MIDR link entry");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_REP_ENTRY, "MIDR rep directory entry");
+DEFINE_MTYPE_STATIC(BGPD, MIDR_BOOTSTRAP_ENTRY, "MIDR bootstrap candidate");
 
 /* ===========================================================================
  * Hash helpers (node table is keyed by node_id prefix)
@@ -81,6 +87,27 @@ void midr_node_get_locator(const struct midr_node_entry *e, struct prefix *out)
 		midr_prefix_from_in_addr(out, e->transport_addr);
 	else
 		prefix_copy(out, &e->node_id);
+}
+
+/*
+ * §8.31：若该节点是"可作种子的引导节点"（BOOTSTRAP 位 + transport + asn 齐备），
+ * 把它的 transport 地址写入种子库（有则刷 last_seen、无则插入）。非引导节点、
+ * self、字段不全者一律跳过。调用点：on_node_nlri 的变化分支（学到/变了才写，
+ * 不是每 5s keepalive）、periodic_sync 定时器（每 30s 顺路刷活性）。
+ */
+static void midr_maybe_save_bootstrap_seed(const struct midr_node_entry *entry)
+{
+	char buf[INET_ADDRSTRLEN];
+
+	if (entry->is_self)
+		return;
+	if (!(entry->capabilities & MIDR_CAP_BOOTSTRAP))
+		return;
+	if (!entry->has_transport_addr || entry->asn == 0)
+		return;
+
+	snprintfrr(buf, sizeof(buf), "%pI4", &entry->transport_addr);
+	midr_store_seed_save(buf, (uint32_t)entry->asn, monotime(NULL));
 }
 
 /* ===========================================================================
@@ -342,6 +369,11 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 	 * (looped back) is skipped too.
 	 */
 	if (!entry->is_self) {
+		/* §8.31：学到/变更了引导节点就记一笔种子（keepalive 刷新不触发，
+		 * 因为下面两分支只在 is_new/changed 进入）。 */
+		if (is_new || changed)
+			midr_maybe_save_bootstrap_seed(entry);
+
 		if (is_new) {
 			midr_nds_on_node_discovered(bgp, entry);
 		} else if (changed) {
@@ -599,6 +631,8 @@ void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 		mi->join_in_progress = false;
 		mi->join_phase = MIDR_JOIN_IDLE;
 		mi->join_group_id = 0;
+		mi->bootstrap_cur = NULL; /* §8.32：收起 failover 游标，残留 pending
+					   * 死掉时守卫（intent+地址匹配）自然忽略 */
 		MIDR_LOG("MIDR 换组(手动)：作废在途加入意图");
 	}
 
@@ -743,8 +777,15 @@ static void midr_periodic_sync_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
 	struct bgp_midr *mi = bgp->midr_info;
+	struct midr_node_entry *entry;
 
 	midr_nds_notify_cl(bgp, MIDR_TRIGGER_PERIODIC_SYNC);
+
+	/* §8.31：顺路把当前视图里的引导节点刷一遍种子库 last_seen（"我最近还
+	 * 见过它"），再 prune 到上限防膨胀。下线/过期不删库——种子跨活性留底。 */
+	frr_each (midr_node_hash, &mi->global_view->nodes, entry)
+		midr_maybe_save_bootstrap_seed(entry);
+	midr_store_seed_prune(MIDR_STORE_SEED_KEEP);
 
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
 			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
@@ -1213,10 +1254,153 @@ bool midr_node_group_id(struct bgp *bgp, const struct prefix *node_id,
  * No BGP-LS session is opened to the bootstrap, so there is no full-table dump.
  * =========================================================================*/
 
+/* ---------------------------------------------------------------------------
+ * §8.32 bootstrap 候选清单（多候选 + failover）
+ * 元素为 struct midr_bootstrap_entry；次序即尝试优先级：手配（MANUAL，按敲入
+ * 顺序）在前、种子（SEED，§8.31 重启读回）在后。游标 bootstrap_cur 指向本轮
+ * 正在尝试第一跳的候选；REP_LIST_REQ 重试耗尽时 ctrl 层回调
+ * midr_join_bootstrap_failed()，游标后移换下一候选，全部耗尽才放弃。
+ * ------------------------------------------------------------------------- */
+
+static struct midr_bootstrap_entry *
+midr_bootstrap_find(struct bgp_midr *mi, struct in_addr addr,
+		    struct listnode **node_out)
+{
+	struct listnode *node;
+	struct midr_bootstrap_entry *b;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
+		if (b->transport.s_addr == addr.s_addr) {
+			if (node_out)
+				*node_out = node;
+			return b;
+		}
+	return NULL;
+}
+
+/* 候选在清单中的 1 起序号（日志/展示用）。 */
+static unsigned int midr_bootstrap_index(struct bgp_midr *mi,
+					 const struct listnode *target)
+{
+	struct listnode *node;
+	unsigned int idx = 0;
+
+	for (node = listhead(mi->bootstrap_list); node;
+	     node = listnextnode(node)) {
+		idx++;
+		if (node == target)
+			return idx;
+	}
+	return 0;
+}
+
+/*
+ * 追加/刷新候选（去重键 = transport）。已存在只刷新 ASN/来源（MANUAL 覆盖
+ * SEED，位置不动——移动会使游标悬空，不值得）；新增时 MANUAL 插在首个 SEED
+ * 之前、SEED 追加到尾，维持"手配在前、种子在后"。
+ */
+static void midr_bootstrap_list_add(struct bgp_midr *mi, struct in_addr addr,
+				    as_t asn, enum midr_bootstrap_source source)
+{
+	struct midr_bootstrap_entry *b;
+	struct listnode *node;
+
+	b = midr_bootstrap_find(mi, addr, NULL);
+	if (b) {
+		b->asn = asn;
+		if (source == MIDR_BOOTSTRAP_MANUAL)
+			b->source = MIDR_BOOTSTRAP_MANUAL;
+		return;
+	}
+
+	b = XCALLOC(MTYPE_MIDR_BOOTSTRAP_ENTRY, sizeof(*b));
+	b->transport = addr;
+	b->asn = asn;
+	b->source = source;
+
+	if (source == MIDR_BOOTSTRAP_MANUAL) {
+		struct midr_bootstrap_entry *cur;
+
+		for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, cur))
+			if (cur->source == MIDR_BOOTSTRAP_SEED) {
+				listnode_add_before(mi->bootstrap_list, node, b);
+				return;
+			}
+	}
+	listnode_add(mi->bootstrap_list, b);
+}
+
+/* 向游标当前候选发第一跳请求（REP_LIST_REQ，经 TCP 列表交换 + pending 重试）。 */
+static void midr_bootstrap_start_attempt(struct bgp *bgp)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+	struct midr_bootstrap_entry *b;
+
+	if (!mi->bootstrap_cur)
+		return;
+	b = listgetdata(mi->bootstrap_cur);
+	midr_ctrl_send_rep_request(bgp, b->transport);
+	MIDR_FLOW_LOG("MIDR JOIN: sent REP_LIST_REQ to bootstrap %pI4 [%s]（第 %u/%u 个候选）",
+		      &b->transport,
+		      b->source == MIDR_BOOTSTRAP_SEED ? "seed" : "manual",
+		      midr_bootstrap_index(mi, mi->bootstrap_cur),
+		      listcount(mi->bootstrap_list));
+}
+
+/* §8.31 种子读回回调：把库里一条种子（transport 字符串 + asn）追加进候选清单，
+ * 标 SEED 来源（排手配之后）。midr_store_seed_load 逐条调本函数。 */
+static void midr_bootstrap_seed_load_cb(const char *transport, uint32_t asn,
+					void *arg)
+{
+	struct bgp *bgp = arg;
+	union sockunion su;
+
+	if (str2sockunion(transport, &su) < 0 || su.sa.sa_family != AF_INET)
+		return;
+	midr_bootstrap_list_add(bgp->midr_info, su.sin.sin_addr, (as_t)asn,
+				MIDR_BOOTSTRAP_SEED);
+}
+
+/*
+ * §8.31 种子自举定时器（启动后延迟 MIDR_BOOTSTRAP_SELF_BOOT_SECS 触发一次）：
+ * 断电重启后 `midr bootstrap` 一次性命令已随进程消失、无人再敲，节点会永远闲
+ * 着。这里在启动初期用读回的种子自动发起一轮加入——三关全过才动（批注 B）：
+ *   ① 候选清单非空（全新机器无种子 → 不动，与现状一致）；
+ *   ② 本地无群号（local_group_id==0）——已手配 group-id 的节点是既有群成员，
+ *      不该自动跑去加入别的群；
+ *   ③ 无人已手动敲过 `midr bootstrap`（join_intent 未起）——人工优先。
+ * 三关全过后走与手动入网一样的流程（开新一轮、游标指表头、发第一跳），失败
+ * 同样按 §8.32 failover 换下一颗种子。
+ */
+static void midr_bootstrap_self_boot_cb(struct event *t)
+{
+	struct bgp *bgp = EVENT_ARG(t);
+	struct bgp_midr *mi = bgp->midr_info;
+	struct listnode *node;
+	struct midr_bootstrap_entry *b;
+
+	if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list))
+		return;
+	if (mi->local_group_id != 0)
+		return;
+	if (mi->join_intent)
+		return;
+
+	mi->join_intent = true;
+	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
+		b->failed = false;
+	mi->bootstrap_cur = listhead(mi->bootstrap_list);
+	MIDR_FLOW_LOG("MIDR bootstrap：种子自举——重启后无群号且无人工命令，用 %u 个种子候选发起加入",
+		      listcount(mi->bootstrap_list));
+	midr_bootstrap_start_attempt(bgp);
+}
+
 void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 			     as_t asn)
 {
 	struct bgp_midr *mi;
+	struct listnode *node;
+	struct midr_bootstrap_entry *b;
 
 	if (!bgp || !bgp->midr_info || !su)
 		return;
@@ -1228,17 +1412,125 @@ void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 		return;
 	}
 
-	mi->bootstrap_su = *su;
-	mi->bootstrap_asn = asn;
-	mi->bootstrap_set = true;
+	/* §8.32：命令语义 = 追加候选（不再是覆盖单值）。 */
+	midr_bootstrap_list_add(mi, su->sin.sin_addr, asn,
+				MIDR_BOOTSTRAP_MANUAL);
+
+	/* 已有在途 join：只入列不打断——新候选排进清单，failover 轮得到它。 */
+	if (mi->join_intent) {
+		MIDR_FLOW_LOG("MIDR JOIN: 已有在途加入，候选 %pSU 仅入列（现共 %u 个候选）",
+			      su, listcount(mi->bootstrap_list));
+		return;
+	}
+
 	/* 表达一个尚未落定的加入意图：REP_LIST_RESP 到达时凭此放行进入 join。
 	 * 手动换组会作废它，届时迟到的响应被丢弃（见 midr_nds_set_group_id）。 */
 	mi->join_intent = true;
 
-	/* Ask the bootstrap for its representative directory (TCP list exchange). */
-	midr_ctrl_send_rep_request(bgp, su->sin.sin_addr);
-	MIDR_FLOW_LOG("MIDR JOIN: sent REP_LIST_REQ to bootstrap %pSU (TCP list exchange)",
-		  su);
+	/* 开新一轮：清 failed 标记，游标指向表头，向首个候选发第一跳。 */
+	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
+		b->failed = false;
+	mi->bootstrap_cur = listhead(mi->bootstrap_list);
+	midr_bootstrap_start_attempt(bgp);
+}
+
+/*
+ * §8.32 failover：REP_LIST_REQ 重试耗尽（"死心"）时由 ctrl 层回调（唯一调用点
+ * = midr_ctrl_retx_timer 的放弃分支）。守卫：意图仍在 + 失败地址就是游标当前
+ * 候选——被删候选/上一轮的残留 pending 死掉时地址对不上，静默忽略。
+ * 候选耗尽时 join_intent 保留：某慢候选的迟到 REP_LIST_RESP 仍可自愈进 join
+ * （与单候选旧行为一致）；手动换组照旧作废一切。
+ */
+void midr_join_bootstrap_failed(struct bgp *bgp, struct in_addr failed)
+{
+	struct bgp_midr *mi;
+	struct midr_bootstrap_entry *b;
+
+	if (!bgp || !bgp->midr_info)
+		return;
+	mi = bgp->midr_info;
+
+	if (!mi->join_intent || !mi->bootstrap_cur)
+		return;
+	b = listgetdata(mi->bootstrap_cur);
+	if (b->transport.s_addr != failed.s_addr)
+		return;
+
+	b->failed = true;
+	mi->bootstrap_cur = listnextnode(mi->bootstrap_cur);
+	if (mi->bootstrap_cur) {
+		struct midr_bootstrap_entry *next =
+			listgetdata(mi->bootstrap_cur);
+
+		zlog_warn("MIDR bootstrap failover：%pI4 无响应，改试 %pI4（第 %u/%u 个候选）",
+			  &failed, &next->transport,
+			  midr_bootstrap_index(mi, mi->bootstrap_cur),
+			  listcount(mi->bootstrap_list));
+		midr_bootstrap_start_attempt(bgp);
+	} else {
+		zlog_warn("MIDR bootstrap failover：全部 %u 个候选耗尽，放弃本轮加入（意图保留，迟到响应仍可自愈；可补候选后重敲 midr bootstrap）",
+			  listcount(mi->bootstrap_list));
+	}
+}
+
+bool midr_bootstrap_list_del(struct bgp *bgp, struct in_addr addr)
+{
+	struct bgp_midr *mi;
+	struct listnode *node = NULL;
+	struct midr_bootstrap_entry *b;
+	bool was_current = false;
+
+	if (!bgp || !bgp->midr_info)
+		return false;
+	mi = bgp->midr_info;
+
+	b = midr_bootstrap_find(mi, addr, &node);
+	if (!b)
+		return false;
+
+	/* 正在尝试的被删：游标先顺移（该候选的残留 pending 死掉时，failover
+	 * 守卫因地址对不上自然忽略，无需显式清 pending）。 */
+	if (mi->bootstrap_cur == node) {
+		mi->bootstrap_cur = listnextnode(node);
+		was_current = true;
+	}
+	list_delete_node(mi->bootstrap_list, node);
+	XFREE(MTYPE_MIDR_BOOTSTRAP_ENTRY, b);
+
+	if (was_current && mi->join_intent) {
+		if (mi->bootstrap_cur)
+			midr_bootstrap_start_attempt(bgp);
+		else
+			zlog_warn("MIDR bootstrap：正在尝试的候选被删且已无其它候选，放弃本轮加入（意图保留）");
+	}
+	return true;
+}
+
+void midr_bootstrap_clear(struct bgp *bgp)
+{
+	struct bgp_midr *mi;
+	struct listnode *node, *nnode;
+	struct midr_bootstrap_entry *b;
+
+	if (!bgp || !bgp->midr_info)
+		return;
+	mi = bgp->midr_info;
+
+	mi->bootstrap_cur = NULL;
+	for (ALL_LIST_ELEMENTS(mi->bootstrap_list, node, nnode, b)) {
+		list_delete_node(mi->bootstrap_list, node);
+		XFREE(MTYPE_MIDR_BOOTSTRAP_ENTRY, b);
+	}
+
+	/* 连带作废在途加入意图（与手动换组同款中止语义，批注点 C 已拍板）：
+	 * 清空候选 = 运维明确表态"别入网了"，迟到的 REP_LIST_RESP 也被丢弃。 */
+	if (mi->join_intent || mi->join_in_progress) {
+		mi->join_intent = false;
+		mi->join_in_progress = false;
+		mi->join_phase = MIDR_JOIN_IDLE;
+		mi->join_group_id = 0;
+		MIDR_LOG("MIDR bootstrap：清空候选清单并作废在途加入意图");
+	}
 }
 
 void midr_join_on_rep_list(struct bgp *bgp)
@@ -1274,6 +1566,9 @@ void midr_join_on_rep_list(struct bgp *bgp)
 	 */
 	mi->join_in_progress = true;
 	mi->join_phase = MIDR_JOIN_PROBING_REPS;
+	/* §8.32：第一跳完成，收起 failover 游标；候选清单保留（供展示与
+	 * §8.31 种子写库）。此后目录已到手，无第一跳可 failover。 */
+	mi->bootstrap_cur = NULL;
 
 	/* I-1：对每个群代表启动探测（PM stub 同步把指标灌进 link_entry，不再 notify）。 */
 	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, node, r)) {
@@ -1350,6 +1645,7 @@ void bgp_midr_init(struct bgp *bgp)
 	mi->local_group_id = 0;
 	mi->local_capabilities = 0;
 	mi->rep_dir = list_new();
+	mi->bootstrap_list = list_new(); /* §8.32 候选引导节点清单 */
 	mi->perf_seqno = 0;
 	mi->cap_seqno = 0;
 
@@ -1372,6 +1668,15 @@ void bgp_midr_init(struct bgp *bgp)
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
 			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
 
+	/* §8.31：建种子表（失败仅 warn、种子功能静默降级，主链路照跑）；读回
+	 * 种子进候选清单，并挂一次性自举定时器（守卫见 self_boot_cb）。 */
+	if (midr_store_init() == 0) {
+		midr_store_seed_load(midr_bootstrap_seed_load_cb, bgp);
+		event_add_timer(bm->master, midr_bootstrap_self_boot_cb, bgp,
+				MIDR_BOOTSTRAP_SELF_BOOT_SECS,
+				&mi->t_bootstrap_boot);
+	}
+
 	MIDR_LOG("MIDR: module initialized for instance %s",
 		  bgp->name_pretty);
 }
@@ -1391,6 +1696,7 @@ void bgp_midr_finish(struct bgp *bgp)
 	event_cancel(&mi->t_probe_timeout);
 	event_cancel(&mi->t_rep_probe_done);
 	event_cancel(&mi->t_member_probe_done);
+	event_cancel(&mi->t_bootstrap_boot);
 
 	/* Stop PM periodic probe timer */
 	midr_pm_finish(bgp);
@@ -1402,6 +1708,15 @@ void bgp_midr_finish(struct bgp *bgp)
 	if (mi->rep_dir) {
 		midr_rep_dir_clear(bgp);
 		list_delete(&mi->rep_dir);
+	}
+	if (mi->bootstrap_list) { /* §8.32 候选清单（条目归本文件 MTYPE） */
+		struct listnode *node, *nnode;
+		struct midr_bootstrap_entry *b;
+
+		for (ALL_LIST_ELEMENTS(mi->bootstrap_list, node, nnode, b))
+			XFREE(MTYPE_MIDR_BOOTSTRAP_ENTRY, b);
+		list_delete(&mi->bootstrap_list);
+		mi->bootstrap_cur = NULL;
 	}
 
 	XFREE(MTYPE_BGP_MIDR, mi);

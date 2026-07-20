@@ -55,9 +55,9 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 
 5. **控制层** `bgp_midr_ctrl.{c,h}`（语义层）+ `bgp_midr_ctrl_tcp.c`（TCP 传输层，无独立 .h）—— 端口 5859 双传输控制通道：**UDP 承载 PEER_REQUEST**（反向建连 nudge，3s×5 重传、反向会话 Established 为隐式 ack），**TCP 短连接承载 REP_LIST/MEMBER_LIST 列表交换**（2026-07-10 迁入：4B 长度前缀分帧、客户端绑源 transport、5s 连接超时、复用 ctrl_pending 重试；决策见 `docs/decisions/midr-preexchange-transport-udp-vs-tcp.md`）。ctrl.c 管消息构造/资格闸门/列表组装，tcp.c 管连接机制（conn 对象文件私有）。另含按节点表事件自动建/拆 eBGP 会话（multihop + 激活 BGP-LS）——**不在 NDS/PM/CL 设计内、默认关闭**：自动 peering 入口在 `bgp_midr.c` 的 `midr_nds_on_node_nlri` 中被注释掉。`midr_try_disconnect` 只拆自己动态建的会话（靠 `PEER_FLAG_CONFIG_NODE` 区分静态邻居）。⚠ FRR wart：raw `stream_put()` 对 expandable stream 不会真正扩容（CHECK_SIZE 先截断），整块写入须精确预分配或显式 `stream_resize_inplace`（踩坑记录见决策文档实施节）。
 
-6. **VTY** `bgp_midr_vty.{c,h}` —— `midr group-id <N>`、`midr neighbor <IP> remote-as <ASN>`、`no midr neighbor <IP>`、`show midr nodes`、`show midr reps` / `show midr bootstraps`（按 GROUP_REP/BOOTSTRAP 能力位过滤节点表的对称视图，07-10 任务甲，三命令共用表格渲染 helper；reps 附本地 rep_dir 段）。
+6. **VTY** `bgp_midr_vty.{c,h}` —— `midr group-id <N>`、`midr neighbor <IP> remote-as <ASN>`、`no midr neighbor <IP>`、`show midr nodes`、`show midr reps` / `show midr bootstraps`（按 GROUP_REP/BOOTSTRAP 能力位过滤节点表的对称视图，07-10 任务甲，三命令共用表格渲染 helper；reps 附本地 rep_dir 段）。**bootstrap 候选类（07-20，§8.32）**：`midr bootstrap <IP> remote-as <ASN>` 语义改为**追加候选**（可多次配、失败自动 failover），新增 `no midr bootstrap <IP>`（删一条）与 `no midr bootstrap`（清空 + 中止在途加入）；`show midr join` 的 bootstrap 段改为候选清单（标 `[manual/seed]` / `<- trying` / `failed`）。
 
-7. **持久化** `bgp_neighbor_store.{c,h}` —— SQLite 缓存邻居能力/链路性能，跨重启加速重连（与上述模块正交）。
+7. **持久化** `bgp_midr_store.{c,h}` —— SQLite 持久化层（2026-07-20 由已搁置的 `bgp_neighbor_store.{c,h}` 删死代码 + 改名而来；旧 self/peer/capability 三件套从未接线、用途已被 BGP-LS 泛洪取代，整体删除）。现只承载 **bootstrap 种子表** `midr_bootstrap_seed(transport PK, asn, last_seen)`，配合 §8.31 重启自举：`midr_store_seed_save/load/prune` 三 API，复用 libfrr 统一打开的 bgpd.db（开/关库不归本模块），无 sqlite 时空宏静默降级。见决策 `midr-bootstrap-resilience.md`。
 
 ### 内部/外部接口（来自接口设计文档）
 
@@ -115,6 +115,7 @@ clab deploy -t containerlab/topo.clab.yaml
    - `midr-preexchange-transport-udp-vs-tcp.md` —— **✅ 已实施（07-10）方案 C**：REP_LIST/MEMBER_LIST 列表交换迁 **TCP 短连接**（用完即断），PEER_REQUEST/PM 留 UDP。定向依据=网络规模成百上千节点落定输入①（REP_LIST ~122 群撞单帧极限、MEMBER_LIST >91 分片、UDP 5 次重传即弃+超 80 静默截断）；输入②随 TCP 流式消解。实施落地：新增 `bgp_midr_ctrl_tcp.c` 传输层、`LIST_MAX` 已删、10 节点实测 203 条目录完整传输；踩坑与要点见文内「2026-07-10 实施」节（含 stream_put wart）。TLS 未做（既定）。
 - `midr-propagation-plane-and-gossip.md` —— 传播面抽象层 + gossip 降为 C 计划 backend：p-1 摘要粒度由第二组 §8 全局泛洪交付；d-2 五用例拆形状（属性→node_upsert / 定向→UDP:5859 / 周期刷新被 §9 事件活性替代）；三个传播面单点（propagate_self / on_node_nlri / e1_write）declare 为 backend 替换边界；含 keepalive 心跳两道闸失效论证、角色机制（cap 位表草案「补充 2」；**任务甲角色目录自动化 07-10 已实施**——rep/引导目录按能力位推导、REP_LIST 加 BOOTSTRAP 闸门、排前=覆盖/空目录沉默/无 transport 不回落三条裁量落档）、对第二组待确认清单 4 条。
 - `midr-group-change-reconverge.md` —— **✅ 已实施（07-17）**：`midr group-id` 改组重收敛。手动改组=运维强制切换、CL 决策走 I-7，两通道共用编排核心 `midr_group_reconverge`（改群号+重通告→connect_group 建新群→按「邻接却已不同群」detach 拆旧群）；`on_node_nlri` 加对端改组对称反应；新增 `join_intent` 堵「手动换组后迟到 REP_LIST_RESP 重启 join」；顺手修 `midr_ctrl_connect_group` 漏置 `is_adjacent` 致会话泄漏的真 bug。10 节点旧败新过（含确定性 join-abort race）。LEAVE 分支仍 stub（离群后状态语义待 CL owner）。
+- `midr-bootstrap-resilience.md` —— **✅ 已实施（07-20）**：bootstrap 韧性专题 = §8.32 多候选 failover + §8.31 种子持久化，打包一次做。单值 bootstrap 字段换候选清单+游标（手配排前/种子排后），`midr bootstrap` 改追加语义、新增 `no midr bootstrap [IP]`；failover 挂在 ctrl 重试「死心」分支回调 NDS（守卫防串话、回调放遍历循环外、耗尽不清 join_intent）。持久化只存**引导节点**不存群代表（批注 50），`bgp_neighbor_store` 删死代码改名 `bgp_midr_store`，10s 三守卫自举（有种子/无群号/无人工命令）。netns 实测旧败新过：V1 failover / V2 真耗尽 / V3 种子自举 / V5 回归全 PASS。**文内 §5 记了 4 个 cl-test 脚手架坑**（teardown 不杀 bgpd、日志 append 致假阳性、`pkill -f` 自杀、bgpd.db 全局共享）——下次跑 cl-test 必看。
 
 ## ⛔ 提交红线
 

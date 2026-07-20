@@ -266,6 +266,8 @@ static void midr_ctrl_retx_timer(struct event *t)
 	struct bgp_midr *mi = bgp->midr_info;
 	struct listnode *node, *nnode;
 	struct midr_ctrl_pending *p;
+	struct in_addr rep_failed = { 0 }; /* §8.32：本轮死心的 REP_LIST_REQ 目标 */
+	bool rep_gave_up = false;
 
 	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p)) {
 		if (p->type == MIDR_CTRL_PEER_REQUEST) {
@@ -295,6 +297,10 @@ static void midr_ctrl_retx_timer(struct event *t)
 				  midr_ctrl_msg_type_str(p->type),
 				  MIDR_CTRL_RETX_MAX, &p->target_transport,
 				  &p->target_transport);
+			if (p->type == MIDR_CTRL_REP_LIST_REQ) {
+				rep_failed = p->target_transport;
+				rep_gave_up = true;
+			}
 			list_delete_node(mi->ctrl_pending, node);
 			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
 			continue;
@@ -302,6 +308,13 @@ static void midr_ctrl_retx_timer(struct event *t)
 		midr_ctrl_request_attempt(bgp, p->target_transport, p->type,
 					  p->target_group);
 	}
+
+	/* §8.32 failover：入网第一跳（REP_LIST_REQ）死心 → 回调 NDS 换下一候选。
+	 * 放循环外：回调会向新候选发请求、往 ctrl_pending 追加条目，循环内调用
+	 * = 边遍历边改表。NDS 侧守卫（意图仍在 + 地址==游标候选）保证过期/串话
+	 * 的回调被安全忽略；放在重挂判断之前，新请求的重试定时器才能被武装。 */
+	if (rep_gave_up)
+		midr_join_bootstrap_failed(bgp, rep_failed);
 
 	if (!list_isempty(mi->ctrl_pending))
 		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,

@@ -338,6 +338,42 @@ DEFUN(midr_bootstrap,
 	return CMD_SUCCESS;
 }
 
+/* no midr bootstrap [A.B.C.D]  (§8.32：删一条候选 / 清空候选并中止在途加入) */
+DEFUN(no_midr_bootstrap,
+      no_midr_bootstrap_cmd,
+      "no midr bootstrap [A.B.C.D]",
+      NO_STR
+      "MIDR configuration\n"
+      "Join the network via a bootstrap node\n"
+      "Bootstrap node IP address (omit to clear all candidates)\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	union sockunion su;
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	/* 无地址参数：清空候选清单并作废在途加入意图（批注点 C）。 */
+	if (argc < 4) {
+		midr_bootstrap_clear(bgp);
+		vty_out(vty, "MIDR: cleared all bootstrap candidates\n");
+		return CMD_SUCCESS;
+	}
+
+	if (str2sockunion(argv[3]->arg, &su) < 0 || su.sa.sa_family != AF_INET) {
+		vty_out(vty, "%% Invalid IPv4 address: %s\n", argv[3]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	if (!midr_bootstrap_list_del(bgp, su.sin.sin_addr)) {
+		vty_out(vty, "%% No such bootstrap candidate: %s\n", argv[3]->arg);
+		return CMD_WARNING;
+	}
+	vty_out(vty, "MIDR: removed bootstrap candidate %s\n", argv[3]->arg);
+	return CMD_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ */
 /* midr transport-address A.B.C.D   (node's real reachable locator)    */
 /* ------------------------------------------------------------------ */
@@ -781,13 +817,27 @@ DEFUN(show_midr_join,
 	}
 	mi = bgp->midr_info;
 
-	/* 未配 bootstrap 也继续输出：稳态的 PEER_REQUEST pending 与
+	/* §8.32：bootstrap 候选清单（手配在前、种子在后，当前尝试标 <- trying、
+	 * 已失败标 failed）。未配也继续输出：稳态的 PEER_REQUEST pending 与
 	 * bootstrap 无关，卡住的请求同样要在这里可见。 */
-	if (mi->bootstrap_set)
-		vty_out(vty, "Bootstrap node : %pSU AS %u\n",
-			&mi->bootstrap_su, mi->bootstrap_asn);
-	else
-		vty_out(vty, "Bootstrap node : (not configured)\n");
+	if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list)) {
+		vty_out(vty, "Bootstrap candidates : (none configured)\n");
+	} else {
+		struct listnode *bn;
+		struct midr_bootstrap_entry *be;
+		unsigned int idx = 0;
+
+		vty_out(vty, "Bootstrap candidates :\n");
+		for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, bn, be)) {
+			idx++;
+			vty_out(vty, "  %u. %-15pI4 AS %-10u [%s]%s%s\n", idx,
+				&be->transport, be->asn,
+				be->source == MIDR_BOOTSTRAP_SEED ? "seed"
+								  : "manual",
+				(mi->bootstrap_cur == bn) ? "  <- trying" : "",
+				be->failed ? "  failed" : "");
+		}
+	}
 	vty_out(vty, "Join state     : %s\n",
 		mi->join_in_progress ? "in-progress" : "idle/done");
 	vty_out(vty, "Join phase     : %s\n",
@@ -869,7 +919,14 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty, "        从引导目录删除指定群代表\n");
 	vty_out(vty, "    %smidr bootstrap <IP> remote-as <ASN>%s\n", C_CMD,
 		C_RST);
-	vty_out(vty, "        作为新节点,经 bootstrap 节点入网(命令 O)\n");
+	vty_out(vty,
+		"        作为新节点,经 bootstrap 节点入网(命令 O;可多次配置多个候选,失败自动 failover)\n");
+	vty_out(vty, "    %sno midr bootstrap <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        删除一个 bootstrap 候选(正在尝试的被删则顺移到下一候选)\n");
+	vty_out(vty, "    %sno midr bootstrap%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        清空所有 bootstrap 候选并中止在途入网\n");
 	vty_out(vty, "    %smidr shutdown%s\n", C_CMD, C_RST);
 	vty_out(vty, "        优雅下线本节点(撤销自通告,抑制 keepalive)\n");
 	vty_out(vty, "    %sno midr shutdown%s\n", C_CMD, C_RST);
@@ -924,6 +981,7 @@ void bgp_midr_vty_init(void)
 	install_element(BGP_NODE, &midr_rep_cmd);
 	install_element(BGP_NODE, &no_midr_rep_cmd);
 	install_element(BGP_NODE, &midr_bootstrap_cmd);
+	install_element(BGP_NODE, &no_midr_bootstrap_cmd);
 	install_element(BGP_NODE, &midr_transport_address_cmd);
 	install_element(BGP_NODE, &no_midr_transport_address_cmd);
 	install_element(BGP_NODE, &midr_shutdown_cmd);

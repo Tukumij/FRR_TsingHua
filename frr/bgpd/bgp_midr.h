@@ -166,6 +166,23 @@ struct midr_rep_entry {
 	as_t rep_asn;
 };
 
+/*
+ * §8.32 bootstrap 韧性：候选引导节点（多候选 + failover）。
+ * bootstrap_list 的元素；手配（MANUAL）排前、种子（SEED，§8.31 重启读回）排后，
+ * 次序即尝试优先级。去重键 = transport（同地址重复添加只更新，手配覆盖种子）。
+ */
+enum midr_bootstrap_source {
+	MIDR_BOOTSTRAP_MANUAL = 0, /* midr bootstrap 命令手配 */
+	MIDR_BOOTSTRAP_SEED,	   /* 持久化种子（重启读回） */
+};
+
+struct midr_bootstrap_entry {
+	struct in_addr transport; /* 引导节点可达地址 */
+	as_t asn;
+	enum midr_bootstrap_source source;
+	bool failed; /* 本轮第一跳已尝试失败（show 展示用；开新一轮时清零） */
+};
+
 /* §2.5 I-3 trigger event types */
 enum midr_trigger_type {
 	MIDR_TRIGGER_REP_PROBE_DONE = 1,    /* rep probe finished */
@@ -249,11 +266,13 @@ struct bgp_midr {
 	struct event *t_pm_probe;	  /* periodic PM probe of connected nodes */
 	struct event *t_rep_probe_done;	  /* deferred REP_PROBE_DONE after EWMA warm-up */
 	struct event *t_member_probe_done; /* deferred MEMBER_PROBE_DONE after EWMA warm-up */
+	struct event *t_bootstrap_boot;	  /* §8.31 一次性种子自举定时器 */
 
 	/* === New-node join (bootstrap, UDP hierarchical discovery) === */
-	union sockunion bootstrap_su; /* bootstrap node address */
-	as_t bootstrap_asn;	      /* bootstrap node ASN */
-	bool bootstrap_set;	      /* a bootstrap node is configured */
+	struct list *bootstrap_list;	/* 候选引导节点（struct midr_bootstrap_entry），
+					 * 手配在前、种子在后，次序即尝试优先级（§8.32） */
+	struct listnode *bootstrap_cur; /* 游标：当前正在尝试第一跳的候选；
+					 * NULL = 第一跳未在尝试（未开始或已完成） */
 	bool join_in_progress;	      /* guard：join 进行中，等价于 join_phase != IDLE，
 				       * 保留给 show midr join，由 join_phase 同步维护 */
 	bool join_intent;	      /* 存在一个尚未落定的加入意图：配 bootstrap 置起，
@@ -388,6 +407,22 @@ extern void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
  */
 extern void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 				    as_t asn);
+
+/*
+ * §8.32 failover：ctrl 层 REP_LIST_REQ 重试耗尽（"死心"）时回调（唯一调用点
+ * midr_ctrl_retx_timer 的放弃分支）。守卫通过则游标后移、向下一候选重发第一跳
+ * 请求；候选耗尽则放弃本轮（join_intent 保留，迟到 RESP 仍可自愈——与单候选旧
+ * 行为一致）。
+ */
+extern void midr_join_bootstrap_failed(struct bgp *bgp, struct in_addr failed);
+
+/* `no midr bootstrap A.B.C.D`：删指定候选（true=找到并删除）；正在尝试的
+ * 被删则顺移到下一候选。 */
+extern bool midr_bootstrap_list_del(struct bgp *bgp, struct in_addr addr);
+
+/* `no midr bootstrap`（无参）：清空候选清单并作废在途加入意图（与手动换组
+ * 同款中止语义，批注点 C 已拍板）。 */
+extern void midr_bootstrap_clear(struct bgp *bgp);
 
 /*
  * Stage 1: the bootstrap's REP_LIST_RESP has been parsed into mi->rep_dir.
