@@ -29,6 +29,7 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_midr.h"
 #include "bgpd/bgp_midr_ctrl.h"
+#include "bgpd/bgp_midr_pm.h" /* midr_pm_add_target（connect_group 启探测） */
 
 DEFINE_MTYPE_STATIC(BGPD, MIDR_CTRL_PENDING, "MIDR ctrl pending peer-request");
 
@@ -882,6 +883,40 @@ void midr_ctrl_finish(struct bgp *bgp)
 /* Peer lifecycle                                                       */
 /* ------------------------------------------------------------------ */
 
+/*
+ * 把一个刚由 peer_remote_as() 建出的 peer 整形成 MIDR overlay 会话。
+ * 自动建连（midr_ctrl_connect）与手动命令（midr neighbor）共用，保证
+ * "MIDR 会话长什么样"只有一个定义：
+ *
+ *   - multihop：MIDR 对等体多为非直连（transport 对 transport）；
+ *   - update-source：TCP 源地址绑本端 transport（loopback）。不绑则内核
+ *     用出口网卡地址做源，对端按源地址查邻居表对不上号，多跳会话卡 Active；
+ *   - 激活 BGP-LS：拓扑信息在 MIDR 对等体间直接流动，不必绕中继；
+ *   - 撤销 IPv4 单播：FRR 建 peer 时按 bgp->default_af 自动附送（bgpd.c
+ *     peer_create，在 peer_remote_as() 内部就已完成、无从阻止，只能建完
+ *     再撤）。不撤的后果：overlay 多跳会话把远端路由以更短 AS path 注入
+ *     underlay——本端向邻居通告"其实必须借道该邻居才走得通"的路径，形成
+ *     控制面无环、转发面成环的递归下一跳环路（07-21 十节点实测 g1b/g1c
+ *     互指、g2c 探测全丢；见 docs/decisions/midr-overlay-underlay-layering.md）。
+ *     MIDR 会话只承载 BGP-LS——谁提供转发可达性，谁才开 IPv4 单播。
+ *
+ * 此时会话尚未 Established，peer_deactivate 只清配置位、不触发 reset。
+ */
+void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
+{
+	struct bgp_midr *mi = bgp->midr_info;
+
+	peer_ebgp_multihop_set(peer, MAXTTL);
+	if (mi && mi->transport_addr_set) {
+		union sockunion local_su;
+
+		midr_su_from_in_addr(&local_su, mi->local_transport_addr);
+		peer_update_source_addr_set(peer, &local_su);
+	}
+	peer_activate(peer, AFI_BGP_LS, SAFI_BGP_LS);
+	peer_deactivate(peer, AFI_IP, SAFI_UNICAST);
+}
+
 void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
 {
 	union sockunion su;
@@ -932,29 +967,11 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
 	MIDR_FLOW_LOG("midr_ctrl: peering initiated with %pFX AS %u",
 		  &entry->node_id, asn);
 
-	/* MIDR peers may not be directly connected — allow multi-hop eBGP. */
+	/* 整形成 overlay 会话（multihop + update-source + 只载 BGP-LS），
+	 * 定义与理由见 midr_nds_ctrl_setup_overlay_peer 头注释。 */
 	peer = peer_lookup(bgp, &su);
-	if (peer) {
-		struct bgp_midr *mi = bgp->midr_info;
-
-		peer_ebgp_multihop_set(peer, MAXTTL);
-		/* Activate BGP-LS so topology info flows directly between
-		 * MIDR peers, not only via relay nodes. */
-		peer_activate(peer, AFI_BGP_LS, SAFI_BGP_LS);
-		/*
-		 * Source the TCP from our own transport-address (loopback) so
-		 * the far end sees a connection from the locator it configured
-		 * as the neighbor.  Without this the SYN is sourced from the
-		 * egress interface, the far end finds no matching neighbor, and
-		 * the multi-hop loopback session stays stuck in Active.
-		 */
-		if (mi->transport_addr_set) {
-			union sockunion local_su;
-
-			midr_su_from_in_addr(&local_su, mi->local_transport_addr);
-			peer_update_source_addr_set(peer, &local_su);
-		}
-	}
+	if (peer)
+		midr_nds_ctrl_setup_overlay_peer(bgp, peer);
 
 	/*
 	 * Bidirectional build-up: ask the target to peer back with us over the
@@ -1028,6 +1045,15 @@ int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id)
 		 * 判据的拆连（midr_group_reconverge 第 3 步）就找不到它们、造成会话泄漏。
 		 */
 		entry->is_adjacent = true;
+		/*
+		 * I-1 启动探测——同样与发现路径一致。少了这句，经 connect_group
+		 * 建连的成员（手动换组、I-7 JOIN）永远没有 probe_ctx：PM 每 10s 的
+		 * 兜底扫描只会灌零指标保活，E-1 导出的 TLV 1186 恒为 rtt=0/bw=0，
+		 * CL 后续拿这些假零做稳态判断即失真。JOIN 路径因成员表阶段已 add
+		 * 过而侥幸不显，手动换组则必现（07-21 十节点实验实证）。
+		 */
+		midr_pm_add_target(bgp, &entry->node_id, MIDR_SRC_GOSSIP,
+				   entry->capabilities);
 		midr_mark_topology(bgp, entry);
 		count++;
 	}

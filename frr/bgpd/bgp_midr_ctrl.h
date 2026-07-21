@@ -17,6 +17,7 @@
 struct bgp;
 struct bgp_midr;
 struct midr_node_entry;
+struct peer;
 struct stream;
 
 /* ===========================================================================
@@ -120,6 +121,15 @@ extern void midr_ctrl_finish(struct bgp *bgp);
  */
 extern void midr_ctrl_connect(struct bgp *bgp,
 			      const struct midr_node_entry *entry);
+
+/*
+ * 把一个刚建出的 peer 整形成 MIDR overlay 会话：multihop + update-source
+ * (本端 transport) + 激活 BGP-LS + 撤销 FRR 自动附送的 IPv4 单播（overlay
+ * 不得向 underlay 注入转发路由——否则递归下一跳环路，见函数实现头注释与
+ * docs/decisions/midr-overlay-underlay-layering.md）。自动建连
+ * (midr_ctrl_connect) 与手动命令 (midr neighbor) 共用。
+ */
+extern void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer);
 
 /*
  * Called by bgp_midr.c (NDS) before a node entry is removed (withdraw or

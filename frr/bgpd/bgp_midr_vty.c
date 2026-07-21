@@ -30,6 +30,23 @@
 #include "bgpd/bgp_table.h"
 #include "monotime.h"
 
+/*
+ * 节点表里是否已学到任何远端节点。用于抑制"启动加载配置文件"阶段的误报：
+ * 那时 BGP 会话尚未建立、节点表必然为空，于是"目标群无已知成员"恒成立，
+ * 每个节点启动时都会无差别打出"将成为该群首个成员"（07-21 十节点实验现象）。
+ * 视图为空时我们其实无从判断该群有没有成员，沉默比给一个必然为真的断言好。
+ */
+static bool midr_view_has_remote_nodes(struct bgp *bgp)
+{
+	struct midr_node_entry *entry;
+
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry)
+		if (!entry->is_self)
+			return true;
+
+	return false;
+}
+
 /* ------------------------------------------------------------------ */
 /* midr group-id <N>                                                   */
 /* ------------------------------------------------------------------ */
@@ -59,7 +76,7 @@ DEFUN(midr_group_id,
 	 * 运维反馈：真正切了群且目标群当前无已知成员时，提示本节点将成为该群
 	 * 首个成员（强制切换语义下不阻断——群号是标签非注册制实体，允许开新群）。
 	 */
-	if (gid != old_gid && gid != 0) {
+	if (gid != old_gid && gid != 0 && midr_view_has_remote_nodes(bgp)) {
 		struct list *members = list_new();
 
 		midr_group_members(bgp, gid, members);
@@ -103,11 +120,12 @@ DEFUN(midr_neighbor,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	/* 与自动建连（midr_ctrl_connect）共用同一整形：multihop + update-source
+	 * + 只载 BGP-LS（撤 FRR 自动附送的 IPv4 单播——overlay 不得向 underlay
+	 * 注入转发路由）。定义与理由见 midr_nds_ctrl_setup_overlay_peer。 */
 	struct peer *peer = peer_lookup(bgp, &su);
-	if (peer) {
-		peer_ebgp_multihop_set(peer, MAXTTL);
-		peer_activate(peer, AFI_BGP_LS, SAFI_BGP_LS);
-	}
+	if (peer)
+		midr_nds_ctrl_setup_overlay_peer(bgp, peer);
 
 	vty_out(vty, "MIDR neighbor %s AS %u added\n", argv[2]->arg, asn);
 	return CMD_SUCCESS;
@@ -843,7 +861,15 @@ DEFUN(show_midr_join,
 	vty_out(vty, "Join phase     : %s\n",
 		midr_join_phase_str(mi->join_phase));
 	vty_out(vty, "Local group-id : %u\n", mi->local_group_id);
-	vty_out(vty, "Joined group   : %u\n", mi->join_group_id);
+	/*
+	 * join_group_id 记的是"正在评估/加入的候选群"（RECOMMEND 阶段选定），
+	 * 不是"已加入的群"——真身永远看 Local group-id。原名 "Joined group"
+	 * 会误导：CL 走 CREATE 分支自建群时二者不同（候选 2 / 实建 4）。
+	 * 流程结束后该字段已清零，此处只在真正在途时才显示。
+	 */
+	if (mi->join_group_id)
+		vty_out(vty, "Target group   : %u (加入中的候选群)\n",
+			mi->join_group_id);
 	vty_out(vty, "Members linked : %u\n", mi->join_members);
 
 	vty_out(vty, "Pending ctrl requests:\n");
@@ -987,9 +1013,11 @@ void bgp_midr_vty_init(void)
 	install_element(BGP_NODE, &midr_shutdown_cmd);
 	install_element(BGP_NODE, &no_midr_shutdown_cmd);
 	install_element(BGP_NODE, &midr_help_cmd);
-	/* `midr help` 也在 vtysh 顶层可用(enable/view),无需进配置态 */
+	/* `midr help` 也在 vtysh 顶层可用(enable/view),无需进配置态。
+	 * 只装 VIEW_NODE 即可——lib/command.c 的 install_element 对 VIEW_NODE
+	 * 会自动连带装进 ENABLE_NODE；再显式装一次会触发启动期
+	 * "duplicate install_element call?" 告警。 */
 	install_element(VIEW_NODE, &midr_help_cmd);
-	install_element(ENABLE_NODE, &midr_help_cmd);
 	install_element(VIEW_NODE, &show_midr_nodes_cmd);
 	install_element(VIEW_NODE, &show_midr_reps_cmd);
 	install_element(VIEW_NODE, &show_midr_bootstraps_cmd);

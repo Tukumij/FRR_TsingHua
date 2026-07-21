@@ -1015,6 +1015,7 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		mi->join_phase = MIDR_JOIN_IDLE;
 		mi->join_in_progress = false;
 		mi->join_intent = false;
+		mi->join_group_id = 0; /* 候选群字段回零：流程已结束，真身看 local_group_id */
 		MIDR_FLOW_LOG("MIDR I-7：JOIN 群 %u 完成（经重收敛编排建连 %u 个成员），加入流程结束（回稳态）",
 			      decision->new_group_id, mi->join_members);
 		break;
@@ -1053,6 +1054,12 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		mi->join_phase = MIDR_JOIN_IDLE;
 		mi->join_in_progress = false;
 		mi->join_intent = false; /* join 落定，清意图与 JOIN 一致，堵迟到响应重启 */
+		/*
+		 * 候选群字段回零。CREATE 是二者唯一会不同的分支：候选群（RECOMMEND
+		 * 选中、探完发现链路不达标）与实建群号不是一个值，不清就会在
+		 * `show midr join` 里留下"Local group-id 4 / 候选群 2"的错位残留。
+		 */
+		mi->join_group_id = 0;
 		MIDR_FLOW_LOG("MIDR I-7：CREATE 自建群 %u，加入流程结束（回稳态）",
 			      decision->new_group_id);
 		break;
