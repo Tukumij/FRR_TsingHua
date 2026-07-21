@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 顶层结构：
 
 - `frr/` —— FRR 源码及本项目改动（核心在 `frr/bgpd/`）
-- `containerlab/` —— BGP 测试拓扑（3 路由器基础拓扑 + 10 节点 midr-join 拓扑），用于运行验证
+- `containerlab/` —— BGP 测试拓扑（3 路由器基础拓扑 + 12 节点 midr-join 拓扑），用于运行验证
 - `MIDR说明与对接v1.md` —— MIDR 主文档（架构/流程/§8 待办清单，持续维护）
 - `docs/` —— 设计决策记录（`decisions/`）、验证文档，与操作手册：`合并协作规范.md`（多人协作合并的工作流/解冲突规矩/核对方法学）、`上传组仓库操作手册.md`（交付组仓库命令清单）
 - `Other/` —— 队友维护的权威接口文档（以 `接口设计文档v1_fixed.md` 为准）
@@ -101,6 +101,8 @@ clab deploy -t containerlab/topo.clab.yaml
 验证 MIDR：进容器执行 `vtysh`，运行 `show midr nodes`，观察各节点是否互相学习到对端 router-id / group-id / 能力；开 `debug bgp linkstate` 可看到 PM/CL 日志（2026-07-18 起为真实探测/决策日志，不再是 stub）。
 
 **netns 快速回归（2026-07-18 增，不依赖 containerlab）**：`frr/midr-test/` 含两套脚本——cl-test（8 节点 join/CL 全链验证）与 pm-test（rattan 弱网下 PM 指标验证），跑法/依赖/全部坑见 `docs/midr-test运行手册.md`。⚠ 跑前必须 `systemctl stop frr`：宿主常驻 FRR 的 zebra/socket 会穿透 netns 毁掉测试（症状=TCP 通但 BGP 会话全灭）。
+
+**12 节点 clab 回归（2026-07-21 判据适配真 CL）**：`containerlab/midr-join.clab.yaml`——群 1 五台（真 CL ≥5 好链路才 JOIN）、g2a/g3a netem 25/45ms（RECOMMEND 确定性）、g1a 手配目录按群 3→2→1 排序（防"取首条"退化假阳性）。双轮判据（轮 A=JOIN 群 1 / 轮 B=停 g1d/g1e 后 CREATE 群 4）、部署一条龙与坑见 `docs/midr-clab-regression.md`。⚠ 镜像自带的 bgpd **和 vtysh 都是旧版，两个都要 cp**——只换 bgpd 的话，旧 vtysh 启动灌配置会把 frr.conf 里的新 MIDR 命令全灌失败（`processing failure`，MIDR 静默没配上）。
 
 ## 设计决策记录
 

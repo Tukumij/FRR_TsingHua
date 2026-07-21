@@ -50,6 +50,38 @@ topology:
         - chown -R frr:frr /etc/frr/logs
         - /usr/lib/frr/frrinit.sh start
 
+    g1d:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g1d/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g1d/daemons:/etc/frr/daemons
+        - logs-midr/g1d:/etc/frr/logs
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
+        - /usr/lib/frr/frrinit.sh start
+
+    g1e:
+      kind: linux
+      image: frr-ubuntu20:latest
+      binds:
+        - configs-midr/g1e/frr.conf:/etc/frr/frr.conf
+        - configs-midr/g1e/daemons:/etc/frr/daemons
+        - logs-midr/g1e:/etc/frr/logs
+      exec:
+        - mkdir -p /var/lib/frr
+        - chown frr:frr /var/lib/frr
+        - chown frr:frr /etc/frr/frr.conf
+        - chmod 640 /etc/frr/frr.conf
+        - chmod 777 /etc/frr
+        - chown -R frr:frr /etc/frr/logs
+        - /usr/lib/frr/frrinit.sh start
+
     g2a:
       kind: linux
       image: frr-ubuntu20:latest
@@ -64,6 +96,8 @@ topology:
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
         - chown -R frr:frr /etc/frr/logs
+        # netem: 群 2 代表离 newnode "远"(RTT+25ms) —— 保证 RECOMMEND 确定选群 1
+        - tc qdisc add dev eth1 root netem delay 25ms
         - /usr/lib/frr/frrinit.sh start
 
     g2b:
@@ -112,6 +146,8 @@ topology:
         - chmod 640 /etc/frr/frr.conf
         - chmod 777 /etc/frr
         - chown -R frr:frr /etc/frr/logs
+        # netem: 群 3 代表更"远"(RTT+45ms) —— 目录首条(群 3)恰为最慢, 防"取首条"假阳性
+        - tc qdisc add dev eth1 root netem delay 45ms
         - /usr/lib/frr/frrinit.sh start
 
     g3b:
@@ -172,3 +208,5 @@ topology:
     - endpoints: [g2b:eth2, g2c:eth1]
     - endpoints: [g3a:eth2, g3b:eth1]
     - endpoints: [g3b:eth2, g3c:eth1]
+    - endpoints: [g1c:eth2, g1d:eth1]
+    - endpoints: [g1d:eth2, g1e:eth1]

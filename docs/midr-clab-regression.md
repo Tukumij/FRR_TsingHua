@@ -1,0 +1,158 @@
+# MIDR clab 回归手册（12 节点，真 CL 判据）
+
+> 2026-07-21 起用。取代 `midr-join-fix-verification.md` 的老判据（假 CL 时代产物：秒级拍板、
+> "CREATE 走不到"——真 CL 合并后全部失效）。本手册按真 CL 的节奏（两段各 60s 热身）与
+> 阈值（长期 RTT<20ms、loss<5%、好链路 ≥5 条）设计，两轮判据把 JOIN / CREATE 分界线双向钉死。
+
+## 1. 拓扑与设计依据（12 节点）
+
+```
+                 newnode(AS65099, 10.99.0.99)
+                    |
+g2a --(25ms)-- [ g1a ] --(45ms)-- g3a          g1a=枢纽+引导节点+群1代表
+ |              |                   |           群1: g1a—g1b—g1c—g1d—g1e (5 台,链式)
+g2b            g1b                 g3b          群2: g2a—g2b—g2c (3 台)
+ |              |                   |           群3: g3a—g3b—g3c (3 台)
+g2c            g1c—g1d—g1e         g3c
+```
+
+三个刻意的设计点（缺一判据立不住）：
+
+1. **群 1 扩到 5 台（g1d/g1e 为此新增）**：真 CL 入群要目标群 ≥5 条好链路，3 台的群
+   数学上永远进不去（这正是老 10 节点拓扑下 newnode 必然 CREATE 群 4 的原因）。
+   5 台=JOIN 可达成；轮 B 再把两台停掉回到 3 台=CREATE，分界线双向验证。
+2. **netem 时延（yaml exec 挂载）**：g2a:eth1 +25ms、g3a:eth1 +45ms。不加则三个代表
+   全是亚毫秒 veth，RECOMMEND 按实测 RTT 选谁全看噪声、run 间随机翻转，判据没法写死。
+3. **g1a 手配 rep 目录故意按 群3→群2→群1 排序**（手配排前，任务甲机制）：目录首条=最慢
+   的群 3。真 CL 按指标选群 1（≠首条）；若 CL 退化回老占位逻辑"取首条"会选群 3 →
+   成员仅 3 台 → CREATE → 轮 A 直接 FAIL——"选中的不是排最前的"本身就是判据。
+   顺带覆盖"手配条目无 rid、应答时刻反查回填"路径（`decisions/midr-rep-list-rid.md`）。
+
+地址速查：transport=loopback `10.99.0.<X>`、router-id `10.0.0.<X>`、ASN `650<X>`
+（X：g1a-e=11..15、g2a-c=21..23、g3a-c=31..33、newnode=99）。
+
+## 2. 部署一条龙
+
+```bash
+cd /home/scripts/TsingHua
+sudo clab deploy -t containerlab/midr-join.clab.yaml     # 已部署过想重来: 先 destroy
+
+# 换上自己编译的 bgpd + vtysh（镜像自带的都是旧版！两个都要,原因见 §5 坑 3）
+cd frr && make -j$(nproc) bgpd/bgpd
+for n in g1a g1b g1c g1d g1e g2a g2b g2c g3a g3b g3c newnode; do
+  sudo docker cp bgpd/.libs/bgpd  "clab-midr-join-$n:/usr/lib/frr/bgpd"
+  sudo docker cp vtysh/.libs/vtysh "clab-midr-join-$n:/usr/bin/vtysh"
+  sudo docker exec -u root "clab-midr-join-$n" /usr/lib/frr/frrinit.sh restart
+done
+sudo docker exec clab-midr-join-newnode md5sum /usr/lib/frr/bgpd   # 应与本地 .libs/bgpd 一致
+```
+
+部署后自检（顺序做）：
+
+```bash
+# ① netem 挂上了（yaml exec 自动做；若镜像缺 tc 需宿主侧对 clab veth 补挂）
+sudo docker exec clab-midr-join-g2a tc qdisc show dev eth1   # netem delay 25ms
+sudo docker exec clab-midr-join-g3a tc qdisc show dev eth1   # netem delay 45ms
+# ② netem 真验证 —— 必须 ping transport(10.99.x)！ping 链路地址会走管理网旁路假通(见 §5 坑)
+sudo docker exec clab-midr-join-newnode ping -c3 10.99.0.21   # ≈25ms
+sudo docker exec clab-midr-join-newnode ping -c3 10.99.0.31   # ≈45ms
+# ③ 骨干收敛（约 30-60s）：11 台互见
+sudo docker exec clab-midr-join-g1a vtysh -c "show midr nodes"   # 11 行（含 self）
+# ④ 目录次序：3 条手配、次序=群3、群2、群1、rid 列显 "-"（内存无 rid，wire 应答时刻回填）
+sudo docker exec clab-midr-join-g1a vtysh -c "show midr reps"
+```
+
+## 3. 轮 A（主判据：JOIN 链路）
+
+触发前先开 debug（不开则 FLOW 过程日志全无、只能靠 show 终态判定；运行时命令，restart 会丢）：
+
+```bash
+sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
+```
+
+触发：`sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011"`
+
+| 时刻 | 事件 | 判据 |
+|---|---|---|
+| t0+秒级 | 目录到手 | newnode 日志 `REP_LIST_RESP with 3 reps`；探测键=真名（`start probing 10.0.0.11/32 -> 10.99.0.11` 等三条）；**无** `st_loss=1.000` 假失败行 |
+| t0+60s | RECOMMEND | `RECOMMEND 群 1 代表 10.99.0.11`，**选中 ≠ 目录首条（群 3）**——按指标选择的直接证据；日志里 rtt 亚毫秒级 vs g2a≈25ms/g3a≈45ms |
+| t0+120s | JOIN | `JOIN 群 1（5 条好链路，达到 5 条阈值）`；`建连 5 个成员` |
+| 稳态 | 收尾 | newnode `show midr join`：`Local group-id : 1`；`show midr neighbors` 5 条 Established（g1a–g1e transport）；跨群节点只探不连 |
+
+全程 ≈125s，判据放宽到 **3 分钟**。日志看 `containerlab/logs-midr/newnode/frr.log`
+（bind 挂载，宿主直接 tail，别进容器）。
+
+## 4. 轮 B（CREATE 分支）
+
+```bash
+# 群 1 减员到 3 台 —— 容器内停 FRR（"软件死机"）。
+# ⚠ 别用 docker stop：容器 netns 销毁会连带删 veth，start 回来没有数据面口，只能重 deploy。
+sudo docker exec -u root clab-midr-join-g1d /usr/lib/frr/frrinit.sh stop
+sudo docker exec -u root clab-midr-join-g1e /usr/lib/frr/frrinit.sh stop
+sleep 30    # 等骨干 15s expire 把 g1d/g1e 老化出节点表
+# newnode 重新入网（重启后群号回 0——群号不写回配置）
+sudo docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh restart
+sleep 3     # ⚠ debug 要抢在 restart 后 10s 内开（见下方种子自举说明）
+sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
+sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011"
+```
+
+> **种子自举会抢跑（§8.31，实测确认）**：newnode 之前入过网、把 g1a（BOOTSTRAP 位）写进了
+> 种子库，restart 后 **10s** 三守卫全过（有种子/无群号/无人工命令）会**自动**发起 join——
+> 手敲的 bootstrap 命令此时只是"已有在途加入，仅入列"。对判据无影响（目标同为 g1a），
+> 但 ① debug 开晚于 10s 会错过 rep 段日志（此时可用 `PM I-5: node=10.0.0.x` 回灌行作
+> 真名键探测的等价证据）；② 别被"没敲命令 join 就 in-progress"吓到，这是韧性特性在工作。
+
+| 时刻 | 判据 |
+|---|---|
+| t0+60s | RECOMMEND 仍选群 1（g1a 还是最快） |
+| t0+120s | `群 1 仅 3/5 条好链路 … CREATE 新群 4`（全网最大群号 3+1） |
+| 收尾 | newnode `Local group-id : 4`；恢复：`frrinit.sh start` 拉回 g1d/g1e |
+
+轮 A=5 台 JOIN、轮 B=3 台 CREATE：真 CL 的成员数分界线双向钉死。
+
+## 5. 坑（本手册成文时踩过的）
+
+1. **ping 链路地址会假通**：容器 default 路由走 docker 管理桥（172.20.20.1 经宿主转发），
+   ping 数据面链路地址（10.0.x/10.1.x）可能经管理网绕过去、RTT 几毫秒"看似通"——
+   验证连通性/netem **必须 ping transport（10.99.0.x）**，那才有数据面路由。
+2. **docker stop ≠ 节点下线**：见 §4 注释——netns 销毁连带删 veth 且 start 不重新接线；
+   `docker pause` 更糟（僵而不死，邻居要等 BGP hold 才发现）。模拟节点死机一律用容器内
+   `frrinit.sh stop`。
+3. **镜像自带 bgpd 和 vtysh 都是旧版，两个都要 cp**：只换 bgpd 的话，容器启动/restart 时
+   由**旧 vtysh** 负责把 frr.conf 灌进 daemon——它不认识新 MIDR 命令，`midr rep`/`midr role`
+   等整批灌失败（症状：`Configuration file[...] processing failure: N`，`show midr reps`
+   目录空空、GROUP_REP 位全无，但 BGP 会话正常、极具迷惑性）。本手册成文时实踩。
+   cp vtysh（`frr/vtysh/.libs/vtysh` → 容器 `/usr/bin/vtysh`）后需再 restart 一次重灌。
+4. **宿主重启后 veth 丢**（既有记忆）：排查任何 BGP 现象前先
+   `docker exec … ip -br addr` 确认 eth1+ 还在，否则先重 deploy。
+
+## 6. 实测记录（2026-07-21，bgpd @ ec554dd，本手册首跑三轮全 PASS）
+
+**基线**：12 容器全起；netem 实测 `ping 10.99.0.21` ≈25.2ms、`10.99.0.31` ≈45.2ms（分毫不差）；
+骨干 11 台互见；g1a 本地目录 3 条、次序=群 3、群 2、群 1、`rid -`。
+
+**轮 A（JOIN）**：t0=16:53 敲 bootstrap → t0+125s 终态 `Local group-id : 1`、`Members linked : 5`、
+5 条 Established。本轮忘开 debug 无过程日志（终态=群 1 已蕴含选中≠首条：选群 2/3 只会 CREATE 群 4）。
+
+**轮 B（CREATE）**：停 g1d/g1e → 骨干 expire 剩 9 台 → newnode restart+重敲：
+```
+09:09:22 MIDR CL: REP_PROBE_DONE → RECOMMEND 群 1 代表 10.99.0.11（rtt=210 us, loss=0.0000, bw=58197）
+09:10:22 MIDR CL: MEMBER_PROBE_DONE → 群 1 仅 3/5 条好链路（…），CREATE 新群 4
+09:10:22 MIDR I-7：CREATE 自建群 4，加入流程结束（回稳态）
+```
+终态 `Local group-id : 4` ✓（= 老拓扑当年"意外 CREATE 群 4"现象的受控复刻）。
+
+**轮 A′（JOIN 全程日志，恢复 g1d/g1e 后重跑）**：join 由种子自举抢跑发起（§4 说明），
+三个代表探测全部真名键、netem 阶梯清晰可见：
+```
+09:12:23 MIDR PM I-5: node=10.0.0.11/32 … st_rtt_us=175   （g1a，亚毫秒）
+09:12:23 MIDR PM I-5: node=10.0.0.21/32 … st_rtt_us=25284 （g2a，netem 25ms）
+09:12:23 MIDR PM I-5: node=10.0.0.31/32 … st_rtt_us=45314 （g3a，netem 45ms）
+09:13:15 MIDR CL: REP_PROBE_DONE → RECOMMEND 群 1 代表 10.99.0.11（rtt=215 us…）   ← 非目录首条(群3)
+09:13:15 MIDR PM I-1: start probing 10.0.0.12/32 -> 10.99.0.12  （成员段真名键，g1b–g1e 四条）
+09:14:15 MIDR CL: MEMBER_PROBE_DONE → JOIN 群 1（5 条好链路，达到 5 条阈值）
+09:14:15 MIDR I-7：JOIN 群 1 完成（经重收敛编排建连 5 个成员），加入流程结束（回稳态）
+```
+反证判据：全日志"冒充键探测"（`start probing 10.99.*`）**0 次**、dual-ctx 假失败 **0 次**。
+（日志时间戳为容器 UTC，宿主时间 +8h。）
