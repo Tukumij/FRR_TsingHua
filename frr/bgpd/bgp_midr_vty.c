@@ -284,7 +284,8 @@ DEFUN(midr_rep,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	midr_rep_dir_add(bgp, gid, rep_transport, asn);
+	midr_rep_dir_add(bgp, gid, rep_transport, asn,
+			 (struct in_addr){ .s_addr = INADDR_ANY });
 	vty_out(vty, "MIDR rep for group %u at %s AS %u added\n", gid,
 		argv[5]->arg, asn);
 	return CMD_SUCCESS;
@@ -618,10 +619,16 @@ DEFUN(show_midr_reps,
 	if (list_isempty(bgp->midr_info->rep_dir))
 		vty_out(vty, "  (none)\n");
 	else
-		for (ALL_LIST_ELEMENTS_RO(bgp->midr_info->rep_dir, node, r))
-			vty_out(vty, "  group %u -> %pI4 (AS %u)\n",
+		for (ALL_LIST_ELEMENTS_RO(bgp->midr_info->rep_dir, node, r)) {
+			char rid_buf[INET_ADDRSTRLEN] = "-";
+
+			if (r->rep_rid.s_addr != INADDR_ANY)
+				inet_ntop(AF_INET, &r->rep_rid, rid_buf,
+					  sizeof(rid_buf));
+			vty_out(vty, "  group %u -> %pI4 (AS %u, rid %s)\n",
 				r->group_id, &r->rep_transport,
-				(unsigned int)r->rep_asn);
+				(unsigned int)r->rep_asn, rid_buf);
+		}
 
 	return CMD_SUCCESS;
 }

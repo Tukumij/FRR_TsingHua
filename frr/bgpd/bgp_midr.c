@@ -1076,7 +1076,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
  * =========================================================================*/
 
 void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
-		      struct in_addr rep_transport, as_t rep_asn)
+		      struct in_addr rep_transport, as_t rep_asn,
+		      struct in_addr rep_rid)
 {
 	struct bgp_midr *mi;
 	struct listnode *node;
@@ -1086,11 +1087,14 @@ void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
 		return;
 	mi = bgp->midr_info;
 
-	/* Dedup on (group_id, rep_transport); refresh ASN if it already exists. */
+	/* Dedup on (group_id, rep_transport); refresh ASN if it already exists.
+	 * rid 只在非 0 时刷新——后到的无 rid 条目不得抹掉已知真名。 */
 	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, node, r))
 		if (r->group_id == group_id &&
 		    r->rep_transport.s_addr == rep_transport.s_addr) {
 			r->rep_asn = rep_asn;
+			if (rep_rid.s_addr != INADDR_ANY)
+				r->rep_rid = rep_rid;
 			return;
 		}
 
@@ -1098,6 +1102,7 @@ void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
 	r->group_id = group_id;
 	r->rep_transport = rep_transport;
 	r->rep_asn = rep_asn;
+	r->rep_rid = rep_rid;
 	listnode_add(mi->rep_dir, r);
 }
 
@@ -1247,6 +1252,32 @@ bool midr_node_group_id(struct bgp *bgp, const struct prefix *node_id,
 
 	*out = entry->group_id;
 	return true;
+}
+
+/*
+ * 按 transport 地址反查节点真名（router-id）。给 build_rep_list 应答时刻回填
+ * 手配条目的 rid 用（护栏②）：手配 `midr rep group ...` 命令里没有 rid 栏，
+ * 借节点表补——含 self（引导节点手配自己当代表是标准姿势，self 条目启动即有，
+ * 反查必中）。查不到返回 0，wire 上 0 = 未知，收方走旧占位路径。
+ */
+struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
+					 struct in_addr transport)
+{
+	struct in_addr zero = { .s_addr = INADDR_ANY };
+	struct midr_node_entry *entry;
+
+	if (!bgp || !bgp->midr_info)
+		return zero;
+
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+		if (!entry->has_transport_addr)
+			continue;
+		if (entry->node_id.family != AF_INET)
+			continue;
+		if (entry->transport_addr.s_addr == transport.s_addr)
+			return entry->node_id.u.prefix4;
+	}
+	return zero;
 }
 
 /* ===========================================================================
@@ -1583,16 +1614,25 @@ void midr_join_on_rep_list(struct bgp *bgp)
 		struct midr_node_entry key = {};
 		struct midr_node_entry *entry;
 
-		midr_prefix_from_in_addr(&locator, r->rep_transport);
-
 		/*
 		 * 群代表此时尚未有 BGP-LS 会话（bootstrap 只是 UDP 通道），
 		 * global_view 里还没有它的条目，而 midr_pm_add_target() 要求
-		 * 探测目标已存在于 global_view 才会启动探测。这里以 transport
-		 * addr 本身作为 node_id 灌一条占位条目（与 cl_find_link_by_ipv4
-		 * 按 transport addr 查链路的假设一致），否则探测请求会被静默
-		 * 丢弃，REP_PROBE_DONE 永远拿不到数据。
+		 * 探测目标已存在于 global_view 才会启动探测，故先灌一条条目。
+		 * 键的取法（dual-ctx 根治，协议 v2 起目录条目带真名）：
+		 *   - rep_rid 非 0 → 以真名（router-id）为键。稍后该代表的
+		 *     Node NLRI / MEMBER_LIST 正式条目同键命中同一条，一台机器
+		 *     不再占两条表项、两个探测 ctx 抢同一地址的回复；
+		 *   - rep_rid 为 0（旧引导节点 / 应答方反查不到）→ 沿用旧法：拿
+		 *     transport addr 冒充 node_id 建占位条目（CL 侧兼容双查会按
+		 *     transport 回落命中，行为与 v1 相同）。
+		 * 守卫：rid 是自己时不按真名建（会撞 self 条目），走旧路。
 		 */
+		if (r->rep_rid.s_addr != INADDR_ANY &&
+		    !IPV4_ADDR_SAME(&r->rep_rid, &bgp->router_id))
+			midr_prefix_from_in_addr(&locator, r->rep_rid);
+		else
+			midr_prefix_from_in_addr(&locator, r->rep_transport);
+
 		key.node_id = locator;
 		entry = midr_node_hash_find(&mi->global_view->nodes, &key);
 		if (!entry) {

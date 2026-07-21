@@ -39,7 +39,7 @@ struct stream;
 
 #define MIDR_CTRL_UDP_PORT    5859 /* control channel only (distinct from PM) */
 #define MIDR_CTRL_TCP_PORT    MIDR_CTRL_UDP_PORT /* 列表交换 TCP，与 UDP 同号并存 */
-#define MIDR_CTRL_MSG_VERSION 1
+#define MIDR_CTRL_MSG_VERSION 2 /* v2: REP_LIST_RESP 条目加 rep_rid 栏 (12B→16B) */
 
 enum midr_ctrl_msg_type {
 	MIDR_CTRL_PEER_REQUEST = 1,	  /* "please peer back with me" */
@@ -79,11 +79,14 @@ struct midr_ctrl_list_hdr {
 	uint16_t count; /* number of items that follow (network order) */
 };
 
-/* REP_LIST_RESP item, 12 bytes, network byte order. */
+/* REP_LIST_RESP item, 16 bytes, network byte order.
+ * rep_rid = 代表的 router-id（真名）；0 = 应答方不知道（收方退回
+ * "拿 transport 冒充 node_id"的旧占位路径，向后兼容）。 */
 struct midr_ctrl_rep_item {
 	uint32_t group_id;
 	struct in_addr rep_transport;
 	uint32_t rep_asn;
+	struct in_addr rep_rid;
 };
 
 /* MEMBER_LIST_RESP item, 16 bytes, network byte order. */

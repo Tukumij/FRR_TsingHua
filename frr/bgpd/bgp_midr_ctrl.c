@@ -400,6 +400,13 @@ static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 		item.group_id = htonl(r->group_id);
 		item.rep_transport = r->rep_transport;
 		item.rep_asn = htonl((uint32_t)r->rep_asn);
+		/* v2 真名栏: 学来的条目自带 rid; 手配条目 (rid=0) 在应答时刻按
+		 * transport 反查节点表回填, 仍查不到就发 0 (收方走旧占位路径,
+		 * 行为与 v1 相同)。反查是每次应答现查现填, 视图收敛后自愈。 */
+		item.rep_rid = r->rep_rid.s_addr != INADDR_ANY
+				       ? r->rep_rid
+				       : midr_nds_rid_by_transport(
+						 bgp, r->rep_transport);
 		stream_put(s, &item, sizeof(item));
 		count++;
 		n_dir++;
@@ -421,6 +428,7 @@ static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 		item.group_id = htonl(ne->group_id);
 		item.rep_transport = ne->transport_addr;
 		item.rep_asn = htonl((uint32_t)ne->asn);
+		item.rep_rid = ne->node_id.u.prefix4; /* 节点表按真名为键, rid 现成 */
 		stream_put(s, &item, sizeof(item));
 		count++;
 		n_derived++;
@@ -538,7 +546,8 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 	for (i = 0; i < count; i++)
 		midr_rep_dir_add(bgp, ntohl(items[i].group_id),
 				 items[i].rep_transport,
-				 (as_t)ntohl(items[i].rep_asn));
+				 (as_t)ntohl(items[i].rep_asn),
+				 items[i].rep_rid);
 
 	midr_ctrl_drop_pending(mi, MIDR_CTRL_REP_LIST_REQ);
 	MIDR_FLOW_LOG("midr_ctrl: REP_LIST_RESP with %u reps — starting join", count);

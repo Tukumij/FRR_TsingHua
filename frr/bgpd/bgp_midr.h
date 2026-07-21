@@ -164,6 +164,8 @@ struct midr_rep_entry {
 	uint32_t group_id;
 	struct in_addr rep_transport; /* rep's reachable address (UDP + peering) */
 	as_t rep_asn;
+	struct in_addr rep_rid; /* rep's router-id (真名)；0 = 未知（探测退回
+				 * 占位路径，wire 上对应 v2 rep_rid 栏） */
 };
 
 /*
@@ -446,9 +448,16 @@ extern void midr_group_members(struct bgp *bgp, uint32_t group_id,
  */
 extern void midr_rep_candidates(struct bgp *bgp, struct list *out);
 
-/* Group-representative directory (bootstrap config + learned). */
+/* Group-representative directory (bootstrap config + learned).
+ * rep_rid: 代表的 router-id；手配来源无从得知时传 0（wire 亦以 0 表未知）。 */
 extern void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
-			     struct in_addr rep_transport, as_t rep_asn);
+			     struct in_addr rep_transport, as_t rep_asn,
+			     struct in_addr rep_rid);
+
+/* 按 transport 地址在节点表反查 router-id（真名）；查不到返回 0。
+ * build_rep_list 应答时刻给手配条目回填 rid 用（护栏②，批注 55）。 */
+extern struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
+						struct in_addr transport);
 extern bool midr_rep_dir_del(struct bgp *bgp, uint32_t group_id,
 			     struct in_addr rep_transport);
 extern void midr_rep_dir_clear(struct bgp *bgp);
