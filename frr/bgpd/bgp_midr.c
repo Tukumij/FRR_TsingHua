@@ -1280,6 +1280,36 @@ struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
 	return zero;
 }
 
+/*
+ * ⑦ `no midr neighbor` 清账入口：按地址（会话对端 = 某节点 locator）反查节点表
+ * 条目，查到则走 midr_nds_detach_node 全套（I-2 停探 + 双键删 link + 清
+ * is_adjacent + 拆会话），返回 true；查不到返回 false（调用方退化为只拆会话）。
+ *
+ * 按 locator 比对而非仅 transport：节点无 transport 时 locator 回落 router-id，
+ * 两种键都能命中。detach 内部保持 static——只经此 wrapper 对 VTY 暴露一个动作，
+ * 不把停探/清账的原语散出去。
+ */
+bool midr_nds_detach_by_locator(struct bgp *bgp, struct in_addr addr)
+{
+	struct midr_node_entry *entry;
+
+	if (!bgp || !bgp->midr_info)
+		return false;
+
+	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+		struct prefix loc;
+
+		midr_node_get_locator(entry, &loc);
+		if (loc.family == AF_INET &&
+		    loc.u.prefix4.s_addr == addr.s_addr) {
+			midr_nds_detach_node(bgp, entry,
+					     MIDR_STOP_GRACEFUL_SHUTDOWN, true);
+			return true;
+		}
+	}
+	return false;
+}
+
 /* ===========================================================================
  * New-node join (bootstrap) — hierarchical discovery
  *

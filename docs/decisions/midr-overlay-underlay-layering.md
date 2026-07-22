@@ -116,25 +116,80 @@ owner 与层两个信息都在名字里，与队友的 `midr_pm_`/`midr_cl_` 归
 DEFUN 命令函数除外（跟 FRR `xxx_cmd` 惯例）；旧函数不批量改名，大改到时顺手迁。
 本决策的 helper `midr_nds_ctrl_setup_overlay_peer` 是首个照此命名的函数。
 
-## 6. 已定未做（⑦ 删除守卫三件套，推下一轮）
+## 6. ⑦ 会话归属守卫一揽子（✅ 已实施 07-22，原"删除守卫三件套"升级）
 
-1. **`no midr neighbor` 守卫**：`peer_delete` 前查 `peer->afc[AFI_IP][SAFI_UNICAST]`，
-   带 IPv4（=喂转发面）拒删并提示走原生 `no neighbor`。判据用**地址族签名**：
-   ⑥ 落地后「MIDR 会话=无 IPv4」成不变量。`PEER_FLAG_CONFIG_NODE` 不可用——
-   `peer_remote_as` 对谁都置它（bgp_midr_ctrl.c `midr_try_disconnect` 注释记载了
-   这段历史）。未选"MIDR 自建地址登记表"：多一份须时刻同步的状态，签名法零状态。
-2. **`midr_try_disconnect` 同款守卫**：现靠键空间隔离（静态邻居=链路地址键、
-   查表用 locator 键）——lab 配置下成立，但运维静态配 loopback 键邻居（合法且
-   常见）时会被 locator 命中误删。
-3. **`no midr neighbor` 升级清账级**：按地址反查节点表条目，查到走
-   `midr_nds_detach_node` 全套（停探+删 link+清 is_adjacent+拆会话），查不到退化为
-   只拆会话。局限如实记：同群邻接下自动机制会重建关系——升级价值是"拆得干净"
-   不是"永久解除"，永久解除的正道是换组/下线。
+> 07-22 重评发现原"删除守卫三件套"诊断不全：把问题定性为"删除缺守卫"，只守两处
+> 删除路径。实为**全链路缺"这条会话是谁的"判断**，共 **4 个洞**，更危险的两个在
+> **建连侧**。方案升级为"会话归属守卫一揽子"。完整评审（15 版、63 条批注答疑）见
+> `/home/tukumi/SYN/nd-pm-cl-merge-handoff/PLAN-⑦会话归属守卫一揽子.md`。
+
+**总原则：运维优先。** 自动系统（MIDR）对运维会话只能"拒绝 + 告警"，绝不改删；
+运维可用原生命令覆盖/删除 MIDR 的任何东西。四处守卫皆"自动侧让路"。
+
+**4 个洞**（后两个原方案未提）：
+1. `no midr neighbor` 对任何地址无条件 `peer_delete` → 敲到 underlay 会话照删。
+2. `midr_try_disconnect` 按 locator 反查删会话 → 运维配 loopback 键静态邻居被误删。
+3. `midr neighbor` 撞已有 underlay peer → `peer_remote_as` 复用+静默改 AS，随后整形把
+   活的 underlay 会话就地改造成 overlay（撤 IPv4、multihop），路由没了会话还在（最危险）。
+4. `midr_ctrl_connect` **两道**去重都不查 LS：第一道按 transport 查、第二道按 router-id
+   查（`midr_node_established_peer` 只验 Established+rid，注释"已激活 BGP-LS"是假设）——
+   运维会话没开 LS 时邻接静默坏。
+
+**统一判据 `midr_nds_peer_is_overlay()`（bgp_midr_ctrl.c，四处共用）**：双条件 =
+**标记（出身）∧ 签名（长相）**。
+- 标记：`PEER_FLAG_MIDR_OVERLAY`（bgpd.h bit 37），只由整形 helper
+  `midr_nds_ctrl_setup_overlay_peer` 设置（自动/手动建连唯一必经点）；
+- 签名：除 BGP-LS 外无激活地址族（`FOREACH_AFI_SAFI` 遍历 `afc`）。
+- **弃登记表**（评审第 2 轮曾选，后弃）：须时刻同步、易漏销。**弃 `is_adjacent` 当标记**：
+  它是节点级"关系"、守卫要会话级"出身"，借用运维会话时二者分叉；且拆连先清它再拆
+  会话、轮到守卫时恒 false；它还是 PM/CL 输入。**标记随 peer 生灭、`peer_delete` 自动消、
+  无需清理**，`peer_xfer_config`（bgpd.c:1861）整体拷 flags 不丢标记。
+
+**六步落地**（改动 6 文件：bgpd.h + bgp_midr.{c,h} + bgp_midr_ctrl.{c,h} + bgp_midr_vty.c）：
+- S1 判据 helper + 标记位；
+- S2 `no_midr_neighbor` 守卫（运维的拒删、提示走原生 `no neighbor`）；
+- S3 `midr_neighbor` 撞车守卫（**拦在 `peer_remote_as` 前**：已存在运维的拒绝、已存在
+  MIDR 的幂等重整形、不存在走原流程；补 `!midr_info` 检查；帮助文案标明逃生舱定位）；
+- S4 `midr_try_disconnect` 守卫（运维的不删 + MIDR_LOG）；
+- S5 两道去重（第一道按归属分类：MIDR 复用/运维开 LS 借用/运维没 LS 告警，都不动运维
+  会话；第二道收紧为"Established ∧ 已激活 LS"才算已可达，否则另建——**改调用点、不动
+  `midr_node_established_peer`**，PM 探测闸门与 E-1 origination 还在用它）；
+- S6 `no_midr_neighbor` 升级清账（wrapper `midr_nds_detach_by_locator` 反查节点表走
+  `midr_nds_detach_node` 全套，查不到退化只拆会话；detach 保持 static）。
+
+**开放问题（本轮不做，留下轮/与队友对）**：Q1 洞#4 坏邻接是否连 `is_adjacent` 一起处置
+（牵动 CL 输入，本轮只告警）；Q4 同群拆会话语义 + "LS 通道可用性纳入 CL 输入"（与 LEAVE
+分支 stub 同域，PM 探测走 UDP 故 CL 光看指标发现不了 LS 坏）；Q5 `midr neighbor`/`no midr
+neighbor` 改名 `midr session`（"neighbor"误导已实证）。Q3 locator 漂移泄漏记档不修。
+
+**验证（12 节点 clab，旧败新过，07-22 实测全 PASS）**：
+
+| 实验 | 旧败（旧 bgpd 实测） | 新过（新 bgpd 实测） |
+|---|---|---|
+| E3 删除守卫 | `no midr neighbor 10.1.1.1` 删掉运维会话（summary 计数 2→0） | 拒删（"运维配置的会话…"），计数仍 2 |
+| E3b 纯 LS 无标记 | （修复前）纯 LS 静态邻居被误删——**根因暴露** | 拒删（无 MIDR 标记） |
+| E5 try_disconnect | 停 g2a → g1c loopback 键静态邻居 10.99.0.21 被误删 | 保住 + 日志"locator 命中运维会话，拒拆" |
+| E6 撞车整形 | `midr neighbor 10.1.1.1` 接管 → IPv4 撤、会话 Idle | 拒接管，会话 Established 不动、IPv4 在（错误 ASN 亦拒，验拦截点在 peer_remote_as 前） |
+| E7 幂等 | — | 重复敲"已存在"、uptime 连续不 reset |
+| E9 第二道去重 | （旧不查 LS）g1d↔g1e 无 LS 通道静默坏 | g1c 有 LS→复用、g1e 无 LS→另建 transport（双路径日志） |
+| 回归轮 A | — | JOIN 群 1（RECOMMEND≠目录首条、5 好链路），group-id=1、5 会话 |
+| 回归轮 B | — | 群 1 仅 3/5 → CREATE 群 4，group-id=4 |
+
+**⚠ 根因踩坑（07-22，E3b 实抓）——peer->flags 与 af_flags 双 flag 块撞位**：
+`PEER_FLAG_MIDR_OVERLAY` 初版误定义在 bgpd.h 的 **af_flags 块** bit 37（`af_flags[][]` 声明后
+那批 SEND_COMMUNITY/BGP_LS_* 是 per-地址族 flag），却在 **`peer->flags`**（会话级字段）上
+set/check——而 `peer->flags` 块的 bit 37 = `PEER_FLAG_CAPABILITY_FQDN`（FQDN 能力，
+peer_create 时**默认置 1**）。于是标记条件恒真、判据退化成只看签名，任何纯 LS 会话（含
+运维的）都被误判为 MIDR 自己的。**修复**：把定义挪进 `peer->flags` 块的真空闲位（bit 51，
+LS_REMOTE_LINK_ID 之后）。**教训**：bgpd.h 里 PEER_FLAG_ 有两套独立位空间（`peer->flags`
+1790 起 / `peer->af_flags` 1897 起），新增会话级 flag 必须放 `peer->flags` 块并核对该块空位，
+别看 af_flags 块的空位。PM/CL 不用 `peer->flags`/任何 PEER_FLAG_（已核），此改零外部影响。
 
 ## 7. 已知语义边界（记录在案，无行动项）
 
-- ⑦ 守卫的放行边缘：运维手配"只激活 link-state 的静态邻居"会被放行删除——
-  不喂转发面、删了无环路风险，但严格说仍是运维配置；
+- ⑦ 守卫的放行边缘（07-22 已由标记位消除）：运维手配"只激活 link-state 的静态
+  邻居"签名虽像自己人，但无 `PEER_FLAG_MIDR_OVERLAY` 标记 → 双条件判为运维的、拒删。
+  纯签名方案会误删它，标记位补上了这道；
 - `midr neighbor` / `no midr neighbor` 这对命令都**只操作会话（车），不碰节点表
   逻辑账**（is_adjacent/探测/link）。逻辑账从来由自动机制记；正面命令只能造车
   还有硬原因——节点表里不存在的节点，账没地方挂，先建会话让 BGP-LS 流通、节点

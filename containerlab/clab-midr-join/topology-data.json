@@ -6,7 +6,7 @@
       "prefix": "clab",
       "mgmt": {
         "network": "clab",
-        "bridge": "br-6bb548b02f24",
+        "bridge": "br-bec75491cb42",
         "ipv4-subnet": "172.20.20.0/24",
         "ipv4-gw": "172.20.20.1",
         "ipv6-subnet": "3fff:172:20:20::/64",
@@ -28,13 +28,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.9",
+      "mgmt-ipv4-address": "172.20.20.5",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::9",
+      "mgmt-ipv6-address": "3fff:172:20:20::5",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1a",
@@ -59,13 +59,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.11",
+      "mgmt-ipv4-address": "172.20.20.6",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::b",
+      "mgmt-ipv6-address": "3fff:172:20:20::6",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1b",
@@ -90,13 +90,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.4",
+      "mgmt-ipv4-address": "172.20.20.7",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::4",
+      "mgmt-ipv6-address": "3fff:172:20:20::7",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1c",
@@ -121,13 +121,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.13",
+      "mgmt-ipv4-address": "172.20.20.9",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::d",
+      "mgmt-ipv6-address": "3fff:172:20:20::9",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1d",
@@ -152,13 +152,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.7",
+      "mgmt-ipv4-address": "172.20.20.12",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::7",
+      "mgmt-ipv6-address": "3fff:172:20:20::c",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g1e",
@@ -183,13 +183,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.6",
+      "mgmt-ipv4-address": "172.20.20.13",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::6",
+      "mgmt-ipv6-address": "3fff:172:20:20::d",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2a",
@@ -220,7 +220,7 @@
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2b",
@@ -245,13 +245,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.12",
+      "mgmt-ipv4-address": "172.20.20.4",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::c",
+      "mgmt-ipv6-address": "3fff:172:20:20::4",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g2c",
@@ -276,13 +276,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.3",
+      "mgmt-ipv4-address": "172.20.20.11",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::3",
+      "mgmt-ipv6-address": "3fff:172:20:20::b",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3a",
@@ -307,13 +307,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.5",
+      "mgmt-ipv4-address": "172.20.20.10",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::5",
+      "mgmt-ipv6-address": "3fff:172:20:20::a",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3b",
@@ -338,13 +338,13 @@
       "image": "frr-ubuntu20:latest",
       "mgmt-net": "",
       "mgmt-intf": "",
-      "mgmt-ipv4-address": "172.20.20.10",
+      "mgmt-ipv4-address": "172.20.20.3",
       "mgmt-ipv4-prefix-length": 24,
-      "mgmt-ipv6-address": "3fff:172:20:20::a",
+      "mgmt-ipv6-address": "3fff:172:20:20::3",
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/g3c",
@@ -375,7 +375,7 @@
       "mgmt-ipv6-prefix-length": 64,
       "mac-address": "",
       "labels": {
-        "clab-mgmt-net-bridge": "br-6bb548b02f24",
+        "clab-mgmt-net-bridge": "br-bec75491cb42",
         "clab-node-group": "",
         "clab-node-kind": "linux",
         "clab-node-lab-dir": "/home/scripts/TsingHua/containerlab/clab-midr-join/newnode",
@@ -396,13 +396,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth1",
-          "mac": "aa:c1:ab:ba:9a:b7",
+          "mac": "aa:c1:ab:34:87:63",
           "peer": "z"
         },
         "z": {
           "node": "g2a",
           "interface": "eth1",
-          "mac": "aa:c1:ab:57:ed:3c",
+          "mac": "aa:c1:ab:ca:f3:d7",
           "peer": "a"
         }
       }
@@ -412,13 +412,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth2",
-          "mac": "aa:c1:ab:05:0d:1f",
+          "mac": "aa:c1:ab:f9:74:f7",
           "peer": "z"
         },
         "z": {
           "node": "g3a",
           "interface": "eth1",
-          "mac": "aa:c1:ab:fa:62:94",
+          "mac": "aa:c1:ab:fa:fe:8e",
           "peer": "a"
         }
       }
@@ -428,13 +428,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth3",
-          "mac": "aa:c1:ab:54:d1:2a",
+          "mac": "aa:c1:ab:9b:7a:b8",
           "peer": "z"
         },
         "z": {
           "node": "g1b",
           "interface": "eth1",
-          "mac": "aa:c1:ab:58:78:2b",
+          "mac": "aa:c1:ab:f8:dc:b1",
           "peer": "a"
         }
       }
@@ -444,13 +444,13 @@
         "a": {
           "node": "g1a",
           "interface": "eth4",
-          "mac": "aa:c1:ab:ed:bd:80",
+          "mac": "aa:c1:ab:ca:d7:a2",
           "peer": "z"
         },
         "z": {
           "node": "newnode",
           "interface": "eth1",
-          "mac": "aa:c1:ab:f3:64:7b",
+          "mac": "aa:c1:ab:45:d3:72",
           "peer": "a"
         }
       }
@@ -460,13 +460,13 @@
         "a": {
           "node": "g1b",
           "interface": "eth2",
-          "mac": "aa:c1:ab:a1:39:01",
+          "mac": "aa:c1:ab:16:9c:de",
           "peer": "z"
         },
         "z": {
           "node": "g1c",
           "interface": "eth1",
-          "mac": "aa:c1:ab:d5:42:0a",
+          "mac": "aa:c1:ab:13:ee:07",
           "peer": "a"
         }
       }
@@ -476,13 +476,13 @@
         "a": {
           "node": "g2a",
           "interface": "eth2",
-          "mac": "aa:c1:ab:60:43:14",
+          "mac": "aa:c1:ab:ab:aa:e9",
           "peer": "z"
         },
         "z": {
           "node": "g2b",
           "interface": "eth1",
-          "mac": "aa:c1:ab:73:d6:b6",
+          "mac": "aa:c1:ab:62:c4:32",
           "peer": "a"
         }
       }
@@ -492,13 +492,13 @@
         "a": {
           "node": "g2b",
           "interface": "eth2",
-          "mac": "aa:c1:ab:9e:99:d5",
+          "mac": "aa:c1:ab:3e:33:e6",
           "peer": "z"
         },
         "z": {
           "node": "g2c",
           "interface": "eth1",
-          "mac": "aa:c1:ab:6b:1d:9e",
+          "mac": "aa:c1:ab:87:87:ef",
           "peer": "a"
         }
       }
@@ -508,13 +508,13 @@
         "a": {
           "node": "g3a",
           "interface": "eth2",
-          "mac": "aa:c1:ab:88:6d:86",
+          "mac": "aa:c1:ab:06:c7:59",
           "peer": "z"
         },
         "z": {
           "node": "g3b",
           "interface": "eth1",
-          "mac": "aa:c1:ab:d5:df:20",
+          "mac": "aa:c1:ab:d0:8b:1a",
           "peer": "a"
         }
       }
@@ -524,13 +524,13 @@
         "a": {
           "node": "g3b",
           "interface": "eth2",
-          "mac": "aa:c1:ab:b2:d5:cc",
+          "mac": "aa:c1:ab:cc:de:13",
           "peer": "z"
         },
         "z": {
           "node": "g3c",
           "interface": "eth1",
-          "mac": "aa:c1:ab:32:cb:48",
+          "mac": "aa:c1:ab:ec:9f:65",
           "peer": "a"
         }
       }
@@ -540,13 +540,13 @@
         "a": {
           "node": "g1c",
           "interface": "eth2",
-          "mac": "aa:c1:ab:0f:c9:92",
+          "mac": "aa:c1:ab:d0:7f:22",
           "peer": "z"
         },
         "z": {
           "node": "g1d",
           "interface": "eth1",
-          "mac": "aa:c1:ab:73:15:24",
+          "mac": "aa:c1:ab:7f:a4:5a",
           "peer": "a"
         }
       }
@@ -556,13 +556,13 @@
         "a": {
           "node": "g1d",
           "interface": "eth2",
-          "mac": "aa:c1:ab:9c:f9:c5",
+          "mac": "aa:c1:ab:ed:87:66",
           "peer": "z"
         },
         "z": {
           "node": "g1e",
           "interface": "eth1",
-          "mac": "aa:c1:ab:7f:e0:d1",
+          "mac": "aa:c1:ab:52:7c:69",
           "peer": "a"
         }
       }

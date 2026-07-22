@@ -915,6 +915,14 @@ void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
 {
 	struct bgp_midr *mi = bgp->midr_info;
 
+	/*
+	 * Stamp ownership FIRST: this is the single point both the auto-connect
+	 * path and the `midr neighbor` command pass through, so the flag
+	 * uniquely marks peers MIDR created.  The session-ownership guards
+	 * (midr_nds_peer_is_overlay) read it to avoid touching operator sessions.
+	 */
+	SET_FLAG(peer->flags, PEER_FLAG_MIDR_OVERLAY);
+
 	peer_ebgp_multihop_set(peer, MAXTTL);
 	if (mi && mi->transport_addr_set) {
 		union sockunion local_su;
@@ -924,6 +932,42 @@ void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
 	}
 	peer_activate(peer, AFI_BGP_LS, SAFI_BGP_LS);
 	peer_deactivate(peer, AFI_IP, SAFI_UNICAST);
+}
+
+/*
+ * 会话归属判据（⑦，四处守卫共用）：这条 peer 是不是 MIDR 自己建的 overlay 会话？
+ *
+ * 双条件——两条都过才算自己人：
+ *   1. 出身：带 PEER_FLAG_MIDR_OVERLAY 标记（只有上面的整形 helper 会设，
+ *      运维经 peer_remote_as 建的会话没有它）；
+ *   2. 长相（签名）：除 BGP-LS 外未激活任何地址族。⑥ 之后 MIDR 会话 = 只载
+ *      BGP-LS 是不变量；若运维事后手动给它开了 IPv4 等转发面地址族，签名不过、
+ *      保守当外人（宁可拒删也不误碰喂转发面的会话）。
+ *
+ * 判错方向刻意保守：把自己人误判成运维的 → 至多拒删（有原生 no neighbor 兜底）；
+ * 反过来误删运维会话不可接受（会砸转发面）。
+ */
+bool midr_nds_peer_is_overlay(struct peer *peer)
+{
+	afi_t afi;
+	safi_t safi;
+
+	if (!peer)
+		return false;
+
+	/* 出身。 */
+	if (!CHECK_FLAG(peer->flags, PEER_FLAG_MIDR_OVERLAY))
+		return false;
+
+	/* 长相：任何非 BGP-LS 的已激活地址族都说明它在喂转发面，判外人。 */
+	FOREACH_AFI_SAFI (afi, safi) {
+		if (afi == AFI_BGP_LS && safi == SAFI_BGP_LS)
+			continue;
+		if (peer->afc[afi][safi])
+			return false;
+	}
+
+	return true;
 }
 
 void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
@@ -946,24 +990,52 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
 	prefix2sockunion(&locator, &su);
 
 	/*
-	 * Dedup: a session toward this locator already exists.  This both
-	 * avoids duplicating a peer and terminates the A<->B notify handshake
-	 * — the side that receives the echoed PEER_REQUEST finds the peer it
-	 * already created here and stops, so it sends no further notify.
+	 * S5 第一道去重（⑦）：transport 地址上已有会话。地址被占 = 无法另建（BGP
+	 * 一地址一会话），只能复用或告警——终止 A<->B notify 握手也靠这条 return
+	 * （收到回响 PEER_REQUEST 的一端在此发现已建的 peer 便停发）。按归属分类：
+	 *   - MIDR 自己的：正常复用（重复 connect 很常见）；
+	 *   - 运维的、已激活 LS：借它当 LS 通道，可用，记 log；
+	 *   - 运维的、未激活 LS：拓扑无通道可走、邻接实际不可用，warn 出来——但绝不
+	 *     整形运维会话（那是洞 #3、违反运维优先）。
 	 */
-	if (peer_lookup(bgp, &su))
-		return;
+	{
+		struct peer *occupant = peer_lookup(bgp, &su);
+
+		if (occupant) {
+			if (midr_nds_peer_is_overlay(occupant)) {
+				/* MIDR 自己的会话，正常复用（沉默）。 */
+			} else if (occupant->afc[AFI_BGP_LS][SAFI_BGP_LS]) {
+				MIDR_LOG("midr_ctrl: %pFX transport 地址由已激活 LS 的运维会话占用，借用其为 LS 通道",
+					 &entry->node_id);
+			} else {
+				zlog_warn("midr_ctrl: %pFX 的 transport 地址被一条未激活 link-state 的运维会话占用，LS 邻接不可用；请在原生配置为该邻居激活 link-state",
+					  &entry->node_id);
+			}
+			return;
+		}
+	}
 
 	/*
-	 * 第二道去重：已存在任意一条到该节点（按对端 router-id 匹配）的 Established
-	 * 会话——典型是直连节点配置里手写的静态链路会话——就复用它（已激活 BGP-LS），
-	 * 不再叠一条多跳 transport 会话。上面的 peer_lookup 按地址查 connectionhash，
-	 * 漏掉以链路地址注册的静态会话，故这里按 router-id 补一道。
+	 * S5 第二道去重（⑦）：按对端 router-id 找一条现成 Established 会话——典型是
+	 * 直连节点的静态链路会话（键 = 链路地址，第一道按 transport 查不到它）。
+	 * 收紧：必须【已激活 BGP-LS】才算"已可达、可复用"；只 Established 不够——
+	 * 未激活 LS 的会话传不了拓扑、邻接实为坏（原注释"已激活 BGP-LS"是没查证的
+	 * 假设）。此时 transport 地址空闲（第一道已放行），照常另建自己的多跳会话。
+	 * 只在调用点加 LS 判定、不动 midr_node_established_peer 本身——PM 探测闸门
+	 * 与 E-1 origination 还在用它，对"会话"的语义要求不同（Established 即可）。
 	 */
-	if (midr_node_established_peer(bgp, &entry->node_id)) {
-		MIDR_LOG("midr_ctrl: %pFX already reachable via existing session (router-id match) — skip duplicate transport peering",
-			 &entry->node_id);
-		return;
+	{
+		struct peer *reachable =
+			midr_node_established_peer(bgp, &entry->node_id);
+
+		if (reachable && reachable->afc[AFI_BGP_LS][SAFI_BGP_LS]) {
+			MIDR_LOG("midr_ctrl: %pFX already reachable via existing LS session (router-id match) — skip duplicate transport peering",
+				 &entry->node_id);
+			return;
+		}
+		if (reachable)
+			MIDR_LOG("midr_ctrl: %pFX 有现成会话但未激活 LS，另建 transport overlay 会话以承载拓扑",
+				 &entry->node_id);
 	}
 
 	ret = peer_remote_as(bgp, &su, NULL, &asn, AS_EXTERNAL, NULL);
@@ -1005,13 +1077,18 @@ static void midr_try_disconnect(struct bgp *bgp,
 		return;
 
 	/*
-	 * Tear down the session unconditionally.  The old PEER_FLAG_CONFIG_NODE
-	 * guard could not distinguish MIDR-created peers from operator-config
-	 * ones (peer_remote_as sets that flag on both), so it never deleted
-	 * anything.  Statically configured neighbors generally key by a link
-	 * address, not the node locator, so peer_lookup() above won't match
-	 * them; if you need static neighbors back, redeploy the config.
+	 * S4 归属守卫（⑦）：只拆 MIDR 自建的 overlay 会话。键空间隔离（静态邻居按
+	 * 链路地址注册、这里按 locator 查）在 lab 下成立，但运维用 loopback（= 本
+	 * 节点 locator 键）配静态邻居是 iBGP 标准实践、完全合法，此时 peer_lookup
+	 * 会命中它——无守卫则误删运维会话、砸转发面。判据 = 标记 ∧ 只载 BGP-LS。
+	 * 旧 PEER_FLAG_CONFIG_NODE 守卫不可用：peer_remote_as 对谁都置它、区分不了。
 	 */
+	if (!midr_nds_peer_is_overlay(peer)) {
+		MIDR_LOG("midr_ctrl: %pFX locator 命中运维会话，拒拆（保护 underlay）",
+			 &entry->node_id);
+		return;
+	}
+
 	MIDR_LOG("midr_ctrl: removing peer %pFX (node gone)", &entry->node_id);
 	peer_delete(peer);
 }

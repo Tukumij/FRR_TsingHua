@@ -98,7 +98,7 @@ DEFUN(midr_neighbor,
       midr_neighbor_cmd,
       "midr neighbor A.B.C.D remote-as (1-4294967295)",
       "MIDR configuration\n"
-      "Add a MIDR neighbor\n"
+      "Manually build a MIDR overlay session (escape hatch/debug; normal join uses midr group-id / midr bootstrap)\n"
       "Neighbor IP address\n"
       "Remote AS\n"
       "AS number\n")
@@ -106,10 +106,43 @@ DEFUN(midr_neighbor,
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	union sockunion su;
 	as_t asn = (as_t)atol(argv[4]->arg);
+	struct peer *peer;
 	int ret;
+
+	if (!bgp->midr_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
 
 	if (str2sockunion(argv[2]->arg, &su) < 0) {
 		vty_out(vty, "%% Invalid IP address: %s\n", argv[2]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	/*
+	 * S3 撞车守卫：必须拦在 peer_remote_as 之前——它对已存在 peer 会直接复用，
+	 * ASN 不同还静默改 AS（bgpd.c peer_as_change），随后整形把活的 underlay
+	 * 会话就地改造成 overlay（撤 IPv4、multihop），砸掉转发面（洞 #3）。
+	 */
+	peer = peer_lookup(bgp, &su);
+	if (peer) {
+		if (midr_nds_peer_is_overlay(peer)) {
+			/* 已是 MIDR 自建会话：幂等重整形（同值短路、不 reset），不改 AS。 */
+			midr_nds_ctrl_setup_overlay_peer(bgp, peer);
+			vty_out(vty,
+				"MIDR neighbor %s 已存在（MIDR overlay 会话），已确保形态一致\n",
+				argv[2]->arg);
+			return CMD_SUCCESS;
+		}
+		/* 运维会话占用该地址：拒绝接管（运维优先，绝不动它）。 */
+		if (peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
+			vty_out(vty,
+				"%% %s 已有运维会话且已激活 link-state，可直接承载 MIDR 拓扑，无需另建\n",
+				argv[2]->arg);
+		else
+			vty_out(vty,
+				"%% %s 已被运维会话占用；拒绝接管（避免砸转发面）。请在原生配置为该邻居激活 link-state 复用现有会话，或改用该节点其它地址\n",
+				argv[2]->arg);
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
@@ -123,7 +156,7 @@ DEFUN(midr_neighbor,
 	/* 与自动建连（midr_ctrl_connect）共用同一整形：multihop + update-source
 	 * + 只载 BGP-LS（撤 FRR 自动附送的 IPv4 单播——overlay 不得向 underlay
 	 * 注入转发路由）。定义与理由见 midr_nds_ctrl_setup_overlay_peer。 */
-	struct peer *peer = peer_lookup(bgp, &su);
+	peer = peer_lookup(bgp, &su);
 	if (peer)
 		midr_nds_ctrl_setup_overlay_peer(bgp, peer);
 
@@ -158,7 +191,24 @@ DEFUN(no_midr_neighbor,
 		return CMD_WARNING;
 	}
 
-	peer_delete(peer);
+	/*
+	 * S2 归属守卫：只拆 MIDR 自建的 overlay 会话，绝不误删运维 underlay 会话
+	 * （删了会砸转发面）。判据 = 标记 ∧ 只载 BGP-LS 签名。
+	 */
+	if (!midr_nds_peer_is_overlay(peer)) {
+		vty_out(vty,
+			"%% %s 是运维配置的会话（非 MIDR overlay），拒绝删除；如确需删除请用原生命令 no neighbor %s\n",
+			argv[3]->arg, argv[3]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	/*
+	 * S6 清账：按地址反查节点表条目，查到走 detach 全套（停探 + 删 link +
+	 * 清 is_adjacent + 拆会话）；查不到（该地址不对应已知节点）退化为只拆会话。
+	 */
+	if (!midr_nds_detach_by_locator(bgp, su.sin.sin_addr))
+		peer_delete(peer);
+
 	vty_out(vty, "MIDR neighbor %s removed\n", argv[3]->arg);
 	return CMD_SUCCESS;
 }

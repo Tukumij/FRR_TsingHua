@@ -458,6 +458,10 @@ extern void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
  * build_rep_list 应答时刻给手配条目回填 rid 用（护栏②，批注 55）。 */
 extern struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
 						struct in_addr transport);
+
+/* ⑦ `no midr neighbor` 清账：按地址反查节点表条目并 detach 全套（停探+删 link+
+ * 清 is_adjacent+拆会话）。查到返回 true，查不到 false（调用方退化为只拆会话）。 */
+extern bool midr_nds_detach_by_locator(struct bgp *bgp, struct in_addr addr);
 extern bool midr_rep_dir_del(struct bgp *bgp, uint32_t group_id,
 			     struct in_addr rep_transport);
 extern void midr_rep_dir_clear(struct bgp *bgp);

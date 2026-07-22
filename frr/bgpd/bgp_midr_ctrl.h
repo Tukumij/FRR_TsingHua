@@ -135,6 +135,14 @@ extern void midr_ctrl_connect(struct bgp *bgp,
 extern void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer);
 
 /*
+ * 会话归属判据（⑦，四处守卫共用）：peer 是不是 MIDR 自建的 overlay 会话。
+ * 双条件 = PEER_FLAG_MIDR_OVERLAY 标记（出身）∧ 除 BGP-LS 外无激活地址族（签名）。
+ * 用于让 no midr neighbor / midr neighbor / try_disconnect / connect 去重四处
+ * 一律"运维会话让路"：真是 MIDR 自己的才动，否则拒绝 + 告警。
+ */
+extern bool midr_nds_peer_is_overlay(struct peer *peer);
+
+/*
  * Called by bgp_midr.c (NDS) before a node entry is removed (withdraw or
  * expiry). Tears down the dynamically-created BGP session if one exists.
  */
