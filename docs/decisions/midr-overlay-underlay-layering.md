@@ -159,8 +159,9 @@ DEFUN 命令函数除外（跟 FRR `xxx_cmd` 惯例）；旧函数不批量改�
 
 **开放问题（本轮不做，留下轮/与队友对）**：Q1 洞#4 坏邻接是否连 `is_adjacent` 一起处置
 （牵动 CL 输入，本轮只告警）；Q4 同群拆会话语义 + "LS 通道可用性纳入 CL 输入"（与 LEAVE
-分支 stub 同域，PM 探测走 UDP 故 CL 光看指标发现不了 LS 坏）；Q5 `midr neighbor`/`no midr
-neighbor` 改名 `midr session`（"neighbor"误导已实证）。Q3 locator 漂移泄漏记档不修。
+分支 stub 同域，PM 探测走 UDP 故 CL 光看指标发现不了 LS 坏）。Q3 locator 漂移泄漏记档不修。
+
+**Q5（✅ 07-22 已实施）——`midr neighbor`→`midr session` 改名**：`neighbor` 一词让人误当"配邻接/加群"命令（评审 #50/#53/#54 三轮困惑实证），实际它只造/拆会话、不碰节点表账。改为 `midr session <IP> remote-as <ASN>` / `no midr session <IP>`；旧名 `midr neighbor`/`no midr neighbor` 保留为 `ALIAS_DEPRECATED`（不出现在 `?` 补全、仍可执行、过渡期后删）；`midr help`、回显文案（created/removed/已存在）、CLAUDE.md 同步。`show midr neighbors`（查看命令）**不改**——误导性低、被回归手册/主文档大量引用，动它伤面太大。12 节点 lab 实测：新名建会话/幂等/守卫、旧名别名仍可用、help 显新名，全 PASS。
 
 **验证（12 节点 clab，旧败新过，07-22 实测全 PASS）**：
 

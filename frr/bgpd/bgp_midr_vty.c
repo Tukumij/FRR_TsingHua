@@ -4,8 +4,8 @@
  *
  * Provides CLI for MIDR configuration and diagnostics:
  *   midr group-id <N>
- *   midr neighbor <IP> remote-as <ASN>
- *   no midr neighbor <IP>
+ *   midr session <IP> remote-as <ASN>   （旧名 midr neighbor，隐藏别名过渡）
+ *   no midr session <IP>                （旧名 no midr neighbor，同上）
  *   midr help [plain]
  *   show midr nodes
  */
@@ -91,15 +91,16 @@ DEFUN(midr_group_id,
 }
 
 /* ------------------------------------------------------------------ */
-/* midr neighbor <IP> remote-as <ASN>                                  */
+/* midr session <IP> remote-as <ASN>（Q5 改名，原 midr neighbor：       */
+/* "neighbor"一词让人误当配邻接/加群命令，实际它只造会话不碰账）        */
 /* ------------------------------------------------------------------ */
 
-DEFUN(midr_neighbor,
-      midr_neighbor_cmd,
-      "midr neighbor A.B.C.D remote-as (1-4294967295)",
+DEFUN(midr_session,
+      midr_session_cmd,
+      "midr session A.B.C.D remote-as (1-4294967295)",
       "MIDR configuration\n"
       "Manually build a MIDR overlay session (escape hatch/debug; normal join uses midr group-id / midr bootstrap)\n"
-      "Neighbor IP address\n"
+      "Session peer IP address\n"
       "Remote AS\n"
       "AS number\n")
 {
@@ -130,7 +131,7 @@ DEFUN(midr_neighbor,
 			/* 已是 MIDR 自建会话：幂等重整形（同值短路、不 reset），不改 AS。 */
 			midr_nds_ctrl_setup_overlay_peer(bgp, peer);
 			vty_out(vty,
-				"MIDR neighbor %s 已存在（MIDR overlay 会话），已确保形态一致\n",
+				"MIDR session %s 已存在（MIDR overlay 会话），已确保形态一致\n",
 				argv[2]->arg);
 			return CMD_SUCCESS;
 		}
@@ -160,21 +161,30 @@ DEFUN(midr_neighbor,
 	if (peer)
 		midr_nds_ctrl_setup_overlay_peer(bgp, peer);
 
-	vty_out(vty, "MIDR neighbor %s AS %u added\n", argv[2]->arg, asn);
+	vty_out(vty, "MIDR session %s AS %u created\n", argv[2]->arg, asn);
 	return CMD_SUCCESS;
 }
 
+/* 旧名弃用别名（Q5 过渡期保留：不出现在 ? 补全，但仍可执行；过渡期后删）。 */
+ALIAS_DEPRECATED(midr_session, midr_neighbor_cmd,
+      "midr neighbor A.B.C.D remote-as (1-4294967295)",
+      "MIDR configuration\n"
+      "Deprecated alias of `midr session` (kept for transition)\n"
+      "Session peer IP address\n"
+      "Remote AS\n"
+      "AS number\n")
+
 /* ------------------------------------------------------------------ */
-/* no midr neighbor <IP>                                               */
+/* no midr session <IP>（Q5 改名，原 no midr neighbor）                 */
 /* ------------------------------------------------------------------ */
 
-DEFUN(no_midr_neighbor,
-      no_midr_neighbor_cmd,
-      "no midr neighbor A.B.C.D",
+DEFUN(no_midr_session,
+      no_midr_session_cmd,
+      "no midr session A.B.C.D",
       NO_STR
       "MIDR configuration\n"
-      "Remove a MIDR neighbor\n"
-      "Neighbor IP address\n")
+      "Tear down a MIDR overlay session (guarded: operator sessions refused)\n"
+      "Session peer IP address\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	union sockunion su;
@@ -209,9 +219,17 @@ DEFUN(no_midr_neighbor,
 	if (!midr_nds_detach_by_locator(bgp, su.sin.sin_addr))
 		peer_delete(peer);
 
-	vty_out(vty, "MIDR neighbor %s removed\n", argv[3]->arg);
+	vty_out(vty, "MIDR session %s removed\n", argv[3]->arg);
 	return CMD_SUCCESS;
 }
+
+/* 旧名弃用别名（Q5 过渡期保留；过渡期后删）。 */
+ALIAS_DEPRECATED(no_midr_session, no_midr_neighbor_cmd,
+      "no midr neighbor A.B.C.D",
+      NO_STR
+      "MIDR configuration\n"
+      "Deprecated alias of `no midr session` (kept for transition)\n"
+      "Session peer IP address\n")
 
 /* ------------------------------------------------------------------ */
 /* midr role bootstrap / no midr role bootstrap                        */
@@ -979,11 +997,14 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty, "        设置本节点可达地址(TLV 1188,实际填 loopback)\n");
 	vty_out(vty, "    %sno midr transport-address [<IP>]%s\n", C_CMD, C_RST);
 	vty_out(vty, "        清除本节点的 transport-address\n");
-	vty_out(vty, "    %smidr neighbor <IP> remote-as <ASN>%s\n", C_CMD, C_RST);
+	vty_out(vty, "    %smidr session <IP> remote-as <ASN>%s\n", C_CMD, C_RST);
 	vty_out(vty,
-		"        手动添加 MIDR 邻居(eBGP multihop + 激活 BGP-LS 地址族)\n");
-	vty_out(vty, "    %sno midr neighbor <IP>%s\n", C_CMD, C_RST);
-	vty_out(vty, "        删除指定的 MIDR 邻居\n");
+		"        手动建一条 MIDR overlay 会话(逃生舱/调试用;正常加群走 midr group-id / midr bootstrap)\n");
+	vty_out(vty,
+		"        旧名 midr neighbor 过渡期仍可用(不再出现在补全里)\n");
+	vty_out(vty, "    %sno midr session <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        拆一条 MIDR 会话并清账(带守卫:运维会话拒删;旧名 no midr neighbor 同上)\n");
 	vty_out(vty, "    %smidr role bootstrap%s\n", C_CMD, C_RST);
 	vty_out(vty, "        将本节点设为 bootstrap(引导)节点\n");
 	vty_out(vty, "    %sno midr role bootstrap%s\n", C_CMD, C_RST);
@@ -1055,6 +1076,9 @@ DEFUN(midr_help,
 void bgp_midr_vty_init(void)
 {
 	install_element(BGP_NODE, &midr_group_id_cmd);
+	install_element(BGP_NODE, &midr_session_cmd);
+	install_element(BGP_NODE, &no_midr_session_cmd);
+	/* 旧名隐藏别名（Q5 过渡） */
 	install_element(BGP_NODE, &midr_neighbor_cmd);
 	install_element(BGP_NODE, &no_midr_neighbor_cmd);
 	install_element(BGP_NODE, &midr_role_bootstrap_cmd);
