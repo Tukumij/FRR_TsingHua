@@ -1220,7 +1220,7 @@ void midr_rep_candidates(struct bgp *bgp, struct list *out)
 		return;
 
 	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
-		if (!(entry->capabilities & MIDR_CAP_GROUP_REP))
+		if (!midr_node_is_group_rep(entry))
 			continue;
 		/* 活性兜底；主防线是 expire 定时器删表（≤5s 扫描周期） */
 		if (!entry->is_self &&

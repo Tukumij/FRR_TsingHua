@@ -123,11 +123,11 @@ struct midr_node_entry {
 	bool has_transport_addr;
 	time_t last_seen;	/* last keepalive timestamp (local clock) */
 	/*
-	 * 接口设计文档 §2.3 规格字段，现实现未接线（全树零读写）——判断群
-	 * 代表一律用 capabilities & MIDR_CAP_GROUP_REP（rep 目录推导/闸门
-	 * 均如此）。裁撤或接线待与 CL owner 的 cap 位核对对话一并定。
+	 * 接口设计文档 §2.3 原有一个 is_group_rep 布尔字段，2026-07-23 裁撤：
+	 * 它与 capabilities 的 GROUP_REP 位是同一事实的两个真值源，而全树只写
+	 * 不读（恒为 false），留着迟早被误用。判断群代表统一走下方的
+	 * midr_node_is_group_rep()——语义以访问函数形式保留。
 	 */
-	bool is_group_rep;
 	bool is_self;		/* this entry describes the local node */
 	/*
 	 * 是否为本节点的"邻居"：仅经 BGP-LS 泛洪收到（view-only）= false；
@@ -139,6 +139,16 @@ struct midr_node_entry {
 
 	struct midr_node_hash_item hash_item;
 };
+
+/*
+ * 角色判定的唯一入口（裁撤 is_group_rep 字段后的替代，见上方注释）。
+ * 真值源 = 节点自己经 TLV 1187 通告的能力位；rep 目录推导、MEMBER_LIST
+ * 应答闸门、show midr reps 过滤本就都按这个位判，这里只是给它一个名字。
+ */
+static inline bool midr_node_is_group_rep(const struct midr_node_entry *e)
+{
+	return e && (e->capabilities & MIDR_CAP_GROUP_REP);
+}
 
 extern unsigned int midr_node_hash_key(const struct midr_node_entry *e);
 extern int midr_node_hash_cmp(const struct midr_node_entry *a,
