@@ -576,13 +576,19 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
  *      !should_peer 而非 ==old_gid，顺带清掉任何历史残留的错群邻接。detach 复用
  *      links 泄漏修复轮的统一清理（I-2 停探 + 双键删 link_entry + 复位 is_adjacent
  *      + 拆动态会话），不删 node 条目。PM 真实化后第 2 步的停探语义自动完整。
+ *   4. 停非本群群代表的评估期探测：join 第一段对 rep_dir 里【每个】群代表都起了
+ *      探测（midr_join_on_rep_list），落定后除本群代表外都不再需要。它们不带
+ *      is_adjacent（只探不纳入邻居），第 3 步扫不到，故按 rep_dir 单独收口——
+ *      否则每 join 一次就永久多养一批跨群探测。
  */
 static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 {
 	struct bgp_midr *mi = bgp->midr_info;
 	uint32_t old_gid = mi->local_group_id;
 	struct midr_node_entry *entry;
-	uint32_t connected = 0, detached = 0;
+	struct listnode *rn;
+	struct midr_rep_entry *r;
+	uint32_t connected = 0, detached = 0, reps_stopped = 0;
 
 	/* 1. 改群号 + 重通告（先于建连）。 */
 	midr_originate_group_update(bgp, new_gid, old_gid);
@@ -601,8 +607,39 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 		detached++;
 	}
 
-	MIDR_FLOW_LOG("MIDR 换组重收敛：群 %u -> %u（建连 %u 个新群成员，拆除 %u 个旧群邻接）",
-		      old_gid, new_gid, connected, detached);
+	/*
+	 * 4. 停非本群群代表的评估期探测。键的取法必须与 midr_join_on_rep_list
+	 *    起探时一致（有真名用真名、否则用 transport 建的占位条目），否则找不到
+	 *    条目、停不掉。两道守卫：
+	 *      - is_self：本节点自兼群代表时不能把自己停了；
+	 *      - is_adjacent：该代表若已是本群邻居（如它换群进了本群、而 rep_dir 里
+	 *        还是旧群号），它归第 3 步管，这里不碰——避免误伤正经邻接。
+	 *    不拆会话（teardown=false）：只探不连的代表本就没有会话；万一它另有会话，
+	 *    那也不是本步该管的账。
+	 */
+	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, rn, r)) {
+		struct midr_node_entry key = {};
+		struct midr_node_entry *rep_entry;
+
+		if (r->group_id == new_gid)
+			continue; /* 本群代表，留着继续探 */
+
+		if (r->rep_rid.s_addr != INADDR_ANY)
+			midr_prefix_from_in_addr(&key.node_id, r->rep_rid);
+		else
+			midr_prefix_from_in_addr(&key.node_id, r->rep_transport);
+
+		rep_entry = midr_node_hash_find(&mi->global_view->nodes, &key);
+		if (!rep_entry || rep_entry->is_self || rep_entry->is_adjacent)
+			continue;
+
+		midr_nds_detach_node(bgp, rep_entry, MIDR_STOP_CLUSTER_CHANGE,
+				     false);
+		reps_stopped++;
+	}
+
+	MIDR_FLOW_LOG("MIDR 换组重收敛：群 %u -> %u（建连 %u 个新群成员，拆除 %u 个旧群邻接，停探 %u 个非本群代表）",
+		      old_gid, new_gid, connected, detached, reps_stopped);
 	return connected;
 }
 
