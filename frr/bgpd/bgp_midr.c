@@ -1042,14 +1042,24 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 			MIDR_LOG("MIDR I-7：CREATE 但不在加入流程中，忽略");
 			break;
 		}
-		mi->local_group_id = decision->new_group_id;
-		midr_originate_group_update(bgp, decision->new_group_id, 0);
 		/*
-		 * TODO（CREATE 自建群待完善）：
-		 *   1. 自建群时没有任何现成节点可建连（与 JOIN 不同），后续需额外处理
-		 *      （如何引导其它节点加入本新群）。
-		 *   2. 需清空 global_view 的 nodes / link_entry —— 之前为评估候选群而
-		 *      探测/灌入的那些节点并不属于这个新群，应清掉以免污染稳态视图。
+		 * 自建群同样走重收敛编排（与 JOIN 共用），承担两件事：
+		 *   1. 改群号 + 重通告（原先手写的两行即此）；
+		 *   2. **清评估期残留**——为评估候选群而灌入并探测的那批节点
+		 *      （midr_nds_learn_member 置 is_adjacent=true + I-1 起探）并不属于
+		 *      这个新群，reconverge 第 3 步按"邻接却已不同群"判据把它们统一
+		 *      detach（I-2 停探 + 双键删 link_entry + 复位 is_adjacent），
+		 *      否则 CL 稳态会把别人群的节点当成本群邻接、PM 也继续白探。
+		 *      **detach 而非删除 node 条目**：p-1 全网互知下条目删了也会经泛洪
+		 *      重学（白删），且跨群视图本就该在；要断的只是"邻居化"关系。
+		 *      （原 TODO 措辞"清空 nodes"过度，2026-07-10 批注轮已修正为本语义。）
+		 * 第 2 步 connect_group 在新群里找不到成员，自然建连 0 个；评估期未建过
+		 * 会话（⑥ 先探后判），故 detach 的拆会话半边基本空转。
+		 */
+		midr_group_reconverge(bgp, decision->new_group_id);
+		/*
+		 * TODO（CREATE 自建群仍缺）：自建群时没有任何现成节点可建连（与 JOIN
+		 * 不同），后续需额外处理——如何让其它节点发现并加入本新群。
 		 */
 		mi->join_phase = MIDR_JOIN_IDLE;
 		mi->join_in_progress = false;
