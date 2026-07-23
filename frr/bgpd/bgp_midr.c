@@ -1058,9 +1058,18 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		 */
 		midr_group_reconverge(bgp, decision->new_group_id);
 		/*
-		 * TODO（CREATE 自建群仍缺）：自建群时没有任何现成节点可建连（与 JOIN
-		 * 不同），后续需额外处理——如何让其它节点发现并加入本新群。
+		 * 创群者即首任群代表：置 GROUP_REP 位并重通告（set_capability 内部发
+		 * Node NLRI）。不置位则新群是**死群**——答 MEMBER_LIST 的闸门要这个位
+		 * （bgp_midr_ctrl.c）、进引导节点 rep 目录的推导也按这个位过滤
+		 * （midr_rep_candidates），后来者既问不到成员表也发现不了这个群。
+		 * ownership 无碍：能力位只能自己改，这里改的正是本节点自己的位。
+		 * 次序在 reconverge 之后——先落定新群号再宣称代表身份，避免中间态
+		 * 通告出"旧群号 + 我是代表"的错误组合。
+		 * TODO（仍缺）：如何主动引导其它节点加入本新群（现依赖它们各自 join 时
+		 * 经引导节点目录发现本群）。
 		 */
+		midr_nds_set_capability(bgp, mi->local_capabilities |
+					      MIDR_CAP_GROUP_REP);
 		mi->join_phase = MIDR_JOIN_IDLE;
 		mi->join_in_progress = false;
 		mi->join_intent = false; /* join 落定，清意图与 JOIN 一致，堵迟到响应重启 */
@@ -1070,7 +1079,7 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		 * `show midr join` 里留下"Local group-id 4 / 候选群 2"的错位残留。
 		 */
 		mi->join_group_id = 0;
-		MIDR_FLOW_LOG("MIDR I-7：CREATE 自建群 %u，加入流程结束（回稳态）",
+		MIDR_FLOW_LOG("MIDR I-7：CREATE 自建群 %u（已置 GROUP_REP 位自任首任代表），加入流程结束（回稳态）",
 			      decision->new_group_id);
 		break;
 	}
