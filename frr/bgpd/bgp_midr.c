@@ -13,6 +13,8 @@
 
 #include <zebra.h>
 
+#include <math.h> /* fabs()：§8.21 去抖的丢包率绝对差比较 */
+
 #include "memory.h"
 #include "frrevent.h"
 #include "monotime.h"
@@ -866,6 +868,100 @@ struct peer *midr_node_established_peer(struct bgp *bgp,
 	return NULL;
 }
 
+/*
+ * §8.21 去抖判断（"一处判断、两处消费"的那一处）：本次指标相对**上次发出的
+ * 快照**该不该发，以及——同样重要——是"真变化"还是"只是该刷一次了"。
+ *
+ * 返回原因而非布尔，是因为两个下游的口径不同：
+ *   - 下游②（对外发 Link NLRI）：任何非 NONE 都要发；
+ *   - 下游①（对内 notify CL）：**只有真变化才发**。周期兜底是为保传播/防静默
+ *     错误而重发，指标一动没动，此时通知 CL 等于喂假事件，会害它做无谓的重
+ *     评估（07-23 实测发现：不区分的话 notify 数完全跟随兜底节拍）。
+ *
+ * 四条必发条件：
+ *   1. FIRST     首次（还没发过）——邻居的第一条 1186 不能等；
+ *   2. STATUS    status 跳变——UP/DEGRADED/DOWN 变化永远是大事，DOWN 必须立刻广播；
+ *   3. THRESHOLD 任一指标超阈值（阈值与取值理由见 bgp_midr.h 的 MIDR_DEBOUNCE_*）；
+ *   4. PERIODIC  距上次发送 ≥ MIDR_DEBOUNCE_MAX_SILENCE 秒的兜底重发。不新增
+ *                定时器：I-5 每秒都进来，顺路查一下时间即可。
+ *
+ * 只读不写：快照的更新在调用方发出之后做（发出去了才算数）。
+ * 乒乓后手（暂不实装）：若实测值在阈值边界反复横跳导致发送偏多，可在此加
+ * "两次发送最小间隔"——last_sent_time 已经在手边，多一个 && 即可。
+ */
+enum midr_debounce_reason {
+	MIDR_DEBOUNCE_NONE = 0,	 /* 无显著变化且未到兜底期：两个下游都跳过 */
+	MIDR_DEBOUNCE_FIRST,	 /* 首条 */
+	MIDR_DEBOUNCE_STATUS,	 /* 状态跳变 */
+	MIDR_DEBOUNCE_THRESHOLD, /* 指标超阈值 */
+	MIDR_DEBOUNCE_PERIODIC,	 /* 周期兜底（发但不通知 CL） */
+};
+
+/* 是否属于"真变化"——决定要不要惊动 CL（兜底不算）。 */
+static bool midr_debounce_is_real_change(enum midr_debounce_reason r)
+{
+	return r == MIDR_DEBOUNCE_FIRST || r == MIDR_DEBOUNCE_STATUS ||
+	       r == MIDR_DEBOUNCE_THRESHOLD;
+}
+
+static enum midr_debounce_reason
+midr_nds_e1_should_send(const struct midr_link_entry *link,
+			enum midr_link_status new_status,
+			const struct midr_link_metrics *cur, time_t now)
+{
+	const struct midr_link_metrics *snap = &link->sent_metrics;
+	uint32_t rtt_delta;
+
+	/* 1. 首次必发。 */
+	if (!link->sent_once)
+		return MIDR_DEBOUNCE_FIRST;
+
+	/* 2. 状态跳变必发。 */
+	if (new_status != link->status)
+		return MIDR_DEBOUNCE_STATUS;
+
+	/*
+	 * 3. 逐指标超阈值判断。次序在兜底之前：同一秒里既超阈值又到兜底期时，
+	 *    要按"真变化"记（否则会被兜底吃掉、漏掉给 CL 的通知）。
+	 */
+
+	/* RTT：相对 + 绝对双条件同时满足才算变化（理由见头文件注释）。 */
+	rtt_delta = cur->rtt_us > snap->rtt_us ? cur->rtt_us - snap->rtt_us
+					       : snap->rtt_us - cur->rtt_us;
+	if (rtt_delta >= MIDR_DEBOUNCE_RTT_ABS_US) {
+		/* 快照为 0（还没测到过有效值）时任何非零值都算显著变化，
+		 * 同时避开除零。 */
+		if (snap->rtt_us == 0)
+			return MIDR_DEBOUNCE_THRESHOLD;
+		if ((uint64_t)rtt_delta * 100 >=
+		    (uint64_t)snap->rtt_us * MIDR_DEBOUNCE_RTT_REL_PCT)
+			return MIDR_DEBOUNCE_THRESHOLD;
+	}
+
+	/* 丢包率：绝对差。 */
+	if (fabs(cur->loss_rate - snap->loss_rate) >= MIDR_DEBOUNCE_LOSS_ABS)
+		return MIDR_DEBOUNCE_THRESHOLD;
+
+	/*
+	 * 带宽分数【刻意不作独立判据】——07-23 实测教训，非疏漏：
+	 * 现实现里 bw_score = sqrt(1.5)/(rtt × sqrt(loss))（bgp_midr_pm.c），
+	 * 是 rtt 与 loss 的确定性派生量、不含独立信息。若让它独立触发，就等于给
+	 * RTT 开了条绕过"绝对差 ≥1ms"免疫的旁路：内网 rtt 225→289us（+28%，绝对
+	 * 才 64us 本该被挡）经 1/x 放大成 bw −22%，稳态下累计漂移即穿透 25% 阈值
+	 * ——实测每几秒就假触发一次 NODE_CHANGE。而 bw 量纲跨 200 倍（跨群 271
+	 * vs 内网 55000），任何绝对门槛都套不住，靠调参解决不了。
+	 * 结论：rtt/loss 判无显著变化时，bw 的变化必是二者亚阈值抖动被放大的结果，
+	 * 不是新信息。⚠ 若将来 bw_score 改为独立测量（真实带宽探测而非 rtt 派生），
+	 * 必须回来恢复它的独立判据。
+	 */
+
+	/* 4. 指标无显著变化：距上次发送够久则兜底重发一次（只发、不通知 CL）。 */
+	if (now - link->last_sent_time >= MIDR_DEBOUNCE_MAX_SILENCE)
+		return MIDR_DEBOUNCE_PERIODIC;
+
+	return MIDR_DEBOUNCE_NONE;
+}
+
 static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link)
 {
 	struct peer *peer;
@@ -906,6 +1002,8 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 {
 	struct bgp_midr *mi;
 	struct midr_link_entry *link;
+	time_t now = monotime(NULL);
+	enum midr_debounce_reason reason;
 
 	if (!bgp || !bgp->midr_info || !node_id)
 		return;
@@ -919,9 +1017,20 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 		listnode_add(mi->global_view->links, link);
 	}
 
+	/*
+	 * §8.21 去抖判断必须在覆盖 link->status / short_term **之前**做——判据要
+	 * 拿"本次值"跟"上次发出的快照"比，且 status 跳变判断要看新旧两个值。
+	 * 本地 link_entry 照常每秒更新（CL 的 60s 热身窗、pm-test 的指标判定都读
+	 * 它），去抖只门控两件对外的事：重发 Link NLRI、惊动 CL。
+	 */
+	reason = midr_nds_e1_should_send(link, status,
+					 short_term ? short_term
+						    : &link->short_term,
+					 now);
+
 	link->status = status;
 	link->consecutive_failures = consecutive_failures;
-	link->last_probe_time = monotime(NULL);
+	link->last_probe_time = now;
 	if (short_term)
 		link->short_term = *short_term;
 	if (long_term)
@@ -942,22 +1051,44 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 		key.node_id = *node_id;
 		node = midr_node_hash_find(&mi->global_view->nodes, &key);
 		if (node)
-			node->last_seen = monotime(NULL);
+			node->last_seen = now;
 	}
 
-	/* E-1: write short-term metrics into BGP-LS */
+	/*
+	 * 无显著变化：本地视图已更新完毕，对外两件事都跳过（既不重发 Link NLRI、
+	 * 也不惊动 CL）。绝大多数秒走这条路。
+	 */
+	if (reason == MIDR_DEBOUNCE_NONE)
+		return;
+
+	/* 下游②（对外）：E-1 把短期指标写进 BGP-LS Link NLRI（TLV 1186）。
+	 * seqno 在 E-1 内部自增，条件化之后它自然变成"真发出去才递增"的语义。 */
 	midr_e1_write_to_bgpls(bgp, link);
 
+	/* 发出即刻记快照：下次比较的基准，以及兜底周期的计时起点。 */
+	link->sent_metrics = link->short_term;
+	link->last_sent_time = now;
+	link->sent_once = true;
+
 	/*
-	 * 此处【不】notify CL。I-5 只负责更新 link_entry + E-1。把全局视图交给 CL
-	 * （I-3）的时机由编排层决定：
-	 *   - join 探群代表/成员：由 midr_join_on_rep_list / recv_member_list 在
-	 *     "探完一整批"后显式发 REP_PROBE_DONE / MEMBER_PROBE_DONE；
-	 *   - 稳态：节点表增删/能力变更发 NODE_CHANGE，周期定时器发 PERIODIC_SYNC。
-	 * 这样既不让 I-5 入口掺编排判断，又消除"每条探测各 notify 一次"。
-	 * TODO：① 稳态"性能显著变化才 notify(NODE_CHANGE)"的门控（落点 probe_timer，
-	 *       现 stub 假数据会乱触发故不实装）；② status==DOWN 的失效确认。
+	 * 下游①（对内）：链路质量真变化才值得让 CL 重新评估分群，发一条
+	 * NODE_CHANGE。两道闸：
+	 *   - **只在真变化时**（首条/状态跳变/超阈值）——周期兜底重发时指标一动
+	 *     没动，通知了就是喂假事件，CL 会被骗去做无谓重评估（07-23 实测：不加
+	 *     这道闸，notify 数完全跟随兜底节拍，60s 内 15 条全是假的）；
+	 *   - **只在稳态**——join 期（PROBING_REPS/PROBING_MEMBERS）指标正从 0 爬向
+	 *     真值，每一步都算"显著变化"，会连发一串无意义通知；而那段时间编排层
+	 *     本就有专门的 REP/MEMBER_PROBE_DONE 通知，CL 不缺消息。
+	 *
+	 * 注意：join 与稳态的分工没变——"探完一批"仍由编排层显式发 DONE，I-5 只在
+	 * 稳态补上原先完全缺失的"某条链路变天了"这一路事件（CL 侧 NODE_CHANGE 分支
+	 * 现为 stub，接上零风险；其稳态算法到货即可消费）。
 	 */
+	if (midr_debounce_is_real_change(reason) &&
+	    mi->join_phase == MIDR_JOIN_IDLE)
+		midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+
+	/* TODO（未做）：status==DOWN 的失效确认（被动下线判定，见 §8）。 */
 }
 
 /* ===========================================================================

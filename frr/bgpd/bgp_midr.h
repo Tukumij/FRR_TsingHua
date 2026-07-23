@@ -58,6 +58,31 @@
  * and bad-link RTTs before CL evaluates. */
 #define MIDR_JOIN_PROBE_WAIT_SECS   60
 
+/* ---------------------------------------------------------------------------
+ * §8.21 指标变化门控（去抖）阈值 —— ⚠ 全部为粗定值，待真实网络跑出数据后校准。
+ *
+ * 用途：PM 每秒回灌一次指标（I-5），若无门控则每秒每邻居重编码+泛洪一条 Link
+ * NLRI，绝大多数是原样重发。门控 = "显著变化才对外发/才惊动 CL"。
+ * 比较基准一律是 link->sent_metrics（上次发出的快照），公式：
+ *     相对变化 = |本次 − 快照| / 快照        （分母是快照，不是本次）
+ *
+ * RTT 用"相对 + 绝对"双条件，因为它跨数量级（内网百微秒 vs 跨群几十毫秒），
+ * 单一绝对值套不住两头：214us→260us 相对超 20% 但绝对才 46us（微值抖动，
+ * 不该发）；45ms→46ms 绝对差 1ms 但相对仅 2%（同样不该发）。两条都过才算变化。
+ * LOSS 只用绝对差：值域固定 0-1、不随链路基线缩放，且消费侧全是绝对阈值
+ * （CL 入群判 loss<5%），1 个百分点的分辨率正好匹配决策粒度，无需按链路分档。
+ * ------------------------------------------------------------------------- */
+#define MIDR_DEBOUNCE_RTT_REL_PCT   20	  /* RTT 相对变化门槛（%） */
+#define MIDR_DEBOUNCE_RTT_ABS_US    1000  /* RTT 绝对变化门槛（微秒，1ms） */
+#define MIDR_DEBOUNCE_LOSS_ABS	    0.01  /* 丢包率绝对变化门槛（1 个百分点） */
+#define MIDR_DEBOUNCE_BW_REL_PCT    25	  /* 带宽分数相对变化门槛（%）。⚠ 当前
+					   * 未启用：bw_score 是 rtt/loss 的派生量
+					   * （bgp_midr_pm.c 公式），独立判据会给
+					   * RTT 的绝对差免疫开旁路（07-23 实测假
+					   * 触发）。bw 改独立测量后再启用，理由
+					   * 见 bgp_midr.c 判断函数内注释。 */
+#define MIDR_DEBOUNCE_MAX_SILENCE   30	  /* 兜底：距上次发送满此秒数必发一次 */
+
 /* Forward declarations */
 struct bgp;
 struct peer;
@@ -91,6 +116,16 @@ struct midr_link_entry {
 	time_t last_probe_time;
 	struct midr_link_metrics short_term; /* second-level */
 	struct midr_link_metrics long_term;  /* day/week-level */
+
+	/*
+	 * §8.21 去抖状态（只此三项，无历史序列/滑窗）。基准是"上次**发出**的
+	 * 那组值"而非上一次测量值——逐次比会漏慢漂移（每秒 +1ms 永远不超阈值，
+	 * 累计漂 50ms 对外还是老值），与快照比则漂移积累到阈值必然触发。
+	 * 平滑不在这一层：进来的 short_term 已是 PM 侧 EWMA 的产物。
+	 */
+	struct midr_link_metrics sent_metrics; /* 上次发出的指标快照 */
+	time_t last_sent_time;		       /* 上次发出的时刻（兜底周期用） */
+	bool sent_once;			       /* 是否发过（首条必发） */
 };
 
 PREDECL_HASH(midr_node_hash);
