@@ -1053,6 +1053,36 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty, "        显示新节点入网状态\n");
 	vty_out(vty, "    %smidr help [plain]%s\n", C_CMD, C_RST);
 	vty_out(vty, "        显示本帮助(默认彩色,附加 plain 显示纯文本版)\n");
+
+	/*
+	 * ASN 相关:队友 wlk 交付的 IP→ASN / Tier-1 诊断工具箱,命名空间 midr_*
+	 * (非 bgp_midr_*),独立于 NDS/PM/CL 主链。配置命令在全局 config 态,
+	 * 不在 `router bgp` 下。
+	 */
+	vty_out(vty,
+		"\n%sASN 相关(IP→ASN 与 Tier-1 路径判定,独立诊断工具箱):%s\n",
+		C_SEC, C_RST);
+	vty_out(vty, "    %smidr ip2asn file WORD%s  (全局 config 态)\n", C_CMD,
+		C_RST);
+	vty_out(vty, "        加载 IP→ASN 快照文件(CAIDA prefix2as 风格)\n");
+	vty_out(vty, "    %sno midr ip2asn file%s  (全局 config 态)\n", C_CMD,
+		C_RST);
+	vty_out(vty, "        清空已加载的 IP→ASN 快照\n");
+	vty_out(vty, "    %sshow midr ip2asn%s\n", C_CMD, C_RST);
+	vty_out(vty, "        显示 IP→ASN 快照库状态(路径 / 条数)\n");
+	vty_out(vty, "    %sshow midr ip2asn <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty, "        查单个 IP 属于哪个 ASN(最长前缀匹配)\n");
+	vty_out(vty, "    %sshow midr traceroute <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        现场 traceroute + 逐跳 ASN(⚠ 同步阻塞主线程,仅诊断用)\n");
+	vty_out(vty, "    %sshow midr tier1 <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        判到目标的路径是否过 Tier-1(auto:现场 traceroute,⚠ 同步阻塞)\n");
+	vty_out(vty,
+		"    %sshow midr tier1 <IP> observed-as-path ASN...%s\n", C_CMD,
+		C_RST);
+	vty_out(vty,
+		"        手动喂 ASN 序列判是否过 Tier-1(不触发 traceroute)\n");
 }
 
 DEFUN(midr_help,

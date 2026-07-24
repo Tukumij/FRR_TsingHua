@@ -59,6 +59,8 @@ MIDR 状态挂在 **`bgp->midr_info`**（`struct bgp_midr`，定义于 `bgp_midr
 
 7. **持久化** `bgp_midr_store.{c,h}` —— SQLite 持久化层（2026-07-20 由已搁置的 `bgp_neighbor_store.{c,h}` 删死代码 + 改名而来；旧 self/peer/capability 三件套从未接线、用途已被 BGP-LS 泛洪取代，整体删除）。现只承载 **bootstrap 种子表** `midr_bootstrap_seed(transport PK, asn, last_seen)`，配合 §8.31 重启自举：`midr_store_seed_save/load/prune` 三 API，复用 libfrr 统一打开的 bgpd.db（开/关库不归本模块），无 sqlite 时空宏静默降级。见决策 `midr-bootstrap-resilience.md`。
 
+**8W. ASN 测量工具箱（队友 wlk 交付，2026-07-24 并入，非 NDS/PM/CL 主链）** —— 命名空间 `midr_*`（**非**上面的 `bgp_midr_*`），不挂 `bgp->midr_info`、不进任何 I-x 接口、除 CLI 外无人调用，与主链完全平行（改主链代码不必顾及它）。三件套：`midr_ip2asn.{c,h}`（IP→ASN 快照库，全局单例，最长前缀匹配）、`midr_tier1.{c,h}`（Tier-1 路径判定，内置 8 种子 ASN + observer 回调抽象）、`midr_trace_observer.{c,h}`（traceroute 观测器，**⛔ `popen` 同步阻塞主线程，绝不可从定时器/决策热路径调用**）+ `midr_tier1_vty.{c,h}`（6 条 `show midr ip2asn|traceroute|tier1` 命令，`midr ip2asn file` 在全局 CONFIG_NODE）+ `tests/bgpd/test_midr_tier1.{c,py}`（8 用例单测）。可复用 API 与红线详见主文档 `MIDR说明与对接v1.md` §8W wlk 模块记录区。
+
 ### 内部/外部接口（来自接口设计文档）
 
 - I-1/I-2：NDS→PM，启动/停止探测（`midr_pm_add_target/remove_target`）

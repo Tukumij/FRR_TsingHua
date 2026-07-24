@@ -779,6 +779,19 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 
 ---
 
+## §8W wlk 模块记录区（ASN 测量三件套 · 队友交付，非 NDS/PM/CL 主链）
+
+> 独立记录队友 wlk 交付、2026-07-24 并入本地 TsingHua 的 **ASN 测量工具箱**。之所以单列一区：它命名空间是 `midr_*`（**非**我方的 `bgp_midr_*`），不挂 `bgp->midr_info`、不进 NDS/PM/CL 任何 I-x 接口、除 CLI 外无人调用——与主链完全平行。改我方 MIDR 代码时**不必**顾及它；反之它自成一体。格式仿 §8 待办。
+
+- [x] ✅ **合并落地（2026-07-24）**：源 = 组仓库 `feat/wlk-midr-asn` 单提交 `1dffe6f76b`（作者 Wang_LK）。10 个新文件逐字节移植——`bgpd/midr_ip2asn.{c,h}`（IP→ASN 快照库）、`bgpd/midr_tier1.{c,h}`（Tier-1 路径判定）、`bgpd/midr_tier1_vty.{c,h}`（CLI）、`bgpd/midr_trace_observer.{c,h}`（traceroute 观测器）、`tests/bgpd/test_midr_tier1.{c,py}`（8 用例单测）——外加 3 处挂接补丁（`bgp_vty.c` 的 include/config_write/vty_init、`bgpd/subdir.am` 登记 4 源+4 头、`tests/bgpd/subdir.am` 登记测试）。**验证**：`make bgpd/bgpd` 通过、单测 8/8 PASS、CLI 冒烟全绿（ip2asn 两种行格式+最长前缀+v6+未命中、tier1 手动私有 ASN 忽略+命中检出、auto traceroute 端到端不崩、`midr ip2asn file` 持久化进 running-config、现有 MIDR 命令无回归）。
+- **三件套功能**：① **IP→ASN 快照库**——从 CAIDA prefix2as 风格文本（`前缀/len asn` 或 `addr len asn` 两种行格式）加载进 v4/v6 radix 树、最长前缀匹配；**全局单例**（不挂 bgp 实例），加载失败整库回滚，`midr ip2asn file <path>` 写进 running-config。② **Tier-1 判定**——判某路径是否过 Tier-1 骨干，输入可为观测 ASN 序列或 BGP AS_PATH；内置 8 个种子 ASN（174/1299/2914/3257/3356/6453/6762/6939，版本号 `midr-common-tier1-seed-2026-07`，注释声明生产应换 CAIDA clique 快照）；归一化连续去重、私有 ASN/AS0/联邦段忽略并计数，结果带降级 flags + 命中列表。③ **traceroute 观测器**——`popen()` 同步跑 `traceroute -n`，逐跳取首 IP 查①得 ASN 序列喂②。
+- **命令表**（6 条，均带 `[json]`）：`midr ip2asn file WORD` / `no midr ip2asn file`（CONFIG_NODE 加载/清空）、`show midr ip2asn`（库状态）、`show midr ip2asn <ip>`（单地址查 ASN）、`show midr traceroute <ip>`（现场 traceroute + 逐跳 ASN）、`show midr tier1 <ip>`（auto：traceroute + 判定）、`show midr tier1 <ip> observed-as-path ASN...`（手动喂序列判定）。
+- **可复用 API**（想在自家代码里调）：`midr_ip2asn_lookup(&addr,&asn,&matched)`（`bgpd/midr_ip2asn.h`，前提先 `midr_ip2asn_load_file()`）；Tier-1 三入口 `midr_tier1_observed_path_check()`（喂 ASN 序列）/ `midr_tier1_aspath_check()`（喂 AS_PATH）/ `midr_tier1_target_check()`（给 IP 全自动，`bgpd/midr_tier1.h`），共用种子表 `midr_tier1_common_seed_202607`、结果读 `struct midr_tier1_result`。observer 回调 `midr_tier1_observer` 是留给以后接自动化测量的钩子。
+- ⛔ **红线：traceroute 同步阻塞**——③ 观测器经 `popen` **同步**执行，期间 bgpd 主线程完全卡住（不可达目标默认 30 跳 × 3 探测，可拖几十秒，BGP 收发/定时器全停、极端拖死会话）。现只由两条 show 命令手动触发、作诊断工具尚可；**绝不可从定时器/决策/任何 bgpd 热路径直接调用走 traceroute observer 的 `midr_tier1_target_check`**。想在 MIDR 运行路径用 Tier-1 判定，走 `observed_path_check`/`aspath_check` 喂已有数据。作者注释自认 MVP，后续应挪 scheduler/cache 层。
+- [ ] ⏳ **后续（未做，非本次范围）**：① 把 Tier-1 判定真正接进 MIDR（换个非阻塞 observer 从 PM 探测/BGP-LS 拿路径 → 喂 CL 选路/群决策）；② 内存用 `MTYPE_TMP`（FRR 惯例应设专用 MTYPE）；③ 种子表换权威 CAIDA clique 快照；④ 已知小瑕：`show midr tier1 <ip> observed-as-path ASN... json` 这一「vararg + 尾部 [json]」组合被 vtysh 前端拒（FRR 已知局限、直连 daemon 可用、cosmetic），其余 5 条 json 正常。
+
+---
+
 ## §9 疑惑点（存疑待讨论，区别于上面“确定要做”的待办）
 
 1. ~~**E-1 每个探测周期都重发一条 Link NLRI**~~ → **✅ 2026-07-23 已解决（去抖落地）**：原疑惑=每测一次性能就通告一次、稳态频率偏高。归属早已定（与第二组线上会议共识：对方不希望高频小变化通知，**发前去抖归第一组**），本轮实施完毕——判断落 I-5、比较基准=上次发出的快照、真变化才发、30s 兜底保传播；实测稳态重发 450→15 条（抑制 96.7%）。详见 §8 对应 ✅ 条目与决策 `docs/decisions/midr-i5-debounce.md`（含实施期挖出的两个设计缺陷：兜底假通知、bw_score 旁路）。

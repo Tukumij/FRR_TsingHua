@@ -69,6 +69,10 @@ bgpd_libbgp_a_SOURCES = \
 	bgpd/bgp_network.c \
 	bgpd/bgp_nexthop.c \
 	bgpd/bgp_nht.c \
+	bgpd/midr_ip2asn.c \
+	bgpd/midr_tier1.c \
+	bgpd/midr_tier1_vty.c \
+	bgpd/midr_trace_observer.c \
 	bgpd/bgp_open.c \
 	bgpd/bgp_packet.c \
 	bgpd/bgp_pbr.c \
@@ -157,6 +161,10 @@ noinst_HEADERS += \
 	bgpd/bgp_midr_ctrl.h \
 	bgpd/bgp_midr_store.h \
 	bgpd/bgp_midr_vty.h \
+	bgpd/midr_ip2asn.h \
+	bgpd/midr_tier1.h \
+	bgpd/midr_tier1_vty.h \
+	bgpd/midr_trace_observer.h \
 	bgpd/bgp_mac.h \
 	bgpd/bgp_memory.h \
 	bgpd/bgp_mpath.h \
