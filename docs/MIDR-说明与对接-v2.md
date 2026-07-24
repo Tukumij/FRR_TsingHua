@@ -240,7 +240,7 @@ graph LR
 
 - **NDS → PM（入口）**：`midr_pm_add_target(bgp, node_id, source, caps)`（I-1，开始探）、`midr_pm_remove_target(bgp, node_id, reason)`（I-2，停止）。`add_target` 调用来源三处：稳态发现、join 探代表、join 探成员——PM 只管"给地址、回指标"，不关心是代表还是成员。
 - **PM → NDS（出口）**：`midr_nds_on_link_update(bgp, node_id, status, failures, short_term, long_term)`（I-5），把指标回灌。
-- 稳态周期探测挂在 `midr_pm_probe_timer`，每轮对已建连邻居探测并经 I-5 回灌。
+- 稳态周期探测由每个 I-1 目标各自的 `midr_pm_probe_timer_fn`（probe_ctx 内 `t_probe`，1s 一轮）驱动并经 I-5 回灌；另有 `midr_pm_probe_timer` 每 10s 兜底扫一遍"已建连但未经 I-1 注册"的邻居，对它们推最小 UP 更新保活 link entry（跳过已有 probe_ctx 的节点，本身不发探测包）。
 
 ### CL 接缝（`bgp_midr_cl.c`）
 
@@ -306,7 +306,7 @@ sequenceDiagram
 ```
 
 - **多跳 eBGP + loopback**：节点间用各自 loopback（= transport）建 eBGP，**必须设 `update-source <loopback>`**，否则源地址不匹配卡在 Active。
-- **5859 双传输控制通道**（UDP/TCP 同号并存，端口空间独立）：UDP 承载 `PEER_REQUEST`（反向建连，解决"谁先连"碰撞）；TCP 短连接承载 REP_LIST / MEMBER_LIST 列表交换（连上→请求→响应→立即关，客户端绑源 transport 保多跳回程）。
+- **5859 双传输控制通道**（UDP/TCP 同号并存，端口空间独立）：UDP 承载 `PEER_REQUEST`（反向建连 nudge——通知对端"请把指向我的会话配上"，eBGP 双端都要各配 neighbor，对端此刻还不知道新节点存在；**注意不是"消除谁先连碰撞"**，碰撞消除方案 07-13 已重评撤销，reset 噪声定性为已知良性现象）；TCP 短连接承载 REP_LIST / MEMBER_LIST 列表交换（连上→请求→响应→立即关，客户端绑源 transport 保多跳回程）。
 
 > **⚠️ 部署契约：transport /32 双向路由必须互通。** 建连、PM 探测、PEER_REQUEST、列表交换全部以对端 transport 地址寻址，因此每个节点到其余各节点 transport /32 的双向可达是硬前提。**违约是静默失败**：UDP 变黑洞、TCP 连不上而不报因，但 BGP-LS 泛洪不依赖 IPv4 单播路由、节点表照样学全——"看得见、够不着"。生产部署须由真实 IGP/underlay 保证；实验拓扑靠 `redistribute connected` + 引导链路静态路由提供（见 §6）。排查：`show midr neighbors` 卡 Active 的会话标 `(no route)`、`show midr join` 未应答请求带 `[no BGP route]`。
 
@@ -338,7 +338,7 @@ sequenceDiagram
 
 ## §7 相对接口 spec 的结构差异
 
-与组内官方接口设计文档对照，供读代码时参考：
+与组内官方接口文档对照，供读代码时参考（枚举/结构的字面 C 定义见《接口实现文档v1_6-9-1720》，语义表见《接口设计文档v1_fixed》；`group_reps` 等字面字段名出自前者）：
 
 - **一致（逐字相同，可放心引用）**：`enum midr_trigger_type`（5 个 trigger）、`enum midr_decision_type`（RECOMMEND/JOIN/LEAVE/SPLIT/CREATE）、`struct midr_cluster_decision`、`struct midr_node_evidence`。
 - **`struct bgp_midr` 相对 spec 精简版多出的字段**（读代码定位用）：`local_capabilities` / `rep_dir`（替 spec 的 `group_reps`）/ `cl_callback` / `local_transport_addr` + `transport_addr_set` + `shutdown` / `join_in_progress` + `join_phase`；`struct midr_node_entry` 多出 `is_adjacent`（邻居标记）。

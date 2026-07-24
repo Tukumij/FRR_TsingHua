@@ -3,6 +3,7 @@
 > **🗄️ 2026-07-21 已过时（仅留档）**：本文判据基于假 CL（同步 stub、秒级拍板、"CREATE 走不到"）。
 > 2026-07-18 真 CL 合并后节奏与阈值全变（两段各 60s 热身、好链路 ≥5 条才 JOIN），本文判据失效。
 > **现行 clab 回归见 `docs/midr-clab-regression.md`**（12 节点拓扑 + 双轮判据）。历史内容原样保留。
+> 另：07-23 起 I-5 去抖已重新接通稳态 `NODE_CHANGE`（真变化时会发），本文 ④"稳态探测永不惊动 CL"判据同样失效，见 `docs/decisions/midr-i5-debounce.md`——排障时勿把正常去抖触发的 NODE_CHANGE 误判为回归。
 
 > **⚠ 2026-07-10 更新**：列表交换（REP_LIST/MEMBER_LIST）已迁 **TCP 短连接**（PEER_REQUEST 仍
 > UDP），本文的日志判据文案不变（迁移时刻意保留），但两点须知：① join 的列表请求走 TCP 5859，

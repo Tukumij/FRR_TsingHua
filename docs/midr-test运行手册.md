@@ -3,15 +3,29 @@
 > `frr-nss/midr-test/` 是队友随 `feat/nd-pm-cl` 分支提交的两套功能测试（合并时整目录新增）。
 > 两套测试**都直接使用仓库里刚编译出的 bgpd 二进制**（`bgpd/.libs/bgpd`），没有容器、没有 docker cp、没有 frrinit restart——**改完代码 `make bgpd/bgpd` 重编，下一次运行自动就是新代码**。这一点与我们 TsingHua 的 containerlab 流程（deploy + cp + restart）完全不同，别混。
 > 本手册基于 2026-07-18 合并验证时的实跑经验写成，坑都踩过一遍。
+>
+> ⚠ **测的是哪份 bgpd**：同一套测试脚本在 `/home/tukumi/SYN/frr-nss/midr-test/` 与本仓库 `frr/midr-test/` 各有一份（逐字节相同，只日志目录不同）。跑哪份 = 验证哪边编译出的 bgpd。若你刚改的是 TsingHua `frr/`，就把下文所有 `/home/tukumi/SYN/frr-nss/...` 路径换成 `/home/scripts/TsingHua/frr/...`，否则测的是 frr-nss 那份旧二进制。
 
 ## 0. 环境前置（每次跑前按顺序过一遍）
 
 | # | 检查项 | 命令 | 说明 |
 |---|--------|------|------|
 | 1 | 编译最新 | `cd /home/tukumi/SYN/frr-nss && make bgpd/bgpd -j$(nproc)` | 测试用 `bgpd/.libs/bgpd`，重编=部署 |
-| 2 | ⚠ **停宿主 FRR** | `systemctl stop frr`，验证 `pgrep zebra` 为空 | **不停必全灭**，原因见 §4 坑 1；测完 `systemctl start frr` 恢复 |
-| 3 | root | whoami | netns / tc / rattan 都要 |
-| 4 | pm-test 依赖 | `rattan --version`（0.1.1）、`which iperf3` | 安装方法见 §3 |
+| 2 | ⚠ **停宿主 FRR** | `systemctl stop frr` 后 `systemctl is-active frr` 应为 inactive、`pgrep zebra` 为空 | **不停必全灭**，原因见 §4 坑 1；宿主 FRR 是 enabled，**宿主重启会自启**，故每轮跑前都查一遍；测完 `systemctl start frr` 恢复 |
+| 3 | ⚠ **清上一轮残留** | 见下方"清理三件套" | 不清会：残留 bgpd 锁 pid 起不来 / 旧日志致假 PASS（坑 7）/ bgpd.db 种子污染（坑 9） |
+| 4 | root | whoami | netns / tc / rattan 都要 |
+| 5 | pm-test 依赖 | `rattan --version`（0.1.1）、`which iperf3` | 安装方法见 §3 |
+
+**清理三件套**（cl-test 跑前，在 `midr-test/cl-test/` 下执行）：
+
+```bash
+pkill -9 -f "[l]ibs/bgpd"          # 杀残留 bgpd。⚠ 方括号写法防脚本自杀（坑 8）
+rm -f /tmp/bgpd-cl-*.pid           # 清残留锁 pid，否则新实例起不来
+rm -f logs/*.log                   # 清旧日志，否则上轮 JOIN 行让本轮 t=0 即假 PASS（坑 7）
+# 清自己的 netns（若 teardown 没清干净）：只删 ns-*，
+#   ⛔ 绝不用 `ip -all netns delete`——会连 clab-* 一起删、毁掉 containerlab 拓扑
+for ns in $(ip netns list | awk '/^ns-/{print $1}'); do ip netns del "$ns"; done
+```
 
 ## 1. 两套测试是什么（30 秒总览）
 
@@ -72,6 +86,8 @@ cp logs/*.log <存档目录>/   # ⚠ 先存档：teardown 最后一行会 rm lo
 bash teardown.sh            # 杀 bgpd + 删 netns
 ```
 
+> ⚠ teardown 后仍需确认无 bgpd 残留：`pgrep -f "[l]ibs/bgpd"` 应为空（实测 teardown 有时杀不净、bgpd 残留并锁 `/tmp/bgpd-cl-*.pid`，下轮全起不来，坑 6）。有残留手动 `pkill -9 -f "[l]ibs/bgpd"`。
+
 ### 2.6 可选加测：你方架构点测（07-18 全绿的流程）
 
 拓扑活着时（teardown 前）用 vtysh 直连任一节点（unix socket 穿 netns，无需 `ip netns exec`）：
@@ -126,7 +142,10 @@ grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
 | 3 | teardown 删日志 | 复盘时日志没了 | `teardown.sh` 末行 `rm logs/*.log`——先存档再 teardown |
 | 4 | rattan gnu 版 glibc 不兼容 | `GLIBC_2.32 not found` | 用 musl 静态版 |
 | 5 | pm-test 日志跨轮追加 | 数据串轮 | 按时间戳分轮或轮前删 |
-| 6 | 8086 被占 | rattan HTTP API 起不来 | `ss -tlnp \| grep 8086` 先查 |
+| 6 | teardown 杀不净 bgpd | 残留进程锁 `/tmp/bgpd-cl-*.pid`，下轮全起不来 | teardown 后 `pgrep -f "[l]ibs/bgpd"` 应空，有残留手动 pkill（见 §2.5） |
+| 7 | **cl-test 旧日志致假 PASS** | 新一轮 t=0 就报 `✓ JOIN detected` | `run_test.sh` 只 `mkdir -p logs` 不清旧日志（脚本内确认），check 靠 grep JOIN 行——上轮的 JOIN 行会被当本轮命中。跑前 `rm -f logs/*.log`（清理三件套） |
+| 8 | pkill 自杀 | 清理命令把自己/父脚本一起杀 | 用方括号写法 `pkill -9 -f "[l]ibs/bgpd"`（`[l]` 使模式不匹配 pkill 命令行本身）；不带方括号的 `libs/bgpd` 会自匹配 |
+| 9 | **bgpd.db 全局共享** | 种子表跨实例/跨轮污染，自举误触发 | 9 实例 + 宿主 FRR 共用 `/var/lib/frr/bgpd.db` 的 `midr_bootstrap_seed`；测完清：`sqlite3 /var/lib/frr/bgpd.db 'DELETE FROM midr_bootstrap_seed;'` |
 
 ## 5. 与 TsingHua 10 节点 clab 老回归的关系
 
