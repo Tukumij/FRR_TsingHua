@@ -8,7 +8,9 @@ frr_northbound*
 /bgpd/test_bgp_table
 /bgpd/test_capability
 /bgpd/test_ecommunity
+/bgpd/test_midr_ip2asn_update
 /bgpd/test_midr_tier1
+/bgpd/test_midr_trace_parser
 /bgpd/test_mp_attr
 /bgpd/test_mpath
 /bgpd/test_packet

@@ -1062,27 +1062,52 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty,
 		"\n%sASN 相关(IP→ASN 与 Tier-1 路径判定,独立诊断工具箱):%s\n",
 		C_SEC, C_RST);
-	vty_out(vty, "    %smidr ip2asn file WORD%s  (全局 config 态)\n", C_CMD,
-		C_RST);
-	vty_out(vty, "        加载 IP→ASN 快照文件(CAIDA prefix2as 风格)\n");
-	vty_out(vty, "    %sno midr ip2asn file%s  (全局 config 态)\n", C_CMD,
-		C_RST);
+	vty_out(vty,
+		"    %smidr ip2asn file WORD [discard-runtime-updates]%s  (全局 config 态)\n",
+		C_CMD, C_RST);
+	vty_out(vty,
+		"        加载 IP→ASN 快照文件(CAIDA prefix2as 风格;库有增量脏数据时须带 discard)\n");
+	vty_out(vty,
+		"    %sno midr ip2asn file [discard-runtime-updates]%s  (全局 config 态)\n",
+		C_CMD, C_RST);
 	vty_out(vty, "        清空已加载的 IP→ASN 快照\n");
+	vty_out(vty,
+		"    %smidr ip2asn update file WORD [validate-only]%s  (enable 态)\n",
+		C_CMD, C_RST);
+	vty_out(vty,
+		"        事务化增量更新快照(ADD/REPLACE/DELETE,按 generation CAS 校验,可干跑)\n");
 	vty_out(vty, "    %sshow midr ip2asn%s\n", C_CMD, C_RST);
-	vty_out(vty, "        显示 IP→ASN 快照库状态(路径 / 条数)\n");
+	vty_out(vty,
+		"        显示 IP→ASN 快照库状态(条数 / generation / dirty / 更新审计)\n");
 	vty_out(vty, "    %sshow midr ip2asn <IP>%s\n", C_CMD, C_RST);
 	vty_out(vty, "        查单个 IP 属于哪个 ASN(最长前缀匹配)\n");
-	vty_out(vty, "    %sshow midr traceroute <IP>%s\n", C_CMD, C_RST);
+	vty_out(vty, "    %sshow midr traceroute <IP> [refresh]%s\n", C_CMD,
+		C_RST);
 	vty_out(vty,
-		"        现场 traceroute + 逐跳 ASN(⚠ 同步阻塞主线程,仅诊断用)\n");
-	vty_out(vty, "    %sshow midr tier1 <IP>%s\n", C_CMD, C_RST);
+		"        异步 traceroute + 逐跳 ASN:首问回 job id,稍后再问取结果;refresh 强制重测\n");
+	vty_out(vty, "    %sshow midr traceroute job WORD%s\n", C_CMD, C_RST);
+	vty_out(vty, "        按 job id 轮询在途/近期 traceroute 结果\n");
+	vty_out(vty, "    %sshow midr traceroute scheduler%s\n", C_CMD, C_RST);
 	vty_out(vty,
-		"        判到目标的路径是否过 Tier-1(auto:现场 traceroute,⚠ 同步阻塞)\n");
+		"        调度器状态与统计(本机不支持时 Ready 为 no,需 glibc>=2.34)\n");
+	vty_out(vty, "    %sshow midr tier1 <IP> [refresh]%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        判到目标的路径是否过 Tier-1(异步 traceroute,轮询语义同上)\n");
+	vty_out(vty, "    %sshow midr tier1 job WORD%s\n", C_CMD, C_RST);
+	vty_out(vty, "        按 job id 轮询 Tier-1 判定结果\n");
 	vty_out(vty,
 		"    %sshow midr tier1 <IP> observed-as-path ASN...%s\n", C_CMD,
 		C_RST);
 	vty_out(vty,
 		"        手动喂 ASN 序列判是否过 Tier-1(不触发 traceroute)\n");
+	vty_out(vty, "    %sclear midr traceroute cache [<IP>]%s  (enable 态)\n",
+		C_CMD, C_RST);
+	vty_out(vty, "        清 traceroute 结果缓存(全部或单目标)\n");
+	vty_out(vty,
+		"    %smidr traceroute concurrency|queue-limit|queue-timeout|timeout|cache ...%s  (全局 config 态)\n",
+		C_CMD, C_RST);
+	vty_out(vty,
+		"        调度器 7 项调参(并发/队列/超时/缓存 TTL 与容量,写 running-config)\n");
 }
 
 DEFUN(midr_help,
