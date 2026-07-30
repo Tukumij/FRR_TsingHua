@@ -27,7 +27,7 @@
 #include "log.h"
 
 #include "bgpd/bgpd.h"
-#include "bgpd/bgp_midr.h"
+#include "bgpd/bgp_midr_nds.h"
 #include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_pm.h" /* midr_pm_add_target（connect_group 启探测） */
 
@@ -40,13 +40,13 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_CTRL_PENDING, "MIDR ctrl pending peer-request");
 /* struct midr_ctrl_pending 定义已移至 bgp_midr_ctrl.h（show midr join 要展示
  * 未应答请求），MTYPE 仍留在本文件。 */
 
-static void midr_ctrl_send_req(struct bgp_midr *mi, struct in_addr dst,
+static void midr_ctrl_send_req(struct bgp_midr_nds *mi, struct in_addr dst,
 			       uint8_t type, uint32_t target_group);
 static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 				      uint8_t type, uint32_t target_group);
 static void midr_ctrl_send_peer_request(struct bgp *bgp,
 					const struct midr_node_entry *entry);
-static void midr_ctrl_drop_pending(struct bgp_midr *mi, uint8_t type);
+static void midr_ctrl_drop_pending(struct bgp_midr_nds *mi, uint8_t type);
 
 static void midr_ctrl_member_probe_done_cb(struct event *t)
 {
@@ -97,7 +97,7 @@ const char *midr_ctrl_msg_type_str(uint8_t type)
 void midr_ctrl_fill_msg(struct bgp *bgp, struct midr_ctrl_msg *msg, uint8_t type,
 			uint32_t target_group)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	memset(msg, 0, sizeof(*msg));
 	msg->version = MIDR_CTRL_MSG_VERSION;
@@ -110,7 +110,7 @@ void midr_ctrl_fill_msg(struct bgp *bgp, struct midr_ctrl_msg *msg, uint8_t type
 
 /* Low-level send: build a request frame (PEER_REQUEST / REP_LIST_REQ /
  * MEMBER_LIST_REQ) carrying our identity and unicast it. */
-static void midr_ctrl_send_req(struct bgp_midr *mi, struct in_addr dst,
+static void midr_ctrl_send_req(struct bgp_midr_nds *mi, struct in_addr dst,
 			       uint8_t type, uint32_t target_group)
 {
 	struct midr_ctrl_msg msg = {};
@@ -141,7 +141,7 @@ static void midr_ctrl_request_attempt(struct bgp *bgp, struct in_addr dst,
 				      uint8_t type, uint32_t target_group)
 {
 	if (type == MIDR_CTRL_PEER_REQUEST)
-		midr_ctrl_send_req(bgp->midr_info, dst, type, target_group);
+		midr_ctrl_send_req(bgp->midr_nds_info, dst, type, target_group);
 	else
 		midr_ctrl_tcp_client_start(bgp, dst, type, target_group);
 }
@@ -150,7 +150,7 @@ static void midr_ctrl_request_attempt(struct bgp *bgp, struct in_addr dst,
 static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 				      uint8_t type, uint32_t target_group)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *node;
 	struct midr_ctrl_pending *p;
 
@@ -186,7 +186,7 @@ static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 void midr_ctrl_send_rep_request(struct bgp *bgp,
 				struct in_addr bootstrap_transport)
 {
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 	midr_ctrl_enqueue_request(bgp, bootstrap_transport,
 				  MIDR_CTRL_REP_LIST_REQ, 0);
@@ -197,7 +197,7 @@ void midr_ctrl_send_rep_request(struct bgp *bgp,
 void midr_ctrl_send_member_request(struct bgp *bgp, struct in_addr rep_transport,
 				   uint32_t group_id)
 {
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 	midr_ctrl_enqueue_request(bgp, rep_transport, MIDR_CTRL_MEMBER_LIST_REQ,
 				  group_id);
@@ -211,19 +211,19 @@ void midr_ctrl_send_member_request(struct bgp *bgp, struct in_addr rep_transport
  * request/response round trip. One-way, fire-and-forget — same frame as
  * MIDR_CTRL_ANNOUNCE's existing use from midr_ctrl_recv_member_list(), just
  * exposed for callers outside this file (e.g. midr_join_on_rep_list() in
- * bgp_midr.c, which needs to announce to *every* rep in the directory, not
+ * bgp_midr_nds.c, which needs to announce to *every* rep in the directory, not
  * only the bootstrap that already received a REP_LIST_REQ from us).
  */
 void midr_ctrl_send_announce(struct bgp *bgp, struct in_addr dst)
 {
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
-	midr_ctrl_send_req(bgp->midr_info, dst, MIDR_CTRL_ANNOUNCE, 0);
+	midr_ctrl_send_req(bgp->midr_nds_info, dst, MIDR_CTRL_ANNOUNCE, 0);
 	MIDR_FLOW_LOG("midr_ctrl: sent ANNOUNCE to %pI4", &dst);
 }
 
 /* Drop all pending retransmits of a given request type (response arrived). */
-static void midr_ctrl_drop_pending(struct bgp_midr *mi, uint8_t type)
+static void midr_ctrl_drop_pending(struct bgp_midr_nds *mi, uint8_t type)
 {
 	struct listnode *node, *nnode;
 	struct midr_ctrl_pending *p;
@@ -242,7 +242,7 @@ static void midr_ctrl_drop_pending(struct bgp_midr *mi, uint8_t type)
 static void midr_ctrl_send_peer_request(struct bgp *bgp,
 					const struct midr_node_entry *entry)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct prefix locator;
 
 	midr_node_get_locator(entry, &locator);
@@ -264,7 +264,7 @@ static void midr_ctrl_send_peer_request(struct bgp *bgp,
 static void midr_ctrl_retx_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *node, *nnode;
 	struct midr_ctrl_pending *p;
 	struct in_addr rep_failed = { 0 }; /* §8.32：本轮死心的 REP_LIST_REQ 目标 */
@@ -367,7 +367,7 @@ static bool midr_ctrl_rep_list_contains(const struct stream *s, uint32_t count,
 static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 					       struct in_addr dst)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct list *derived = list_new();
 	struct stream *s;
 	struct listnode *node;
@@ -457,7 +457,7 @@ static struct stream *midr_ctrl_build_member_list(struct bgp *bgp,
 						  struct in_addr dst,
 						  uint32_t group_id)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct stream *s;
 	struct list *members;
 	struct listnode *node;
@@ -524,7 +524,7 @@ static struct stream *midr_ctrl_build_member_list(struct bgp *bgp,
 static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 				    ssize_t n)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	const struct midr_ctrl_list_hdr *hdr =
 		(const struct midr_ctrl_list_hdr *)buf;
 	const struct midr_ctrl_rep_item *items;
@@ -562,7 +562,7 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 				       ssize_t n)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	const struct midr_ctrl_list_hdr *hdr =
 		(const struct midr_ctrl_list_hdr *)buf;
 	const struct midr_ctrl_member_item *items;
@@ -630,7 +630,7 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 					size_t len, struct in_addr remote)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct midr_ctrl_msg msg;
 
 	if (!mi)
@@ -735,7 +735,7 @@ void midr_ctrl_on_tcp_response(struct bgp *bgp, uint8_t req_type,
 static void midr_ctrl_udp_recv(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	uint8_t buf[sizeof(struct midr_ctrl_msg)];
 	struct midr_ctrl_msg msg;
 	ssize_t n;
@@ -823,7 +823,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 
 void midr_ctrl_init(struct bgp *bgp)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct sockaddr_in sa = {};
 	int sock;
 
@@ -865,7 +865,7 @@ void midr_ctrl_init(struct bgp *bgp)
 
 void midr_ctrl_finish(struct bgp *bgp)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *node, *nnode;
 	struct midr_ctrl_pending *p;
 
@@ -913,7 +913,7 @@ void midr_ctrl_finish(struct bgp *bgp)
  */
 void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	/*
 	 * Stamp ownership FIRST: this is the single point both the auto-connect
@@ -1094,7 +1094,7 @@ static void midr_try_disconnect(struct bgp *bgp,
 }
 
 /* ------------------------------------------------------------------ */
-/* Public interface (called from bgp_midr.c / NDS)                     */
+/* Public interface (called from bgp_midr_nds.c / NDS)                     */
 /* ------------------------------------------------------------------ */
 
 void midr_ctrl_on_node_remove(struct bgp *bgp, struct midr_node_entry *entry)
@@ -1116,10 +1116,10 @@ int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id)
 	struct midr_node_entry *entry;
 	int count = 0;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return 0;
 
-	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
 		if (entry->is_self)
 			continue;
 		if (entry->group_id != group_id)

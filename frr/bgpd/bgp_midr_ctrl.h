@@ -2,7 +2,7 @@
 /*
  * MIDR Control Layer
  *
- * Bridges the MIDR node table (bgp_midr.c / NDS) and the BGP peer FSM.
+ * Bridges the MIDR node table (bgp_midr_nds.c / NDS) and the BGP peer FSM.
  * Evaluates peering policy and drives peer_remote_as() / peer_delete()
  * based on node table events.
  */
@@ -15,7 +15,7 @@
 #include <netinet/in.h>
 
 struct bgp;
-struct bgp_midr;
+struct bgp_midr_nds;
 struct midr_node_entry;
 struct peer;
 struct stream;
@@ -98,7 +98,7 @@ struct midr_ctrl_member_item {
 };
 
 /* A pending request to retransmit (keyed by destination + type).  Lives in
- * bgp_midr->ctrl_pending; exposed here so `show midr join` can render the
+ * bgp_midr_nds->ctrl_pending; exposed here so `show midr join` can render the
  * not-yet-answered requests.
  * retries_left 语义: PEER_REQUEST 计 UDP 重发次数; 列表类 (REP_LIST_REQ /
  * MEMBER_LIST_REQ) 迁 TCP 后计 "TCP 短连接尝试次数" (retx tick 遇在途连接
@@ -113,12 +113,12 @@ struct midr_ctrl_pending {
 /* Human-readable name of an enum midr_ctrl_msg_type value (for logs/show). */
 extern const char *midr_ctrl_msg_type_str(uint8_t type);
 
-/* Open / close the control-channel UDP socket (called from bgp_midr_init/finish). */
+/* Open / close the control-channel UDP socket (called from bgp_midr_nds_init/finish). */
 extern void midr_ctrl_init(struct bgp *bgp);
 extern void midr_ctrl_finish(struct bgp *bgp);
 
 /*
- * Called by bgp_midr.c (NDS) to initiate a (multi-hop eBGP + BGP-LS) session to
+ * Called by bgp_midr_nds.c (NDS) to initiate a (multi-hop eBGP + BGP-LS) session to
  * a node, after NDS has decided to peer.  Dedups against an existing peer and
  * sends a reverse PEER_REQUEST so the far end peers back.
  */
@@ -143,7 +143,7 @@ extern void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
 extern bool midr_nds_peer_is_overlay(struct peer *peer);
 
 /*
- * Called by bgp_midr.c (NDS) before a node entry is removed (withdraw or
+ * Called by bgp_midr_nds.c (NDS) before a node entry is removed (withdraw or
  * expiry). Tears down the dynamically-created BGP session if one exists.
  */
 extern void midr_ctrl_on_node_remove(struct bgp *bgp,
@@ -241,7 +241,7 @@ extern void midr_ctrl_tcp_client_start(struct bgp *bgp, struct in_addr dst,
 
 /* 重试定时器查询: 到 dst 的 type 请求是否已有在途 TCP 连接 (在途则本轮不减
  * retries_left，避免虚耗重试数)。 */
-extern bool midr_ctrl_tcp_client_inflight(struct bgp_midr *mi,
+extern bool midr_ctrl_tcp_client_inflight(struct bgp_midr_nds *mi,
 					  struct in_addr dst, uint8_t type);
 
 #endif /* _FRR_BGP_MIDR_CTRL_H */

@@ -38,7 +38,7 @@
 #include "log.h"
 
 #include "bgpd/bgpd.h"
-#include "bgpd/bgp_midr.h"
+#include "bgpd/bgp_midr_nds.h"
 #include "bgpd/bgp_midr_ctrl.h"
 
 DEFINE_MTYPE_STATIC(BGPD, MIDR_CTRL_TCP_CONN, "MIDR ctrl TCP connection");
@@ -106,7 +106,7 @@ static void midr_tcp_su_from_in_addr(union sockunion *su, struct in_addr a)
 static struct midr_ctrl_tcp_conn *
 midr_ctrl_tcp_conn_new(struct bgp *bgp, int fd, enum midr_ctrl_conn_role role)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct midr_ctrl_tcp_conn *conn;
 	size_t ibuf_init;
 
@@ -136,7 +136,7 @@ midr_ctrl_tcp_conn_new(struct bgp *bgp, int fd, enum midr_ctrl_conn_role role)
  * 调用方在此之后必须立即 return (回调内不得再访问 conn)。 */
 static void midr_ctrl_tcp_conn_close(struct midr_ctrl_tcp_conn *conn)
 {
-	struct bgp_midr *mi = conn->bgp->midr_info;
+	struct bgp_midr_nds *mi = conn->bgp->midr_nds_info;
 
 	event_cancel(&conn->t_read);
 	event_cancel(&conn->t_write);
@@ -386,7 +386,7 @@ static void midr_ctrl_tcp_connect_check(struct event *t)
 void midr_ctrl_tcp_client_start(struct bgp *bgp, struct in_addr dst,
 				uint8_t type, uint32_t target_group)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *node;
 	struct midr_ctrl_tcp_conn *c;
 	struct midr_ctrl_tcp_conn *conn;
@@ -461,7 +461,7 @@ void midr_ctrl_tcp_client_start(struct bgp *bgp, struct in_addr dst,
 	}
 }
 
-bool midr_ctrl_tcp_client_inflight(struct bgp_midr *mi, struct in_addr dst,
+bool midr_ctrl_tcp_client_inflight(struct bgp_midr_nds *mi, struct in_addr dst,
 				   uint8_t type)
 {
 	struct listnode *node;
@@ -485,7 +485,7 @@ bool midr_ctrl_tcp_client_inflight(struct bgp_midr *mi, struct in_addr dst,
 static void midr_ctrl_tcp_accept(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct midr_ctrl_tcp_conn *conn;
 	union sockunion su;
 	int client_fd;
@@ -520,7 +520,7 @@ static void midr_ctrl_tcp_accept(struct event *t)
 
 static void midr_ctrl_tcp_listen(struct bgp *bgp)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct sockaddr_in sa = {};
 	int sock;
 
@@ -562,7 +562,7 @@ static void midr_ctrl_tcp_listen(struct bgp *bgp)
 
 void midr_ctrl_tcp_init(struct bgp *bgp)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	if (!mi)
 		return;
@@ -576,7 +576,7 @@ void midr_ctrl_tcp_init(struct bgp *bgp)
 
 void midr_ctrl_tcp_finish(struct bgp *bgp)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *node;
 
 	if (!mi)

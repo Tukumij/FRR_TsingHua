@@ -28,7 +28,7 @@
 #include "linklist.h"
 
 #include "bgpd/bgpd.h"
-#include "bgpd/bgp_midr.h"
+#include "bgpd/bgp_midr_nds.h"
 #include "bgpd/bgp_midr_cl.h"
 
 /* ===========================================================================
@@ -117,8 +117,8 @@ static bool cl_link_is_good_for_join(const struct midr_link_entry *link)
  * 比较两组长期指标，判断 cand 是否优于 best：
  *   优先级：RTT 更低 > 丢包率更低 > 带宽分数更高（与 group-demo 一致）。
  */
-static bool cl_metrics_is_better(const struct midr_link_metrics *cand,
-				  const struct midr_link_metrics *best)
+static bool cl_metrics_is_better(const struct midr_nds_link_metrics *cand,
+				  const struct midr_nds_link_metrics *best)
 {
 	if (cand->rtt_us != best->rtt_us)
 		return cand->rtt_us < best->rtt_us;
@@ -160,7 +160,7 @@ static uint32_t cl_max_group_id(const struct midr_global_view *gv)
 static void cl_handle_rep_probe_done(struct bgp *bgp,
 				     const struct midr_global_view *gv)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *n;
 	struct midr_rep_entry *r;
 	struct midr_rep_entry *best_rep = NULL;
@@ -290,7 +290,7 @@ static size_t cl_count_good_member_links(const struct bgp *bgp,
 static void cl_handle_member_probe_done(struct bgp *bgp,
 					const struct midr_global_view *gv)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	uint32_t target_gid = mi->join_group_id;
 	uint32_t worst_rtt = 0;
 	double worst_loss = 0.0;
@@ -338,7 +338,7 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 				   enum midr_trigger_type trigger,
 				   const struct midr_global_view *gv)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	if (!mi || !gv)
 		return;
@@ -407,8 +407,8 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 
 void midr_cl_register_callback(struct bgp *bgp, midr_global_view_cb cb)
 {
-	if (bgp && bgp->midr_info)
-		bgp->midr_info->cl_callback = cb;
+	if (bgp && bgp->midr_nds_info)
+		bgp->midr_nds_info->cl_callback = cb;
 }
 
 void midr_cl_init(struct bgp *bgp)

@@ -21,10 +21,10 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls.h"
-#include "bgpd/bgp_midr.h"
+#include "bgpd/bgp_midr_nds.h"
 #include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_pm.h"
-#include "bgpd/bgp_midr_vty.h"
+#include "bgpd/bgp_midr_nds_vty.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_nexthop.h"
 #include "bgpd/bgp_table.h"
@@ -40,7 +40,7 @@ static bool midr_view_has_remote_nodes(struct bgp *bgp)
 {
 	struct midr_node_entry *entry;
 
-	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry)
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry)
 		if (!entry->is_self)
 			return true;
 
@@ -60,13 +60,13 @@ DEFUN(midr_group_id,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
 	uint32_t gid = (uint32_t)atol(argv[2]->arg);
-	uint32_t old_gid = bgp->midr_info->local_group_id;
+	uint32_t old_gid = bgp->midr_nds_info->local_group_id;
 
 	midr_nds_set_group_id(bgp, gid);
 
@@ -110,7 +110,7 @@ DEFUN(midr_session,
 	struct peer *peer;
 	int ret;
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -244,12 +244,12 @@ DEFUN(midr_role_bootstrap,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities |
+	midr_nds_set_capability(bgp, bgp->midr_nds_info->local_capabilities |
 					     MIDR_CAP_BOOTSTRAP);
 	vty_out(vty, "MIDR role bootstrap set\n");
 	return CMD_SUCCESS;
@@ -265,12 +265,12 @@ DEFUN(no_midr_role_bootstrap,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities &
+	midr_nds_set_capability(bgp, bgp->midr_nds_info->local_capabilities &
 					     ~MIDR_CAP_BOOTSTRAP);
 	vty_out(vty, "MIDR role bootstrap cleared\n");
 	return CMD_SUCCESS;
@@ -289,12 +289,12 @@ DEFUN(midr_role_group_rep,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities |
+	midr_nds_set_capability(bgp, bgp->midr_nds_info->local_capabilities |
 					     MIDR_CAP_GROUP_REP);
 	vty_out(vty, "MIDR role group-rep set\n");
 	return CMD_SUCCESS;
@@ -310,12 +310,12 @@ DEFUN(no_midr_role_group_rep,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	midr_nds_set_capability(bgp, bgp->midr_info->local_capabilities &
+	midr_nds_set_capability(bgp, bgp->midr_nds_info->local_capabilities &
 					     ~MIDR_CAP_GROUP_REP);
 	vty_out(vty, "MIDR role group-rep cleared\n");
 	return CMD_SUCCESS;
@@ -343,7 +343,7 @@ DEFUN(midr_rep,
 	struct in_addr rep_transport;
 	as_t asn = (as_t)atol(argv[7]->arg);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -374,7 +374,7 @@ DEFUN(no_midr_rep,
 	uint32_t gid = (uint32_t)atol(argv[4]->arg);
 	struct in_addr rep_transport;
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -409,7 +409,7 @@ DEFUN(midr_bootstrap,
 	union sockunion su;
 	as_t asn = (as_t)atol(argv[4]->arg);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -437,7 +437,7 @@ DEFUN(no_midr_bootstrap,
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	union sockunion su;
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -475,7 +475,7 @@ DEFUN(midr_transport_address,
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	struct in_addr addr;
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -485,8 +485,8 @@ DEFUN(midr_transport_address,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	bgp->midr_info->local_transport_addr = addr;
-	bgp->midr_info->transport_addr_set = true;
+	bgp->midr_nds_info->local_transport_addr = addr;
+	bgp->midr_nds_info->transport_addr_set = true;
 	midr_propagate_self(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* +TLV 1188 */
 
 	/* Open PM socket now that we have an address to bind to.  midr_pm_init()
@@ -508,13 +508,13 @@ DEFUN(no_midr_transport_address,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	bgp->midr_info->transport_addr_set = false;
-	bgp->midr_info->local_transport_addr.s_addr = INADDR_ANY;
+	bgp->midr_nds_info->transport_addr_set = false;
+	bgp->midr_nds_info->local_transport_addr.s_addr = INADDR_ANY;
 	midr_propagate_self(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* -TLV 1188 */
 
 	vty_out(vty, "MIDR transport-address cleared\n");
@@ -533,12 +533,12 @@ DEFUN(midr_shutdown,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	bgp->midr_info->shutdown = true; /* keepalive will stop re-originating */
+	bgp->midr_nds_info->shutdown = true; /* keepalive will stop re-originating */
 	midr_propagate_self(bgp, MIDR_ORIGIN_LEAVE); /* withdraw: we are leaving */
 
 	vty_out(vty, "MIDR: gracefully shut down (Node NLRI withdrawn)\n");
@@ -554,12 +554,12 @@ DEFUN(no_midr_shutdown,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	bgp->midr_info->shutdown = false;
+	bgp->midr_nds_info->shutdown = false;
 	midr_propagate_self(bgp, MIDR_ORIGIN_REJOIN); /* re-announce ourselves */
 
 	vty_out(vty, "MIDR: resumed (Node NLRI re-originated)\n");
@@ -608,7 +608,7 @@ static void midr_show_node_table(struct vty *vty, struct bgp *bgp,
 		"------------------", "------------------", "--------",
 		"----------", "--------", "------------");
 
-	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
 		bool active = entry->is_self ||
 			      (now - entry->last_seen) <= MIDR_NODE_EXPIRE_TIME;
 		char taddr[INET_ADDRSTRLEN];
@@ -647,7 +647,7 @@ DEFUN(show_midr_nodes,
 		return CMD_WARNING;
 	}
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -673,7 +673,7 @@ DEFUN(show_midr_reps,
 		return CMD_WARNING;
 	}
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -684,10 +684,10 @@ DEFUN(show_midr_reps,
 	 * 分"全网视图"(上表, 按位推导)与"本地目录"(本段); 手配/学来的区分标
 	 * 记是未来项 F (from_config)。 */
 	vty_out(vty, "\nLocal rep directory (rep_dir, served first in REP_LIST):\n");
-	if (list_isempty(bgp->midr_info->rep_dir))
+	if (list_isempty(bgp->midr_nds_info->rep_dir))
 		vty_out(vty, "  (none)\n");
 	else
-		for (ALL_LIST_ELEMENTS_RO(bgp->midr_info->rep_dir, node, r)) {
+		for (ALL_LIST_ELEMENTS_RO(bgp->midr_nds_info->rep_dir, node, r)) {
 			char rid_buf[INET_ADDRSTRLEN] = "-";
 
 			if (r->rep_rid.s_addr != INADDR_ANY)
@@ -715,7 +715,7 @@ DEFUN(show_midr_bootstraps,
 		return CMD_WARNING;
 	}
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
@@ -795,12 +795,12 @@ DEFUN(show_midr_neighbors,
 		return CMD_WARNING;
 	}
 
-	if (!bgp->midr_info) {
+	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	nodes = &bgp->midr_info->global_view->nodes;
+	nodes = &bgp->midr_nds_info->global_view->nodes;
 
 	vty_out(vty, "%-18s %-8s %-14s %-10s %s\n",
 		"Neighbor", "ASN", "State", "Group-ID", "Capabilities");
@@ -900,15 +900,15 @@ DEFUN(show_midr_join,
       "Show MIDR new-node join state\n")
 {
 	struct bgp *bgp = bgp_get_default();
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_ctrl_pending *pend;
 
-	if (!bgp || !bgp->midr_info) {
+	if (!bgp || !bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	/* §8.32：bootstrap 候选清单（手配在前、种子在后，当前尝试标 <- trying、
 	 * 已失败标 failed）。未配也继续输出：稳态的 PEER_REQUEST pending 与
@@ -1128,7 +1128,7 @@ DEFUN(midr_help,
 /* Registration                                                        */
 /* ------------------------------------------------------------------ */
 
-void bgp_midr_vty_init(void)
+void bgp_midr_nds_vty_init(void)
 {
 	install_element(BGP_NODE, &midr_group_id_cmd);
 	install_element(BGP_NODE, &midr_session_cmd);

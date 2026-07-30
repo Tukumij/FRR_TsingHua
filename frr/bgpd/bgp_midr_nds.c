@@ -2,7 +2,7 @@
 /*
  * MIDR core (NDS - Neighbor Discovery & Selection).
  *
- * Owns bgp->midr_info: the global view (node/link/group tables), the
+ * Owns bgp->midr_nds_info: the global view (node/link/group tables), the
  * node-table keepalive/expire timers (migrated from the old
  * bgp_midr_node.c), and the internal interfaces I-3 / I-5 / I-7 plus the
  * BGP-LS export E-1.
@@ -25,7 +25,8 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_ls_nlri.h"
-#include "bgpd/bgp_midr.h"
+#include "bgpd/bgp_midr_nds.h"
+#include "bgpd/bgp_midr_nds_facts.h"
 #include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_cl.h"
 #include "bgpd/bgp_midr_pm.h"
@@ -212,7 +213,7 @@ static bool midr_discovery_filter(struct bgp *bgp, struct midr_node_entry *entry
 static bool midr_discovery_should_peer(struct bgp *bgp,
 				       const struct midr_node_entry *entry)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	return entry->group_id != 0 && entry->group_id == mi->local_group_id;
 }
@@ -230,7 +231,7 @@ static void midr_nds_detach_node(struct bgp *bgp, struct midr_node_entry *entry,
 				 enum midr_stop_reason reason,
 				 bool teardown_session)
 {
-	struct midr_global_view *gv = bgp->midr_info->global_view;
+	struct midr_global_view *gv = bgp->midr_nds_info->global_view;
 	struct prefix locator;
 
 	midr_node_get_locator(entry, &locator);
@@ -313,10 +314,10 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 	bool group_changed = false; /* 群号本次实际变了（对端改组对称反应用） */
 	uint32_t prev_gid = 0;	    /* 变更前的群号（仅 group_changed 时有效） */
 
-	if (!bgp || !bgp->midr_info || !nlri || !ls_attr)
+	if (!bgp || !bgp->midr_nds_info || !nlri || !ls_attr)
 		return;
 
-	gv = bgp->midr_info->global_view;
+	gv = bgp->midr_nds_info->global_view;
 	midr_prefix_from_in_addr(&key.node_id,
 				 nlri->nlri_data.node.local_node.bgp_router_id);
 
@@ -386,7 +387,7 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 			 * 跟着重收敛，不必等 CL。判据复用 should_peer（本群且群号非 0）。
 			 */
 			if (group_changed) {
-				struct bgp_midr *mi = bgp->midr_info;
+				struct bgp_midr_nds *mi = bgp->midr_nds_info;
 				bool was_mine = (prev_gid != 0 &&
 						 prev_gid == mi->local_group_id);
 				bool now_mine =
@@ -426,10 +427,10 @@ void midr_nds_on_node_withdraw(struct bgp *bgp, struct bgp_ls_nlri *nlri)
 	struct midr_node_entry key = {};
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info || !nlri)
+	if (!bgp || !bgp->midr_nds_info || !nlri)
 		return;
 
-	gv = bgp->midr_info->global_view;
+	gv = bgp->midr_nds_info->global_view;
 	midr_prefix_from_in_addr(&key.node_id,
 				 nlri->nlri_data.node.local_node.bgp_router_id);
 
@@ -460,10 +461,10 @@ void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,
 	struct midr_node_entry key = {};
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 
-	gv = bgp->midr_info->global_view;
+	gv = bgp->midr_nds_info->global_view;
 	midr_prefix_from_in_addr(&key.node_id, rid);
 
 	entry = midr_node_hash_find(&gv->nodes, &key);
@@ -500,10 +501,10 @@ void midr_nds_learn_requester(struct bgp *bgp, struct in_addr rid, as_t asn,
 	struct midr_node_entry key = {};
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 
-	gv = bgp->midr_info->global_view;
+	gv = bgp->midr_nds_info->global_view;
 	midr_prefix_from_in_addr(&key.node_id, rid);
 
 	entry = midr_node_hash_find(&gv->nodes, &key);
@@ -529,10 +530,10 @@ void midr_nds_local_node_update(struct bgp *bgp)
 	struct midr_node_entry key = {};
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 
-	gv = bgp->midr_info->global_view;
+	gv = bgp->midr_nds_info->global_view;
 	midr_prefix_from_in_addr(&key.node_id, bgp->router_id);
 
 	entry = midr_node_hash_find(&gv->nodes, &key);
@@ -544,10 +545,10 @@ void midr_nds_local_node_update(struct bgp *bgp)
 	}
 
 	entry->asn = bgp->as;
-	entry->group_id = bgp->midr_info->local_group_id;
-	entry->capabilities = bgp->midr_info->local_capabilities;
-	if (bgp->midr_info->transport_addr_set) {
-		entry->transport_addr = bgp->midr_info->local_transport_addr;
+	entry->group_id = bgp->midr_nds_info->local_group_id;
+	entry->capabilities = bgp->midr_nds_info->local_capabilities;
+	if (bgp->midr_nds_info->transport_addr_set) {
+		entry->transport_addr = bgp->midr_nds_info->local_transport_addr;
 		entry->has_transport_addr = true;
 	}
 	entry->last_seen = monotime(NULL);
@@ -556,10 +557,10 @@ void midr_nds_local_node_update(struct bgp *bgp)
 
 void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 {
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 
-	bgp->midr_info->local_capabilities = new_caps;
+	bgp->midr_nds_info->local_capabilities = new_caps;
 	midr_propagate_self(bgp, MIDR_ORIGIN_CAP_UPDATE);
 }
 
@@ -585,7 +586,7 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
  */
 static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	uint32_t old_gid = mi->local_group_id;
 	struct midr_node_entry *entry;
 	struct listnode *rn;
@@ -647,11 +648,11 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 
 void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	/* old==new 短路：无变化不折腾会话。 */
 	if (mi->local_group_id == new_gid) {
@@ -722,11 +723,11 @@ static const char *midr_origin_reason_str(enum midr_origin_reason reason)
  */
 void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	if (reason == MIDR_ORIGIN_LEAVE) {
 		bgp_ls_withdraw_bgp_node(bgp);
@@ -757,7 +758,7 @@ void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 static void midr_expire_check_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct midr_node_entry *entry;
 	time_t now = monotime(NULL);
 
@@ -789,7 +790,7 @@ static void midr_expire_check_timer(struct event *t)
 static void midr_keepalive_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	/* The shutdown guard lives in midr_propagate_self() now, so a graceful
 	 * `midr shutdown` is not undone by this 5s refresh. */
@@ -815,7 +816,7 @@ static void midr_join_rep_probe_done_cb(struct event *t)
 static void midr_periodic_sync_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct midr_node_entry *entry;
 
 	midr_nds_notify_cl(bgp, MIDR_TRIGGER_PERIODIC_SYNC);
@@ -881,7 +882,7 @@ struct peer *midr_node_established_peer(struct bgp *bgp,
  * 四条必发条件：
  *   1. FIRST     首次（还没发过）——邻居的第一条 1186 不能等；
  *   2. STATUS    status 跳变——UP/DEGRADED/DOWN 变化永远是大事，DOWN 必须立刻广播；
- *   3. THRESHOLD 任一指标超阈值（阈值与取值理由见 bgp_midr.h 的 MIDR_DEBOUNCE_*）；
+ *   3. THRESHOLD 任一指标超阈值（阈值与取值理由见 bgp_midr_nds.h 的 MIDR_DEBOUNCE_*）；
  *   4. PERIODIC  距上次发送 ≥ MIDR_DEBOUNCE_MAX_SILENCE 秒的兜底重发。不新增
  *                定时器：I-5 每秒都进来，顺路查一下时间即可。
  *
@@ -907,9 +908,9 @@ static bool midr_debounce_is_real_change(enum midr_debounce_reason r)
 static enum midr_debounce_reason
 midr_nds_e1_should_send(const struct midr_link_entry *link,
 			enum midr_link_status new_status,
-			const struct midr_link_metrics *cur, time_t now)
+			const struct midr_nds_link_metrics *cur, time_t now)
 {
-	const struct midr_link_metrics *snap = &link->sent_metrics;
+	const struct midr_nds_link_metrics *snap = &link->sent_metrics;
 	uint32_t rtt_delta;
 
 	/* 1. 首次必发。 */
@@ -977,11 +978,11 @@ static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link
 	}
 
 	ls_attr = bgp_ls_attr_alloc();
-	bgp->midr_info->perf_seqno++;
+	bgp->midr_nds_info->perf_seqno++;
 	midr_tlv_set_link_perf(ls_attr, link->short_term.rtt_us,
 			       (uint32_t)(link->short_term.loss_rate * 1e6),
 			       link->short_term.bw_score,
-			       (uint64_t)bgp->midr_info->perf_seqno);
+			       (uint64_t)bgp->midr_nds_info->perf_seqno);
 
 	bgp_ls_originate_bgp_link(bgp, peer, ls_attr);
 	bgp_ls_attr_free(ls_attr);
@@ -991,24 +992,24 @@ static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link
 			"MIDR E-1: exported TLV 1186 for link to %pFX (rtt=%uus loss=%.4f bw=%u seqno=%u)",
 			&link->remote_node_id, link->short_term.rtt_us,
 			link->short_term.loss_rate, link->short_term.bw_score,
-			bgp->midr_info->perf_seqno);
+			bgp->midr_nds_info->perf_seqno);
 }
 
 void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 			     enum midr_link_status status,
 			     uint32_t consecutive_failures,
-			     const struct midr_link_metrics *short_term,
-			     const struct midr_link_metrics *long_term)
+			     const struct midr_nds_link_metrics *short_term,
+			     const struct midr_nds_link_metrics *long_term)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct midr_link_entry *link;
 	time_t now = monotime(NULL);
 	enum midr_debounce_reason reason;
 
-	if (!bgp || !bgp->midr_info || !node_id)
+	if (!bgp || !bgp->midr_nds_info || !node_id)
 		return;
 
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	link = midr_global_view_find_link(mi->global_view, node_id);
 	if (!link) {
@@ -1097,7 +1098,7 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 
 void midr_nds_notify_cl(struct bgp *bgp, enum midr_trigger_type trigger)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	if (mi && mi->cl_callback)
 		mi->cl_callback(bgp, trigger, mi->global_view);
@@ -1110,10 +1111,10 @@ void midr_nds_notify_cl(struct bgp *bgp, enum midr_trigger_type trigger)
 void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 				 uint32_t old_group_id)
 {
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 
-	bgp->midr_info->local_group_id = new_group_id;
+	bgp->midr_nds_info->local_group_id = new_group_id;
 
 	/* Re-originate the local Node NLRI carrying the new TLV 1185 */
 	midr_propagate_self(bgp, MIDR_ORIGIN_GROUP_UPDATE);
@@ -1126,12 +1127,12 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 void midr_nds_on_cluster_decision(struct bgp *bgp,
 				  const struct midr_cluster_decision *decision)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 
-	if (!bgp || !bgp->midr_info || !decision)
+	if (!bgp || !bgp->midr_nds_info || !decision)
 		return;
 
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	switch (decision->decision_type) {
 	case MIDR_DECISION_RECOMMEND:
@@ -1266,13 +1267,13 @@ void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
 		      struct in_addr rep_transport, as_t rep_asn,
 		      struct in_addr rep_rid)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_rep_entry *r;
 
-	if (!bgp || !bgp->midr_info || !bgp->midr_info->rep_dir)
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->rep_dir)
 		return;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	/* Dedup on (group_id, rep_transport); refresh ASN if it already exists.
 	 * rid 只在非 0 时刷新——后到的无 rid 条目不得抹掉已知真名。 */
@@ -1296,13 +1297,13 @@ void midr_rep_dir_add(struct bgp *bgp, uint32_t group_id,
 bool midr_rep_dir_del(struct bgp *bgp, uint32_t group_id,
 		      struct in_addr rep_transport)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node, *nnode;
 	struct midr_rep_entry *r;
 
-	if (!bgp || !bgp->midr_info || !bgp->midr_info->rep_dir)
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->rep_dir)
 		return false;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	for (ALL_LIST_ELEMENTS(mi->rep_dir, node, nnode, r))
 		if (r->group_id == group_id &&
@@ -1316,13 +1317,13 @@ bool midr_rep_dir_del(struct bgp *bgp, uint32_t group_id,
 
 void midr_rep_dir_clear(struct bgp *bgp)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node, *nnode;
 	struct midr_rep_entry *r;
 
-	if (!bgp || !bgp->midr_info || !bgp->midr_info->rep_dir)
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->rep_dir)
 		return;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	for (ALL_LIST_ELEMENTS(mi->rep_dir, node, nnode, r)) {
 		list_delete_node(mi->rep_dir, node);
@@ -1333,13 +1334,13 @@ void midr_rep_dir_clear(struct bgp *bgp)
 struct midr_rep_entry *midr_rep_dir_find_group(struct bgp *bgp,
 					       uint32_t group_id)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_rep_entry *r;
 
-	if (!bgp || !bgp->midr_info || !bgp->midr_info->rep_dir)
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->rep_dir)
 		return NULL;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, node, r))
 		if (r->group_id == group_id)
@@ -1357,10 +1358,10 @@ void midr_group_members(struct bgp *bgp, uint32_t group_id, struct list *out)
 {
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info || !out)
+	if (!bgp || !bgp->midr_nds_info || !out)
 		return;
 
-	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
 		if (entry->is_self)
 			continue;
 		if (entry->group_id != group_id)
@@ -1384,10 +1385,10 @@ void midr_rep_candidates(struct bgp *bgp, struct list *out)
 	struct midr_node_entry *entry;
 	time_t now = monotime(NULL);
 
-	if (!bgp || !bgp->midr_info || !out)
+	if (!bgp || !bgp->midr_nds_info || !out)
 		return;
 
-	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
 		if (!midr_node_is_group_rep(entry))
 			continue;
 		/* 活性兜底；主防线是 expire 定时器删表（≤5s 扫描周期） */
@@ -1411,16 +1412,16 @@ void midr_rep_candidates(struct bgp *bgp, struct list *out)
 
 struct midr_global_view *midr_get_global_view(struct bgp *bgp)
 {
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return NULL;
-	return bgp->midr_info->global_view;
+	return bgp->midr_nds_info->global_view;
 }
 
 uint32_t midr_local_group_id(struct bgp *bgp)
 {
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return 0;
-	return bgp->midr_info->local_group_id;
+	return bgp->midr_nds_info->local_group_id;
 }
 
 bool midr_node_group_id(struct bgp *bgp, const struct prefix *node_id,
@@ -1429,11 +1430,11 @@ bool midr_node_group_id(struct bgp *bgp, const struct prefix *node_id,
 	struct midr_node_entry key = {};
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info || !node_id || !out)
+	if (!bgp || !bgp->midr_nds_info || !node_id || !out)
 		return false;
 
 	prefix_copy(&key.node_id, node_id);
-	entry = midr_node_hash_find(&bgp->midr_info->global_view->nodes, &key);
+	entry = midr_node_hash_find(&bgp->midr_nds_info->global_view->nodes, &key);
 	if (!entry)
 		return false;
 
@@ -1453,10 +1454,10 @@ struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
 	struct in_addr zero = { .s_addr = INADDR_ANY };
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return zero;
 
-	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
 		if (!entry->has_transport_addr)
 			continue;
 		if (entry->node_id.family != AF_INET)
@@ -1480,10 +1481,10 @@ bool midr_nds_detach_by_locator(struct bgp *bgp, struct in_addr addr)
 {
 	struct midr_node_entry *entry;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return false;
 
-	frr_each (midr_node_hash, &bgp->midr_info->global_view->nodes, entry) {
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
 		struct prefix loc;
 
 		midr_node_get_locator(entry, &loc);
@@ -1518,7 +1519,7 @@ bool midr_nds_detach_by_locator(struct bgp *bgp, struct in_addr addr)
  * ------------------------------------------------------------------------- */
 
 static struct midr_bootstrap_entry *
-midr_bootstrap_find(struct bgp_midr *mi, struct in_addr addr,
+midr_bootstrap_find(struct bgp_midr_nds *mi, struct in_addr addr,
 		    struct listnode **node_out)
 {
 	struct listnode *node;
@@ -1534,7 +1535,7 @@ midr_bootstrap_find(struct bgp_midr *mi, struct in_addr addr,
 }
 
 /* 候选在清单中的 1 起序号（日志/展示用）。 */
-static unsigned int midr_bootstrap_index(struct bgp_midr *mi,
+static unsigned int midr_bootstrap_index(struct bgp_midr_nds *mi,
 					 const struct listnode *target)
 {
 	struct listnode *node;
@@ -1554,7 +1555,7 @@ static unsigned int midr_bootstrap_index(struct bgp_midr *mi,
  * SEED，位置不动——移动会使游标悬空，不值得）；新增时 MANUAL 插在首个 SEED
  * 之前、SEED 追加到尾，维持"手配在前、种子在后"。
  */
-static void midr_bootstrap_list_add(struct bgp_midr *mi, struct in_addr addr,
+static void midr_bootstrap_list_add(struct bgp_midr_nds *mi, struct in_addr addr,
 				    as_t asn, enum midr_bootstrap_source source)
 {
 	struct midr_bootstrap_entry *b;
@@ -1588,7 +1589,7 @@ static void midr_bootstrap_list_add(struct bgp_midr *mi, struct in_addr addr,
 /* 向游标当前候选发第一跳请求（REP_LIST_REQ，经 TCP 列表交换 + pending 重试）。 */
 static void midr_bootstrap_start_attempt(struct bgp *bgp)
 {
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct midr_bootstrap_entry *b;
 
 	if (!mi->bootstrap_cur)
@@ -1612,7 +1613,7 @@ static void midr_bootstrap_seed_load_cb(const char *transport, uint32_t asn,
 
 	if (str2sockunion(transport, &su) < 0 || su.sa.sa_family != AF_INET)
 		return;
-	midr_bootstrap_list_add(bgp->midr_info, su.sin.sin_addr, (as_t)asn,
+	midr_bootstrap_list_add(bgp->midr_nds_info, su.sin.sin_addr, (as_t)asn,
 				MIDR_BOOTSTRAP_SEED);
 }
 
@@ -1630,7 +1631,7 @@ static void midr_bootstrap_seed_load_cb(const char *transport, uint32_t asn,
 static void midr_bootstrap_self_boot_cb(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr *mi = bgp->midr_info;
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *node;
 	struct midr_bootstrap_entry *b;
 
@@ -1653,14 +1654,14 @@ static void midr_bootstrap_self_boot_cb(struct event *t)
 void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 			     as_t asn)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_bootstrap_entry *b;
 
-	if (!bgp || !bgp->midr_info || !su)
+	if (!bgp || !bgp->midr_nds_info || !su)
 		return;
 
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	if (su->sa.sa_family != AF_INET) {
 		zlog_warn("MIDR JOIN: bootstrap address must be IPv4");
@@ -1698,12 +1699,12 @@ void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
  */
 void midr_join_bootstrap_failed(struct bgp *bgp, struct in_addr failed)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct midr_bootstrap_entry *b;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	if (!mi->join_intent || !mi->bootstrap_cur)
 		return;
@@ -1730,14 +1731,14 @@ void midr_join_bootstrap_failed(struct bgp *bgp, struct in_addr failed)
 
 bool midr_bootstrap_list_del(struct bgp *bgp, struct in_addr addr)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node = NULL;
 	struct midr_bootstrap_entry *b;
 	bool was_current = false;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return false;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	b = midr_bootstrap_find(mi, addr, &node);
 	if (!b)
@@ -1763,13 +1764,13 @@ bool midr_bootstrap_list_del(struct bgp *bgp, struct in_addr addr)
 
 void midr_bootstrap_clear(struct bgp *bgp)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node, *nnode;
 	struct midr_bootstrap_entry *b;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	mi->bootstrap_cur = NULL;
 	for (ALL_LIST_ELEMENTS(mi->bootstrap_list, node, nnode, b)) {
@@ -1790,13 +1791,13 @@ void midr_bootstrap_clear(struct bgp *bgp)
 
 void midr_join_on_rep_list(struct bgp *bgp)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_rep_entry *r;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	/*
 	 * 加入意图守卫：只有意图仍有效才进入 join。运维手动换组会作废意图，此后
@@ -1895,9 +1896,9 @@ void midr_join_on_rep_list(struct bgp *bgp)
  * Module lifecycle
  * =========================================================================*/
 
-void bgp_midr_init(struct bgp *bgp)
+void bgp_midr_nds_init(struct bgp *bgp)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 
 	if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT)
 		return;
@@ -1913,7 +1914,10 @@ void bgp_midr_init(struct bgp *bgp)
 	mi->perf_seqno = 0;
 	mi->cap_seqno = 0;
 
-	bgp->midr_info = mi;
+	bgp->midr_nds_info = mi;
+
+	/* 对接第二组 topology 接口的本地事实表（轮 0：只建表，无写入方） */
+	midr_nds_facts_init(bgp);
 
 	/* CL registers its global-view callback */
 	midr_cl_init(bgp);
@@ -1945,14 +1949,14 @@ void bgp_midr_init(struct bgp *bgp)
 		  bgp->name_pretty);
 }
 
-void bgp_midr_finish(struct bgp *bgp)
+void bgp_midr_nds_finish(struct bgp *bgp)
 {
-	struct bgp_midr *mi;
+	struct bgp_midr_nds *mi;
 
-	if (!bgp || !bgp->midr_info)
+	if (!bgp || !bgp->midr_nds_info)
 		return;
 
-	mi = bgp->midr_info;
+	mi = bgp->midr_nds_info;
 
 	event_cancel(&mi->t_keepalive);
 	event_cancel(&mi->t_expire_check);
@@ -1967,6 +1971,9 @@ void bgp_midr_finish(struct bgp *bgp)
 
 	/* Close the peer-request UDP control channel */
 	midr_ctrl_finish(bgp);
+
+	/* 对接第二组的本地事实表 */
+	midr_nds_facts_finish(bgp);
 
 	midr_global_view_free(mi->global_view);
 	if (mi->rep_dir) {
@@ -1984,7 +1991,7 @@ void bgp_midr_finish(struct bgp *bgp)
 	}
 
 	XFREE(MTYPE_BGP_MIDR, mi);
-	bgp->midr_info = NULL;
+	bgp->midr_nds_info = NULL;
 
 	MIDR_LOG("MIDR: module terminated for instance %s",
 		  bgp->name_pretty);
