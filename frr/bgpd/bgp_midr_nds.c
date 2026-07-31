@@ -205,10 +205,19 @@ static bool midr_discovery_filter(struct bgp *bgp, struct midr_node_entry *entry
 }
 
 /*
- * 决定是否与一个【发现阶段】学到的节点建立邻居关系（探测 + 建会话）。
- * 保守 stub：暂用"本群匹配"占位——只对与本节点同群的节点建邻居，作为天然
- * 节流（新节点不会被每个跨群节点拨号）。真实的指标阈值 / 跨群规则待 PM/CL
- * 落地后接管（跨群建连应是 CL 的分群决策）。决策机制待定。
+ * 判定一个【发现阶段】学到的节点是否属于"本节点应与之建会话"的集合。
+ *
+ * 这是派生函数、不是决策函数（责任划分见 docs/decisions/
+ * midr-connect-responsibility.md）：会话图的用途是 BGP-LS 泛洪连通、不是质量
+ * 优选，故此处不读也不该读性能指标——带"选"的判定（要不要跨群持续联络、
+ * 联络哪些群、按什么指标取舍）归 CL，经 I-7 决策词下达集合级意图，本函数
+ * 只把落定的集合翻译成"连不连"。
+ *
+ * 目标形态 = 本群成员 ∪ 保底对象 ∪ CL 下达的联络集合，随外部输入分三步落地：
+ *   ① 本群成员    —— 即下面这一行（membership 由 CL 经 I-7 定，此处纯派生）
+ *   ② 保底对象    —— 群间防孤岛的结构规则，形态待定（主文档 §8「群间保底连接」）
+ *   ③ CL 联络集合 —— 待 I-7 加决策词、CL 认领后接
+ * ②③ 未落地前不预置空分支（判据没出来，写了也是猜）。
  */
 static bool midr_discovery_should_peer(struct bgp *bgp,
 				       const struct midr_node_entry *entry)
@@ -253,7 +262,7 @@ static void midr_nds_detach_node(struct bgp *bgp, struct midr_node_entry *entry,
  *
  *   1. 粗筛       -> 是否值得探测？（midr_discovery_filter，stub）
  *   2. 测性能     -> I-1 启动探测（同步把指标灌进 link_entry，供下一步判断）
- *   3. 是否 peer  -> midr_discovery_should_peer（保守 stub：本群匹配；未来读指标）
+ *   3. 是否 peer  -> midr_discovery_should_peer（派生：本群成员，详见函数头）
  *   4. 成为邻居   -> 标记 is_adjacent + 直连 midr_ctrl_connect + 显式 notify
  *
  * is_adjacent 只在【确定 peer 后】才置 true（语义="已决定纳入为邻居"，而非
@@ -272,7 +281,7 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
 	midr_pm_add_target(bgp, &entry->node_id, MIDR_SRC_GOSSIP,
 			   entry->capabilities);
 
-	/* 3. 判断是否建邻居（保守 stub：本群匹配；未来基于 link_entry 指标）。 */
+	/* 3. 判断是否建邻居（派生自 membership，不读指标——见函数头注释）。 */
 	if (!midr_discovery_should_peer(bgp, entry)) {
 		MIDR_LOG("MIDR 发现：节点 %pFX 群 %u -> 仅探测，不建邻居",
 			 &entry->node_id, entry->group_id);
