@@ -123,20 +123,134 @@ bool midr_nds_facts_node_refresh(struct bgp *bgp)
 	next.policy_state = MIDR_POLICY_ALLOWED;
 	next.policy_tags = 0;
 
-	/* 逐字段比，只有实质变化才 version++（幂等，Q8 的频率控制天然满足）。
+	/* 逐字段比，只有实质变化才返回 true（幂等，Q8 的频率控制天然满足）。
 	 * version 不参与比较，故先拿旧值填上再比。 */
 	next.version = f->node.version;
 	if (f->node_valid && !memcmp(&f->node, &next, sizeof(next)))
 		return false;
 
-	next.version = f->node.version + 1;
+	/* version **不在这里递增** —— 它是「上报序号」而非「事实修订号」，归
+	 * midr_nds_report_node() 在真正发出事件时递增（理由见头文件的 version
+	 * 语义说明）。本函数只更新事实内容与 node_valid。 */
 	f->node = next;
 	f->node_valid = true;
 
-	MIDR_LOG("MIDR facts: node 事实更新 rid=%pI4 group=%u caps=0x%" PRIx64
-		 " version=%" PRIu64,
-		 &bgp->router_id, next.group_id, next.cap_flags, next.version);
+	MIDR_LOG("MIDR facts: node 事实更新 rid=%pI4 group=%u caps=0x%" PRIx64,
+		 &bgp->router_id, next.group_id, next.cap_flags);
 	return true;
+}
+
+/* ===========================================================================
+ * node 上报（轮 1）—— 设计与调用点清单见头文件
+ * =========================================================================*/
+
+struct midr_context *midr_nds_group2_ctx(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return NULL;
+
+	mi = bgp->midr_nds_info;
+	if (!mi->g2_ctx)
+		mi->g2_ctx = midr_context_get_default();
+
+	return mi->g2_ctx;
+}
+
+void midr_nds_report_node(struct bgp *bgp, enum midr_origin_reason reason)
+{
+	struct bgp_midr_nds *mi;
+	struct midr_nds_facts *f;
+	struct midr_context *ctx;
+	const char *why = midr_origin_reason_str(reason);
+	bool changed;
+	int ret;
+
+	f = facts_of(bgp);
+	if (!f)
+		return;
+
+	mi = bgp->midr_nds_info;
+
+	ctx = midr_nds_group2_ctx(bgp);
+	if (!ctx) {
+		zlog_warn("MIDR facts: topology context 不可用，node 上报跳过 (%s)",
+			  why);
+		return;
+	}
+
+	/* 撤销路径也要先刷：router-id 被撤时靠 refresh 把 node_valid 打掉。 */
+	changed = midr_nds_facts_node_refresh(bgp);
+
+	/*
+	 * withdraw 分支 = LEAVE（`midr shutdown`）或事实已失效（router-id 撤销）。
+	 * 键取 f->node —— 事实作废时它仍留着上次报出去的那把键，正是对方认得的
+	 * 那个 node_id/version。
+	 *
+	 * LEAVE 无论报没报过都撤（与改造前 midr_propagate_self(LEAVE) 无条件
+	 * withdraw 等价）；事实失效则只在报过时才有东西可撤。两种情况都要求
+	 * node_id 非 0，否则连键都没有。
+	 */
+	if (reason == MIDR_ORIGIN_LEAVE || !f->node_valid) {
+		if (!f->node.node_id ||
+		    (reason != MIDR_ORIGIN_LEAVE && !f->node_reported))
+			return;
+
+		/* 见下方 upsert 处的 version 说明：撤销同样要带更高的 version，
+		 * 否则被对方当旧事件静默丢弃。 */
+		f->node.version++;
+		ret = midr_topology_node_withdraw(ctx, f->node.node_id,
+						  f->node.version);
+		if (ret) {
+			zlog_warn("MIDR facts: node_withdraw 失败 ret=%d (%s)",
+				  ret, why);
+			return;
+		}
+
+		f->node_reported = false;
+		MIDR_LOG("MIDR facts: node 撤销上报 (%s) node_id=%u version=%" PRIu64,
+			 why, f->node.node_id, f->node.version);
+		return;
+	}
+
+	/* 优雅下线期间不上报「我还在」。事实内容照更（上面 refresh 已写入），只是
+	 * 不发出去 —— version 不动、node_reported 保持假，于是 `no midr shutdown`
+	 * 必然重报，且带的正是下线期间攒下的新身份。 */
+	if (mi->shutdown) {
+		MIDR_LOG("MIDR facts: 已优雅下线，node 上报抑制 (%s)", why);
+		return;
+	}
+
+	/* 幂等：无实质变化且已报过就不重报。!node_reported 那一半覆盖
+	 * `no midr shutdown` —— 那时身份与下线前完全相同，changed 为假。 */
+	if (!changed && f->node_reported)
+		return;
+
+	/*
+	 * version 在**发出前**递增，而不是在事实变化时 —— 它的语义是「上报序号」。
+	 * 硬依据：他们 apply 阶段对 node/link 的 upsert 与 withdraw 一律
+	 * `version <= 已存版本` 即丢弃（bgp_midr_input.c:293 / :316 / :344 / :367
+	 * @c344e40ba1），而且**不报错**：事件被计进 ignored_old，API 照样返回 0。
+	 * 若 version 只跟事实走，两条路会静默失效：
+	 *   - `midr shutdown` 的 withdraw 与上次 upsert 同版 -> 撤销被丢；
+	 *   - `no midr shutdown` 的重报事实没变、又是同版 -> 重报被丢。
+	 * ⚠ 这道闸门在 apply 阶段、不在 validate 阶段，所以 shim 里逐条镜像的
+	 * 校验**照不出来**（shim 无事实表）。轮 2 的 link 上报同理。
+	 */
+	f->node.version++;
+
+	ret = midr_topology_node_upsert(ctx, &f->node);
+	if (ret) {
+		/* 真实现的返回码语义（轮 0 读码所得）：-EINVAL 校验拒收 /
+		 * -EAGAIN 对方状态机 resync 中拒收 / -ENOSPC 队列满**且对方直接
+		 * 进 OUT_OF_SYNC**。shim 期只会出 0 或 -EINVAL，但按真实现语义
+		 * 至少留一条 warn，别让失败静默。 */
+		zlog_warn("MIDR facts: node_upsert 失败 ret=%d (%s)", ret, why);
+		return;
+	}
+
+	f->node_reported = true;
 }
 
 /* ===========================================================================
@@ -183,7 +297,9 @@ struct midr_nds_fact_link *midr_nds_facts_link_get(struct bgp *bgp,
 	/* local_ifindex = 0：overlay 多跳链路出口由路由表现算、没有固定出接口，
 	 * 文档约定填 0 = 不适用（Q16）。XCALLOC 已置 0。 */
 	fl->data.policy_state = MIDR_POLICY_ALLOWED;
-	fl->data.version = 1;
+	/* 0 = 尚未上报过。首次 upsert 时由上报层递增到 1 —— version 是「上报
+	 * 序号」，与 node 侧同一套语义（见 midr_nds_report_node 里的说明）。 */
+	fl->data.version = 0;
 	listnode_add(f->links, fl);
 
 	return fl;

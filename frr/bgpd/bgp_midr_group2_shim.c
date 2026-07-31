@@ -54,6 +54,14 @@ struct midr_context *midr_context_get_default(void)
  *   - loss_ppm 是 **>= 1000000 即 -EINVAL**（严格小于），不是文档写的「≤1e6」；
  *   - 三项指标（rtt / loss / bw）的 has_* 必须**全为真**，且 rtt_us != 0、
  *     available_bandwidth_kbps != 0 —— bw 不是「可以先不填」。
+ *
+ * ⚠ **本段镜像不到的一道闸门（轮 1 实读发现）**：真实现在 validate 之后还有
+ * apply 阶段，那里对 node/link 的 upsert 与 withdraw 一律
+ * `version <= 已存版本` 即丢弃（他们 bgp_midr_input.c:293 / :316 / :344 / :367
+ * @c344e40ba1），而且**不报错** —— 事件计进 ignored_old，API 照样返回 0。
+ * shim 没有事实表、镜像不了这道检查，所以「版本没递增导致上报静默失效」这类
+ * 错误在 shim 期查不出来，只能靠上报层自己守住：version 的语义必须是
+ * 「上报序号」（每次发出即递增），说明见 bgp_midr_nds_facts.h 文件头。
  * =========================================================================*/
 
 static bool shim_policy_valid(enum midr_policy_state state)
@@ -148,8 +156,9 @@ static int shim_validate_link_withdraw(uint32_t local_node_id,
  * topology 上报（我方调用、第二组实现）
  *
  * 轮 0：校验 + 记日志 + 返回 0，**不产生任何副作用** —— 此刻没有调用方，行为零变化。
- * 轮 1/2：在标注 TODO 的位置把原有的 midr_propagate_self / E-1 转调补上，
- *         使「调用形式换成 upsert，NLRI 仍照旧发出」（计划答疑 26：壳先换、芯不换）。
+ * 轮 1（node，已做）/ 轮 2（link，待做）：把原有的 midr_propagate_self / E-1
+ *         转调补上，使「调用形式换成 upsert，NLRI 仍照旧发出」（计划答疑 26：
+ *         壳先换、芯不换）。node 半边的调用方是 midr_nds_report_node()。
  * =========================================================================*/
 
 int midr_topology_node_upsert(struct midr_context *ctx,
@@ -170,7 +179,10 @@ int midr_topology_node_upsert(struct midr_context *ctx,
 		 " version=%" PRIu64,
 		 node->node_id, node->group_id, node->cap_flags, node->version);
 
-	/* TODO(轮 1)：此处转调 midr_propagate_self()，让 NLRI 照旧发出。 */
+	/* 轮 1：转调我方原有自通告出口，NLRI 照旧发出（壳换芯不换）。reason 用
+	 * 专设的 TOPOLOGY_UPSERT，日志里一眼分得出这条 origination 走的是新上报
+	 * 路径、而非 keepalive 的 5s 重发。 */
+	midr_propagate_self(bgp_get_default(), MIDR_ORIGIN_TOPOLOGY_UPSERT);
 	return 0;
 }
 
@@ -191,7 +203,9 @@ int midr_topology_node_withdraw(struct midr_context *ctx, uint32_t node_id,
 	MIDR_LOG("MIDR shim: node_withdraw node_id=%u version=%" PRIu64, node_id,
 		 version);
 
-	/* TODO(轮 1)：此处转调原有的优雅下线 / withdraw 路径。 */
+	/* 轮 1：转调我方原有的 withdraw 路径（midr_propagate_self 的 LEAVE 分支
+	 * = bgp_ls_withdraw_bgp_node）。 */
+	midr_propagate_self(bgp_get_default(), MIDR_ORIGIN_LEAVE);
 	return 0;
 }
 

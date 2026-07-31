@@ -5,3 +5,10 @@
 build/
 containerlab/logs-midr/**/*.log
 .claude/
+
+# clab deploy 的生成物（ansible/nornir 清单、拓扑快照、lab 内部 TLS 与 authorized_keys）。
+# 全仓库无引用，磁盘文件保留、每次 deploy 重新生成。2026-07-31 取消跟踪。
+containerlab/clab-midr-join/
+
+# clangd 索引缓存（编辑器生成物，删掉会自动重建）。2026-07-31 取消跟踪。
+frr/.clangd/

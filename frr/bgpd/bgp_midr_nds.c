@@ -561,7 +561,7 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 		return;
 
 	bgp->midr_nds_info->local_capabilities = new_caps;
-	midr_propagate_self(bgp, MIDR_ORIGIN_CAP_UPDATE);
+	midr_nds_report_node(bgp, MIDR_ORIGIN_CAP_UPDATE);
 }
 
 /*
@@ -680,7 +680,7 @@ void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 	midr_group_reconverge(bgp, new_gid);
 }
 
-static const char *midr_origin_reason_str(enum midr_origin_reason reason)
+const char *midr_origin_reason_str(enum midr_origin_reason reason)
 {
 	switch (reason) {
 	case MIDR_ORIGIN_INIT:
@@ -697,6 +697,8 @@ static const char *midr_origin_reason_str(enum midr_origin_reason reason)
 		return "rejoin";
 	case MIDR_ORIGIN_LEAVE:
 		return "leave";
+	case MIDR_ORIGIN_TOPOLOGY_UPSERT:
+		return "topology-upsert";
 	}
 	return "unknown";
 }
@@ -720,6 +722,13 @@ static const char *midr_origin_reason_str(enum midr_origin_reason reason)
  * 不感知实现切换。除这三点外, MIDR 层不得直调 origination/withdraw 族
  * (2026-07-10 全树盘点确认无旁路; 详见 docs/decisions/
  * midr-propagation-plane-and-gossip.md)。
+ *
+ * ⚠ 轮 1（对接第二组）改动了「谁调本函数」：身份变化点（set_capability /
+ * originate_group_update / transport 设置清除 / midr shutdown / rejoin）已全部
+ * 改走 midr_nds_report_node() —— 事实表 + midr_topology_node_upsert/_withdraw。
+ * shim 期那两个接口内部又转调回本函数（reason=topology-upsert / leave），所以
+ * NLRI 照发、行为不变；轮 4 换第二组真实现后本函数只剩 keepalive 一个调用方，
+ * 随「停用自己的 originate」一并退役。
  */
 void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 {
@@ -1117,7 +1126,7 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 	bgp->midr_nds_info->local_group_id = new_group_id;
 
 	/* Re-originate the local Node NLRI carrying the new TLV 1185 */
-	midr_propagate_self(bgp, MIDR_ORIGIN_GROUP_UPDATE);
+	midr_nds_report_node(bgp, MIDR_ORIGIN_GROUP_UPDATE);
 
 	if (BGP_DEBUG(midr, MIDR))
 		zlog_debug("MIDR: group-id %u -> %u re-originated", old_group_id,
@@ -1916,7 +1925,9 @@ void bgp_midr_nds_init(struct bgp *bgp)
 
 	bgp->midr_nds_info = mi;
 
-	/* 对接第二组 topology 接口的本地事实表（轮 0：只建表，无写入方） */
+	/* 对接第二组 topology 接口：取一次 context 句柄存下（Q7 透传约定），
+	 * 再建本地事实表（轮 1 起由 midr_nds_report_node 写入并上报）。 */
+	mi->g2_ctx = midr_context_get_default();
 	midr_nds_facts_init(bgp);
 
 	/* CL registers its global-view callback */

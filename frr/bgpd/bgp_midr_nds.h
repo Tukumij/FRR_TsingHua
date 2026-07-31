@@ -281,6 +281,10 @@ enum midr_join_phase {
 /* 对接第二组 topology 接口的本地事实表；定义在 bgp_midr_nds_facts.h */
 struct midr_nds_facts;
 
+/* 第二组接口的 opaque 句柄（真定义在他们的 bgp_midr_private.h）；我方只透传，
+ * 绝不解引用。见 bgp_midr.h（原名拷入的接口头文件）。 */
+struct midr_context;
+
 /* §2.7 MIDR instance state, hung off bgp->midr_nds_info */
 struct bgp_midr_nds {
 	struct bgp *bgp; /* back-pointer */
@@ -353,6 +357,12 @@ struct bgp_midr_nds {
 	/* === 对接第二组 topology 接口：本地事实表 === */
 	struct midr_nds_facts *facts; /* node×1 + 出向 link 表 + 每对象 version；
 				       * 定义与说明在 bgp_midr_nds_facts.{c,h} */
+
+	/* 第二组接口句柄：bgp_midr_nds_init() 经 midr_context_get_default() 取一次
+	 * 存下，之后每次调 midr_topology_* 原样透传（计划 Q7），**绝不解引用**。
+	 * 取不到时由 midr_nds_group2_ctx() 兜底重取（真实现可能晚于我方 init
+	 * 才就绪；shim 的哨兵恒非 NULL）。 */
+	struct midr_context *g2_ctx;
 };
 
 /* ===========================================================================
@@ -408,6 +418,11 @@ extern void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid);
  *
  * 传播面单点 (1/3) —— 自通告出口 backend 替换边界; 完整三点说明见
  * bgp_midr_nds.c 的 midr_propagate_self() 定义处。
+ *
+ * ⚠ 轮 1（对接第二组）起，**身份变化点不再直调本函数**，改经
+ * midr_nds_report_node()（bgp_midr_nds_facts.h）走事实表 + node_upsert；
+ * shim 期 upsert 内部转调回本函数，NLRI 照发。现在仍直调本函数的只剩
+ * keepalive 定时器（它不是身份变化）与 shim 自己。
  */
 enum midr_origin_reason {
 	MIDR_ORIGIN_INIT,
@@ -417,9 +432,14 @@ enum midr_origin_reason {
 	MIDR_ORIGIN_TRANSPORT_UPDATE,
 	MIDR_ORIGIN_REJOIN,	/* re-advertise after `no midr shutdown` */
 	MIDR_ORIGIN_LEAVE,	/* withdraw (graceful shutdown / leave) */
+	/* 轮 1：shim 的 midr_topology_node_upsert() 转调进来时用它 —— 日志里一眼
+	 * 看出这条 origination 走的是新上报路径。轮 4 换第二组真实现后，本值随
+	 * shim 一起消失。 */
+	MIDR_ORIGIN_TOPOLOGY_UPSERT,
 	/* reserved for the future node-failure-forwarding module */
 };
 extern void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason);
+extern const char *midr_origin_reason_str(enum midr_origin_reason reason);
 
 /* ===========================================================================
  * Internal interfaces

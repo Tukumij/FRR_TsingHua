@@ -14,6 +14,15 @@
  *   - 每对象一个进程内单调递增 uint64 version（Q13），存在对象自己的
  *     .version 字段里，各自独立递增。
  *
+ * ⚠ **version 的语义是「上报序号」，不是「事实修订号」**：它在真正发出 upsert /
+ * withdraw 的那一刻递增（由 midr_nds_report_node 等上报层做），而不是在事实内容
+ * 变化时。硬依据是第二组的 apply 阶段——node/link 的 upsert 与 withdraw 一律
+ * `version <= 已存版本` 即丢弃（他们 bgp_midr_input.c:293 / :316 / :344 / :367
+ * @c344e40ba1），且**不报错**（计进 ignored_old，API 照样返回 0）。按事实修订号
+ * 走会让两条路静默失效：`midr shutdown` 的撤销与上次 upsert 同版；
+ * `no midr shutdown` 的重报事实没变、又是同版。
+ * 这道闸门在 apply 阶段、不在 validate 阶段，**shim 里镜像的校验照不出来**。
+ *
  * 它同时是 (a) 之后一切 upsert 的源头，(b) 轮 3 midr_topology_snapshot_get()
  * 的底料。轮 0 只建表 + 换算 helper；写入方在轮 1（node）/ 轮 2（link）接上。
  *
@@ -53,6 +62,12 @@ struct midr_nds_facts {
 	struct midr_node_update node;
 	bool node_valid;
 
+	/* 已成功 upsert 过一次；node_withdraw 成功后复位。与
+	 * midr_nds_fact_link.reported 同构，兜的是「事实没变但必须重报」——
+	 * `no midr shutdown` 时身份与下线前一模一样，只看 node_refresh 的返回值
+	 * 会漏报。 */
+	bool node_reported;
+
 	/* struct midr_nds_fact_link *，出向链路 */
 	struct list *links;
 
@@ -74,10 +89,49 @@ extern void midr_nds_facts_finish(struct bgp *bgp);
 
 /*
  * 按当前本地身份（router-id / group-id / capabilities / transport 地址）重建
- * node 事实。有实质变化则 node.version++ 并返回 true；无变化返回 false
- * （幂等，可随便多调）。
+ * node 事实。有实质变化返回 true、无变化返回 false（幂等，可随便多调）。
+ *
+ * **不碰 version** —— 递增归上报层（见文件头「version 的语义是上报序号」）。
+ * 一般不单独调它：走 midr_nds_report_node()，那里 refresh 与上报是一体的。
  */
 extern bool midr_nds_facts_node_refresh(struct bgp *bgp);
+
+/* ===========================================================================
+ * node 上报（轮 1）
+ * =========================================================================*/
+
+/*
+ * 第二组接口的 context 句柄。bgp_midr_nds_init() 已取过一次存进
+ * mi->g2_ctx，本函数只是兜底重取（真实现里 context 可能晚于我方 init 才就绪；
+ * shim 的哨兵恒非 NULL）。返回 NULL = 接口尚不可用，调用方跳过本次上报。
+ */
+extern struct midr_context *midr_nds_group2_ctx(struct bgp *bgp);
+
+/*
+ * 身份变化点的统一出口：刷新 node 事实 → midr_topology_node_upsert() /
+ * _withdraw()。取代原先各处直调 midr_propagate_self()。
+ *
+ * 调用点（轮 1 已收编全部 5 处）：midr_nds_set_capability /
+ * midr_originate_group_update（即 midr_group_reconverge 第 1 步，手动换组与 I-7
+ * JOIN 共用）/ `midr transport-address` 设置与清除 / `midr shutdown` 与
+ * `no midr shutdown`。
+ *
+ * **不走这里的**：keepalive 定时器 —— 它不是身份变化（node_refresh 恒返回
+ * false，走这条路等于把 5s 重发静默掐掉），继续直调 midr_propagate_self()。
+ *
+ * reason 的语义与 midr_propagate_self() 一致：只驱动日志，除了
+ * LEAVE -> withdraw、其余 -> upsert。三条不显然的规则：
+ *   - 幂等：事实无实质变化且已报过 -> 不重报（Q8 频率控制天然满足）；
+ *   - `no midr shutdown`：事实与下线前相同、refresh 返回 false，靠
+ *     node_reported 已被 withdraw 复位才得以重报；
+ *   - 优雅下线期间的身份变化：事实照更（version 不动），但不上报 —— 守卫在本
+ *     函数里，与 midr_propagate_self() 内那道并存（那道守 keepalive 直调路径）。
+ *
+ * shim 期 upsert/withdraw 内部转调回 midr_propagate_self()，NLRI 照发、行为不
+ * 变；轮 4 换第二组真实现后本函数一行不用改。
+ */
+extern void midr_nds_report_node(struct bgp *bgp,
+				 enum midr_origin_reason reason);
 
 /* ===========================================================================
  * link 事实（轮 2 接上报）

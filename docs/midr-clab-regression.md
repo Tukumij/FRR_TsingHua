@@ -90,12 +90,22 @@ sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
 sudo docker exec -u root clab-midr-join-g1d /usr/lib/frr/frrinit.sh stop
 sudo docker exec -u root clab-midr-join-g1e /usr/lib/frr/frrinit.sh stop
 sleep 30    # 等骨干 15s expire 把 g1d/g1e 老化出节点表
-# newnode 重新入网（重启后群号回 0——群号不写回配置）
-sudo docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh restart
-sleep 3     # ⚠ debug 要抢在 restart 后 10s 内开（见下方种子自举说明）
+
+# newnode 重新入网（重启后群号回 0——群号不写回配置）。
+# ⚠ 紧接轮 A 时**必须先清轮 A 残留再触发**，否则 t0+60s 出「无可用群代表，CREATE 新群 1」
+#   而不是 RECOMMEND 群 1（机理与症状见 §5 坑 5）。
+sudo docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh stop
+sudo docker exec -u root clab-midr-join-newnode rm -f /var/lib/frr/bgpd.db  # 禁自举抢跑，触发时刻可控
+sleep 45
+sudo docker exec clab-midr-join-g1a vtysh -c "show midr nodes" | grep -c 10.0.0.99   # 必须为 0
+sudo docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh start
+sleep 8
 sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
 sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011"
 ```
+
+> 清了 bgpd.db 就没有种子自举，下面那段「自举抢跑」说明只在**不清库**时适用；清库后
+> 触发时刻完全由手敲命令决定，debug 早开晚开都不会错过日志。
 
 > **种子自举会抢跑（§8.31，实测确认）**：newnode 之前入过网、把 g1a（BOOTSTRAP 位）写进了
 > 种子库，restart 后 **10s** 三守卫全过（有种子/无群号/无人工命令）会**自动**发起 join——
@@ -126,6 +136,27 @@ sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" 
    cp vtysh（`frr/vtysh/.libs/vtysh` → 容器 `/usr/bin/vtysh`）后需再 restart 一次重灌。
 4. **宿主重启后 veth 丢**（既有记忆）：排查任何 BGP 现象前先
    `docker exec … ip -br addr` 确认 eth1+ 还在，否则先重 deploy。
+5. **轮 B 紧接轮 A 会被轮 A 残留打死**（2026-07-31 实测，§4 配方已按此改）。症状：
+   t0+60s 不是 `RECOMMEND 群 1` 而是 `无可用群代表，CREATE 新群 1`（群号 1 = 表空、
+   最大群号 0 加一，本身就是"节点表是空的"的信号）。机理链：轮 A 里 newnode 已入群 1、
+   g1a–g1e 与它互建了会话并互探 → 轮 B 一 restart，newnode 表清空，开始把 g1b/g1c 的
+   探测包当 `unknown transport` 丢；同时对端也在 15s 后把 newnode 老化掉，于是**反过来
+   丢弃 newnode 的探测** → newnode 三个 rep 全部 `entered fast-probe mode after 3
+   failures`、`last_seen` 冻结（join 窗口里 rep 条目本就只靠 PM 收包续命，
+   `bgp_midr_pm.c:345`，newnode 没有静态邻居、没有 BGP-LS 刷新）→ 15s 后
+   `node … expired` 三条全掉 → 决策时刻无 rep 可选。
+   **解法**（照做即稳）：restart 后别急着触发，先让骨干把 newnode 彻底老化掉——
+   ```bash
+   docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh stop
+   docker exec -u root clab-midr-join-newnode rm -f /var/lib/frr/bgpd.db  # 禁自举抢跑，触发时刻可控
+   sleep 45
+   docker exec clab-midr-join-g1a vtysh -c "show midr nodes" | grep -c 10.0.0.99   # 必须为 0
+   docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh start
+   ```
+   顺带确认群 1 只剩 3 台（g1d/g1e 已老化出表）——这才是轮 B 的前置条件。
+   ⚠ 判据日志必须按时间戳过滤：`logs-midr/*/frr.log` **跨轮追加**，直接 grep
+   `JOIN 群`/`CREATE 新群` 会命中上一轮的行（本次实跑踩到）。用
+   `awk '$1=="<日期>" && $2>"<t0>"'` 先切窗口。
 
 ## 6. 实测记录（2026-07-21，bgpd @ ec554dd，本手册首跑三轮全 PASS）
 

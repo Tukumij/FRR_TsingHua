@@ -22,6 +22,7 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_midr_nds.h"
+#include "bgpd/bgp_midr_nds_facts.h" /* midr_nds_report_node（轮 1 node 上报线） */
 #include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_pm.h"
 #include "bgpd/bgp_midr_nds_vty.h"
@@ -487,7 +488,7 @@ DEFUN(midr_transport_address,
 
 	bgp->midr_nds_info->local_transport_addr = addr;
 	bgp->midr_nds_info->transport_addr_set = true;
-	midr_propagate_self(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* +TLV 1188 */
+	midr_nds_report_node(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* +TLV 1188 */
 
 	/* Open PM socket now that we have an address to bind to.  midr_pm_init()
 	 * runs before the config file is read, so the socket is deferred until
@@ -515,7 +516,7 @@ DEFUN(no_midr_transport_address,
 
 	bgp->midr_nds_info->transport_addr_set = false;
 	bgp->midr_nds_info->local_transport_addr.s_addr = INADDR_ANY;
-	midr_propagate_self(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* -TLV 1188 */
+	midr_nds_report_node(bgp, MIDR_ORIGIN_TRANSPORT_UPDATE); /* -TLV 1188 */
 
 	vty_out(vty, "MIDR transport-address cleared\n");
 	return CMD_SUCCESS;
@@ -539,7 +540,7 @@ DEFUN(midr_shutdown,
 	}
 
 	bgp->midr_nds_info->shutdown = true; /* keepalive will stop re-originating */
-	midr_propagate_self(bgp, MIDR_ORIGIN_LEAVE); /* withdraw: we are leaving */
+	midr_nds_report_node(bgp, MIDR_ORIGIN_LEAVE); /* withdraw: we are leaving */
 
 	vty_out(vty, "MIDR: gracefully shut down (Node NLRI withdrawn)\n");
 	return CMD_SUCCESS;
@@ -560,7 +561,7 @@ DEFUN(no_midr_shutdown,
 	}
 
 	bgp->midr_nds_info->shutdown = false;
-	midr_propagate_self(bgp, MIDR_ORIGIN_REJOIN); /* re-announce ourselves */
+	midr_nds_report_node(bgp, MIDR_ORIGIN_REJOIN); /* re-announce ourselves */
 
 	vty_out(vty, "MIDR: resumed (Node NLRI re-originated)\n");
 	return CMD_SUCCESS;

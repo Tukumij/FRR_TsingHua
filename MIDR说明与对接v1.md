@@ -824,6 +824,18 @@ docker exec -it clab-midr-join-newnode vtysh -c "debug bgp midr discovery"
 
    **待与第二组核实的点**：E-1 构造 Link NLRI 时是**拿承载 peer 去构造的**（`bgp_ls_originate_bgp_link(bgp, peer, ls_attr)`）。同一条邻接，承载 peer 是"MIDR 自建 transport 会话"还是"复用的运维链路会话"，**送进去的 peer 对象不同**——这是否会导致产出的 Link NLRI local/remote descriptor 不同（接口地址 / link identifier；注意 bgpd.h 另有 `PEER_FLAG_LS_LOCAL_LINK_ID`/`LS_REMOTE_LINK_ID` per-peer 机制），**本文档作者未核实 `bgp_ls_originate_bgp_link` 内部映射，不下断言**。origination 移交给第二组时应一并确认；若确有差异，需约定"同一邻接的 Link NLRI 描述符来源"以免同一条边因承载会话不同而产出两种描述。
 
+5. **群生命周期语义空洞：退役群号会被复活（归 CL owner，2026-07-31 轮 1 评审追问记档）**。设计意图"已退役的群号不再出现"目前有两个破口——① **CREATE 复用**：取号规则 = 视图内最大群号 +1，群 4 解散后视图 max 回落，下一次 CREATE 又造出 4（既有已知项，对接第二组轮 5 计划中列为"知会 CL owner"）；② **配置复活**：运维静态配置一个已解散群的群号，节点照常通告——全网视图凭空出现一个无人纠错的"单人群"（CL 稳态三分支是 stub，不存在"我的群里没别人/没 rep"检测，节点自己也不会发现）。相邻空洞：手动 `midr bootstrap` **不查配置群号**（种子自举有 `local_group_id != 0` 守卫，手动入口没有，`bgp_midr_nds.c` `midr_join_via_bootstrap`），配置了群号的节点敲 bootstrap 后 join 照跑、CL 决策会**静默覆盖**配置群号。**处置**：均不在对接轮次内修——②③ 已记入退网语义决策文档的边界节（`midr shutdown` 收敛为退网 07-31 已拍板，见 `docs/对接第二组/轮1/交接-轮1收尾执行.md` 任务 4；决策文档落地时成文），轮 5 知会 CL owner 时与 ① 一并提。候选方向（仅记不选）：入网时查视图验证群存在 / 交未来 CL 稳态纠错 / 运维自负。
+
+---
+
+## §10 低优先级备忘
+
+> 值得留意但不急的事项，2026-07-31 轮 1 评审设立（与 §8 待办、§9 疑惑点的区别：这里的条目既不排期也不待讨论，只求别被忘掉，碰到相邻代码时顺带看一眼）。
+
+1. **router-id 中途修改没有事实表挂钩**。对接第二组的本地事实表（`struct midr_nds_facts`）只在 5 个身份变化点刷新（轮 1 收编的那五处：能力位 / 群号 / transport 设置与清除 / shutdown 与 rejoin），运维中途敲 `bgp router-id` 不在其列，事实表不会跟着 refresh；shim 期没有影响（NLRI 生成读的是实时 `bgp->router_id`），但轮 3 的 `midr_topology_snapshot_get()` 会拿到旧值。既定"暂不改 router-id"，故仅备忘——轮 3 实现 snapshot 时顺带看一眼。
+
+2. **transport-address 是低频配置项**。典型是部署时配一次 loopback，之后只有重编址/迁移维护才动。轮 1 给它接的上报路径（设置与清除各一处）是为**正确性完备**而设，不是高频场景——将来若为"身份变化"做频率控制/批量合并之类的优化，不必把它算进热路径。
+
 ---
 
 ## 附：提交说明
