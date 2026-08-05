@@ -298,7 +298,14 @@ struct bgp_midr_nds {
 	struct event *t_pm_read;     /* read event on pm_sock */
 
 	/* === CL === */
-	uint32_t local_group_id;     /* local group-id (TLV 1185) */
+	uint32_t local_group_id;     /* local group-id (TLV 1185)：运行值，
+				      * I-7 JOIN/CREATE 会改它 */
+	uint32_t config_group_id;    /* `midr group-id N` 的配置值，0 = 未配置。
+				      * 与运行值分离（决策 midr-shutdown-semantics §5.1）：
+				      * FRR 不中途重读 frr.conf，被 CL 覆盖后进程里再无处
+				      * 可查。两个用途：① 走 join 但群号听配置（I-7 的
+				      * RECOMMEND/CREATE 分支不采纳 CL 群号）；② 退网时
+				      * local_group_id 回落到它。 */
 	uint32_t local_capabilities; /* local capability bitmap (TLV 1187) */
 	struct list *rep_dir;	     /* list of struct midr_rep_entry (rep directory) */
 	midr_global_view_cb cl_callback;

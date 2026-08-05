@@ -663,6 +663,13 @@ void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 		return;
 	mi = bgp->midr_nds_info;
 
+	/*
+	 * 配置值先落账，且必须早于下面的 old==new 短路：运维配的群号恰好等于当前
+	 * 运行值（如 CL 先把我们 JOIN 进了同一个群）时也得记下，否则 I-7 的
+	 * RECOMMEND/CREATE 分支与退网回落读到 0、等同于"没配过"。
+	 */
+	mi->config_group_id = new_gid;
+
 	/* old==new 短路：无变化不折腾会话。 */
 	if (mi->local_group_id == new_gid) {
 		MIDR_LOG("MIDR 换组(手动)：群号未变（%u），无动作", new_gid);
@@ -1142,6 +1149,58 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 			   new_group_id);
 }
 
+/*
+ * join 落定：以 gid 重收敛（改群号+重通告、与新群成员建连、拆旧群残留邻接、停
+ * 非本群代表探测），需要时自任首任群代表，然后回稳态清 join 状态。两个落定点
+ * 共用：I-7 CREATE 分支，以及 RECOMMEND 分支里"配置群不在目录中"的自建群兜底。
+ *
+ * GROUP_REP 只在"落定的群里目前只有我一个"时才置。不置位则是死群——答
+ * MEMBER_LIST 的闸门（bgp_midr_ctrl.c）与引导节点 rep 目录推导
+ * （midr_rep_candidates）都按这个位过滤，后来者既问不到成员也发现不了这个群。
+ * 反之群里已有别人（配置群号覆盖 CL 的 CREATE 时会出现）就不能贸然自任，否则
+ * 一群两代表。ownership 无碍：能力位只能自己改，这里改的正是本节点自己的位。
+ *
+ * 判据用"群里有没有别的成员"而非"rep_dir 里有没有该群代表"：rep_dir 是某一个
+ * 引导节点的二手目录、可能不全（暂存区 B-5），据它判"群不存在"会在目录漏收时
+ * 误自任；global_view 的成员是一手的（BGP-LS 泛洪 + MEMBER_LIST 两条来源）。
+ * 反向漏判不存在——探代表阶段每个代表都已灌进 global_view 并带自己的群号，
+ * 有代表必有成员。已知残留：群里有人却一个代表都没有（真·死群）时这里不补位，
+ * 那属换届/选举语义（任务丙 I-7 选举通道），不该由一个新成员单方面自任。
+ *
+ * 次序：成员快照在 reconverge 前后取都一样（reconverge 只改本地群号、不改他人
+ * 群号），取在前、置位在后——先落定新群号再宣称代表身份，避免中间态通告出
+ * "旧群号 + 我是代表"的错误组合。
+ */
+static void midr_join_settle_group(struct bgp *bgp, uint32_t gid)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct list *members = list_new();
+	bool alone;
+
+	midr_group_members(bgp, gid, members);
+	alone = list_isempty(members);
+	list_delete(&members);
+
+	midr_group_reconverge(bgp, gid);
+
+	if (alone) {
+		midr_nds_set_capability(bgp, mi->local_capabilities |
+					      MIDR_CAP_GROUP_REP);
+		MIDR_FLOW_LOG("MIDR 加入落定：群 %u 目前只有本节点，自任首任代表（置 GROUP_REP）",
+			      gid);
+	} else {
+		MIDR_FLOW_LOG("MIDR 加入落定：群 %u 已有其它成员，不自任代表（避免一群两代表）",
+			      gid);
+	}
+
+	/* 回稳态：清意图（此后迟到的 REP_LIST_RESP 不再重启 join）、候选群字段
+	 * 回零（真身看 local_group_id，否则 `show midr join` 留错位残留）。 */
+	mi->join_phase = MIDR_JOIN_IDLE;
+	mi->join_in_progress = false;
+	mi->join_intent = false;
+	mi->join_group_id = 0;
+}
+
 void midr_nds_on_cluster_decision(struct bgp *bgp,
 				  const struct midr_cluster_decision *decision)
 {
@@ -1153,7 +1212,11 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 	mi = bgp->midr_nds_info;
 
 	switch (decision->decision_type) {
-	case MIDR_DECISION_RECOMMEND:
+	case MIDR_DECISION_RECOMMEND: {
+		uint32_t target_gid = decision->new_group_id;
+		struct in_addr rep_transport =
+			decision->recommended_rep.u.prefix4;
+
 		/*
 		 * §1.1 第一段产物：CL 选定群代表。幂等 guard——只在"探群代表"阶段
 		 * 处理第一个 RECOMMEND（探测同步循环会触发多次 REP_PROBE_DONE，第一次
@@ -1165,20 +1228,51 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 			MIDR_LOG("MIDR I-7：RECOMMEND 但不在探群代表阶段，忽略");
 			break;
 		}
+
+		/*
+		 * 手配群号优先：走 join ≠ 接受 CL 的群号安排——join 只用来打听"我的
+		 * 群友在哪"，群号归属由配置决定（决策 midr-shutdown-semantics §5.2）。
+		 * 判据用 config_group_id 而非 local_group_id：后者是运行值、会被 I-7
+		 * 改，分不清"配的"还是"JOIN 来的"。
+		 */
+		if (mi->config_group_id != 0) {
+			struct midr_rep_entry *r = midr_rep_dir_find_group(
+				bgp, mi->config_group_id);
+
+			if (!r) {
+				/*
+				 * 目录只是"某个引导节点知道的代表"、不是全网真相，
+				 * 所以这只是兜底不是解法（暂存区 B-5，归 CL owner
+				 * 的群生命周期语义）：以配置群号落定、结束 join，
+				 * 不把流程卡死在探代表阶段。
+				 */
+				zlog_warn("MIDR I-7：不采纳 RECOMMEND 群 %u（本地配置群 %u）；目录中未见群 %u 的代表，按新建群处理",
+					  decision->new_group_id,
+					  mi->config_group_id,
+					  mi->config_group_id);
+				midr_join_settle_group(bgp, mi->config_group_id);
+				break;
+			}
+			target_gid = mi->config_group_id;
+			rep_transport = r->rep_transport;
+			MIDR_FLOW_LOG("MIDR I-7：不采纳 RECOMMEND 群 %u——按配置群 %u 走，向其代表 %pI4 要成员表",
+				      decision->new_group_id, target_gid,
+				      &rep_transport);
+		}
+
 		mi->join_phase = MIDR_JOIN_PROBING_MEMBERS;
-		mi->join_group_id = decision->new_group_id;
+		mi->join_group_id = target_gid;
 		/*
 		 * 此处【不】通告群号——RECOMMEND 只是选定要评估的候选群，尚未真正
 		 * 入群。群号通告（TLV 1185）推迟到 JOIN（CL 判定值得入群后），避免
 		 * "提前开香槟"。join_group_id 仅记录候选群，供后续探成员 / 建连用。
 		 */
-		/* 向推荐的群代表请求成员列表（MEMBER_LIST_REQ）。 */
-		midr_ctrl_send_member_request(bgp,
-					      decision->recommended_rep.u.prefix4,
-					      decision->new_group_id);
-		MIDR_FLOW_LOG("MIDR I-7：RECOMMEND 群代表 %pFX → 进入探成员阶段，请求群 %u 成员",
-			      &decision->recommended_rep, decision->new_group_id);
+		/* 向群代表请求成员列表（MEMBER_LIST_REQ）。 */
+		midr_ctrl_send_member_request(bgp, rep_transport, target_gid);
+		MIDR_FLOW_LOG("MIDR I-7：RECOMMEND 群代表 %pI4 → 进入探成员阶段，请求群 %u 成员",
+			      &rep_transport, target_gid);
 		break;
+	}
 	case MIDR_DECISION_JOIN:
 		/*
 		 * §1.1 第二段产物：入群。幂等 guard——只在"探成员"阶段处理第一个
@@ -1214,7 +1308,9 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		midr_originate_group_update(bgp, decision->new_group_id,
 					    decision->old_group_id);
 		break;
-	case MIDR_DECISION_CREATE:
+	case MIDR_DECISION_CREATE: {
+		uint32_t create_gid = decision->new_group_id;
+
 		/*
 		 * 自建新群。CREATE 有两个可能来源，二者都应被接受：
 		 *   - PROBING_REPS：REP_PROBE_DONE 时没有任何群代表探到数据
@@ -1229,6 +1325,19 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 			MIDR_LOG("MIDR I-7：CREATE 但不在加入流程中，忽略");
 			break;
 		}
+
+		/*
+		 * 手配群号优先（同 RECOMMEND）：CL 在好链路不足时会取
+		 * cl_max_group_id+1 另立新群，配了群号的节点不采纳——归属听配置，
+		 * 一律以配置群号落定。
+		 */
+		if (mi->config_group_id != 0 &&
+		    mi->config_group_id != create_gid) {
+			MIDR_FLOW_LOG("MIDR I-7：不采纳 CREATE 群 %u——按配置群 %u 落定",
+				      create_gid, mi->config_group_id);
+			create_gid = mi->config_group_id;
+		}
+
 		/*
 		 * 自建群同样走重收敛编排（与 JOIN 共用），承担两件事：
 		 *   1. 改群号 + 重通告（原先手写的两行即此）；
@@ -1242,33 +1351,18 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		 *      （原 TODO 措辞"清空 nodes"过度，2026-07-10 批注轮已修正为本语义。）
 		 * 第 2 步 connect_group 在新群里找不到成员，自然建连 0 个；评估期未建过
 		 * 会话（⑥ 先探后判），故 detach 的拆会话半边基本空转。
-		 */
-		midr_group_reconverge(bgp, decision->new_group_id);
-		/*
-		 * 创群者即首任群代表：置 GROUP_REP 位并重通告（set_capability 内部发
-		 * Node NLRI）。不置位则新群是**死群**——答 MEMBER_LIST 的闸门要这个位
-		 * （bgp_midr_ctrl.c）、进引导节点 rep 目录的推导也按这个位过滤
-		 * （midr_rep_candidates），后来者既问不到成员表也发现不了这个群。
-		 * ownership 无碍：能力位只能自己改，这里改的正是本节点自己的位。
-		 * 次序在 reconverge 之后——先落定新群号再宣称代表身份，避免中间态
-		 * 通告出"旧群号 + 我是代表"的错误组合。
+		 *
+		 * 落定（含"群里只有我一个才自任首任代表"与回稳态清 join 状态）
+		 * 统一交 midr_join_settle_group——RECOMMEND 的"配置群不在目录中"
+		 * 兜底也走它，两处保持一致。
 		 * TODO（仍缺）：如何主动引导其它节点加入本新群（现依赖它们各自 join 时
 		 * 经引导节点目录发现本群）。
 		 */
-		midr_nds_set_capability(bgp, mi->local_capabilities |
-					      MIDR_CAP_GROUP_REP);
-		mi->join_phase = MIDR_JOIN_IDLE;
-		mi->join_in_progress = false;
-		mi->join_intent = false; /* join 落定，清意图与 JOIN 一致，堵迟到响应重启 */
-		/*
-		 * 候选群字段回零。CREATE 是二者唯一会不同的分支：候选群（RECOMMEND
-		 * 选中、探完发现链路不达标）与实建群号不是一个值，不清就会在
-		 * `show midr join` 里留下"Local group-id 4 / 候选群 2"的错位残留。
-		 */
-		mi->join_group_id = 0;
-		MIDR_FLOW_LOG("MIDR I-7：CREATE 自建群 %u（已置 GROUP_REP 位自任首任代表），加入流程结束（回稳态）",
-			      decision->new_group_id);
+		midr_join_settle_group(bgp, create_gid);
+		MIDR_FLOW_LOG("MIDR I-7：CREATE 落定群 %u，加入流程结束（回稳态）",
+			      create_gid);
 		break;
+	}
 	}
 }
 
@@ -1621,6 +1715,28 @@ static void midr_bootstrap_start_attempt(struct bgp *bgp)
 		      listcount(mi->bootstrap_list));
 }
 
+/*
+ * 开新一轮加入：表意图 → 清各候选 failed 标记 → 游标指表头 → 向首个候选发第
+ * 一跳。三个入口共用：手动 `midr bootstrap`、§8.31 种子自举，以及退网专题落地
+ * 后的 `no midr shutdown`（重新参与 = 走与新节点完全相同的 join，见决策
+ * midr-shutdown-semantics §3 C-2）。
+ */
+static void midr_join_round_start(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct listnode *node;
+	struct midr_bootstrap_entry *b;
+
+	/* 表达一个尚未落定的加入意图：REP_LIST_RESP 到达时凭此放行进入 join。
+	 * 手动换组会作废它，届时迟到的响应被丢弃（见 midr_nds_set_group_id）。 */
+	mi->join_intent = true;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
+		b->failed = false;
+	mi->bootstrap_cur = listhead(mi->bootstrap_list);
+	midr_bootstrap_start_attempt(bgp);
+}
+
 /* §8.31 种子读回回调：把库里一条种子（transport 字符串 + asn）追加进候选清单，
  * 标 SEED 来源（排手配之后）。midr_store_seed_load 逐条调本函数。 */
 static void midr_bootstrap_seed_load_cb(const char *transport, uint32_t asn,
@@ -1638,43 +1754,36 @@ static void midr_bootstrap_seed_load_cb(const char *transport, uint32_t asn,
 /*
  * §8.31 种子自举定时器（启动后延迟 MIDR_BOOTSTRAP_SELF_BOOT_SECS 触发一次）：
  * 断电重启后 `midr bootstrap` 一次性命令已随进程消失、无人再敲，节点会永远闲
- * 着。这里在启动初期用读回的种子自动发起一轮加入——三关全过才动（批注 B）：
+ * 着。这里在启动初期用读回的种子自动发起一轮加入——两关全过才动：
  *   ① 候选清单非空（全新机器无种子 → 不动，与现状一致）；
- *   ② 本地无群号（local_group_id==0）——已手配 group-id 的节点是既有群成员，
- *      不该自动跑去加入别的群；
- *   ③ 无人已手动敲过 `midr bootstrap`（join_intent 未起）——人工优先。
- * 三关全过后走与手动入网一样的流程（开新一轮、游标指表头、发第一跳），失败
- * 同样按 §8.32 failover 换下一颗种子。
+ *   ② 无人已手动敲过 `midr bootstrap`（join_intent 未起）——人工优先。
+ * 过关后走与手动入网一样的流程，失败同样按 §8.32 failover 换下一颗种子。
+ *
+ * 原第②关"本地无群号（local_group_id==0）即不自举"已删（2026-08-06）：走 join
+ * ≠ 接受 CL 的群号安排——手配群号的节点同样需要 join 来打听"我的群友在哪"，
+ * 群号归属改由 config_group_id 在 I-7 分支上把关（midr_nds_on_cluster_decision
+ * 的 RECOMMEND/CREATE 两处不采纳 CL 群号）。留着它的害处是：配了群号又无静态
+ * 邻居的节点重启后连一条 overlay 会话都建不起来，直接孤岛。
  */
 static void midr_bootstrap_self_boot_cb(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
-	struct listnode *node;
-	struct midr_bootstrap_entry *b;
 
 	if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list))
-		return;
-	if (mi->local_group_id != 0)
 		return;
 	if (mi->join_intent)
 		return;
 
-	mi->join_intent = true;
-	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
-		b->failed = false;
-	mi->bootstrap_cur = listhead(mi->bootstrap_list);
-	MIDR_FLOW_LOG("MIDR bootstrap：种子自举——重启后无群号且无人工命令，用 %u 个种子候选发起加入",
+	MIDR_FLOW_LOG("MIDR bootstrap：种子自举——重启后无人工命令，用 %u 个种子候选发起加入",
 		      listcount(mi->bootstrap_list));
-	midr_bootstrap_start_attempt(bgp);
+	midr_join_round_start(bgp);
 }
 
 void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 			     as_t asn)
 {
 	struct bgp_midr_nds *mi;
-	struct listnode *node;
-	struct midr_bootstrap_entry *b;
 
 	if (!bgp || !bgp->midr_nds_info || !su)
 		return;
@@ -1697,15 +1806,8 @@ void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 		return;
 	}
 
-	/* 表达一个尚未落定的加入意图：REP_LIST_RESP 到达时凭此放行进入 join。
-	 * 手动换组会作废它，届时迟到的响应被丢弃（见 midr_nds_set_group_id）。 */
-	mi->join_intent = true;
-
-	/* 开新一轮：清 failed 标记，游标指向表头，向首个候选发第一跳。 */
-	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
-		b->failed = false;
-	mi->bootstrap_cur = listhead(mi->bootstrap_list);
-	midr_bootstrap_start_attempt(bgp);
+	/* 开新一轮：表意图、清 failed 标记、游标指表头、向首个候选发第一跳。 */
+	midr_join_round_start(bgp);
 }
 
 /*
