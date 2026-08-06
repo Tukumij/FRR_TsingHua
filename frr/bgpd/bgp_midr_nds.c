@@ -568,6 +568,50 @@ void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,
 }
 
 /*
+ * B2/疑2（doc/change.md）：把一个锚点候选群成员（来自 MEMBER_LIST_RESP，群号
+ * 命中 mi->anchor_group_id[]，而非 mi->join_group_id）灌入 global_view 并
+ * I-1 启动探测。与 midr_nds_learn_member() 几乎相同，唯一差别是【不】置
+ * is_adjacent——锚点候选是跨群评估节点，不是本群邻居，一旦被算进
+ * cl_count_good_member_links() 的统计口径就会污染 B1 的留群/退群判定。
+ * 不复用同一函数：调用点意图（"这是要入的群"还是"这是拿来探探看的次优
+ * 群"）完全不同，硬把 bool 参数塞进 learn_member() 会让这个关键区别散落在
+ * 各调用点，不如各自独立、名字各自说明白自己在干什么。
+ */
+void midr_nds_learn_anchor_candidate(struct bgp *bgp, struct in_addr rid,
+				     as_t asn, struct in_addr transport,
+				     uint32_t group_id)
+{
+	struct midr_global_view *gv;
+	struct midr_node_entry key = {};
+	struct midr_node_entry *entry;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+
+	gv = bgp->midr_nds_info->global_view;
+	midr_prefix_from_in_addr(&key.node_id, rid);
+
+	entry = midr_node_hash_find(&gv->nodes, &key);
+	if (!entry) {
+		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
+		entry->node_id = key.node_id;
+		midr_node_hash_add(&gv->nodes, entry);
+	}
+	entry->asn = asn;
+	entry->group_id = group_id;
+	entry->transport_addr = transport;
+	entry->has_transport_addr = true;
+	entry->last_seen = monotime(NULL);
+	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
+	/* 有意不碰 is_adjacent：若条目已存在且已是邻居（理论上不该发生——本群
+	 * 与次优群不同），保守起见也不去清它，只负责"不主动置真"。 */
+
+	/* I-1: probe by node_id; PM resolves transport_addr from global_view. */
+	midr_pm_add_target(bgp, &entry->node_id, MIDR_SRC_BOOTSTRAP,
+			   entry->capabilities);
+}
+
+/*
  * 收到 REP_LIST_REQ / MEMBER_LIST_REQ 时调用：请求方在其自身的 join 流程里会
  * 反过来对我们发 PM 探测包，而 midr_pm_recv() 的 pm_is_known_transport() 只
  * 接受 global_view 里已知的来源地址——请求方此时还没有 BGP-LS 会话，我们的
@@ -663,8 +707,41 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
  *   4. 停非本群群代表的评估期探测：join 第一段对 rep_dir 里【每个】群代表都起了
  *      探测（midr_join_on_rep_list），落定后除本群代表外都不再需要。它们不带
  *      is_adjacent（只探不纳入邻居），第 3 步扫不到，故按 rep_dir 单独收口——
- *      否则每 join 一次就永久多养一批跨群探测。
+ *      否则每 join 一次就永久多养一批跨群探测。**例外**：mi->anchor_group_id[]
+ *      这两个次优群的代表暂不收口——它们此刻可能还没被 ANCHOR_PROBE_DONE 读取
+ *      （该定时器与触发 JOIN 的定时器是各自独立调度的，落地时间只是相近，谁先
+ *      谁后不确定），这里提前删了 link 数据会让锚点评估白算。真正的收口挪到
+ *      ANCHOR 决策执行完之后（见 MIDR_DECISION_ANCHOR 分支尾部）。
  */
+
+/*
+ * 停止对 rep_dir 单条代表条目的评估期探测（I-2 + 删 link，不拆会话——只探不
+ * 连的代表本就没有会话）。midr_group_reconverge 第 4 步与 ANCHOR 决策执行后
+ * 的收尾共用，抽出来避免重复。键的取法必须与 midr_join_on_rep_list 起探时一
+ * 致（有真名用真名、否则用 transport 建的占位条目），否则找不到条目、停不掉。
+ */
+static void midr_stop_rep_probe_entry(struct bgp *bgp,
+				      const struct midr_rep_entry *r)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct midr_node_entry key = {};
+	struct midr_node_entry *rep_entry;
+
+	if (r->rep_rid.s_addr != INADDR_ANY)
+		midr_prefix_from_in_addr(&key.node_id, r->rep_rid);
+	else
+		midr_prefix_from_in_addr(&key.node_id, r->rep_transport);
+
+	rep_entry = midr_node_hash_find(&mi->global_view->nodes, &key);
+	/* is_self：本节点自兼群代表时不能把自己停了。is_adjacent：该代表若已是
+	 * 本群邻居（如它换群进了本群、而 rep_dir 里还是旧群号），归 reconverge
+	 * 第 3 步管，这里不碰——避免误伤正经邻接。 */
+	if (!rep_entry || rep_entry->is_self || rep_entry->is_adjacent)
+		return;
+
+	midr_nds_detach_node(bgp, rep_entry, MIDR_STOP_CLUSTER_CHANGE, false);
+}
+
 static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 {
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
@@ -692,33 +769,17 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 	}
 
 	/*
-	 * 4. 停非本群群代表的评估期探测。键的取法必须与 midr_join_on_rep_list
-	 *    起探时一致（有真名用真名、否则用 transport 建的占位条目），否则找不到
-	 *    条目、停不掉。两道守卫：
-	 *      - is_self：本节点自兼群代表时不能把自己停了；
-	 *      - is_adjacent：该代表若已是本群邻居（如它换群进了本群、而 rep_dir 里
-	 *        还是旧群号），它归第 3 步管，这里不碰——避免误伤正经邻接。
-	 *    不拆会话（teardown=false）：只探不连的代表本就没有会话；万一它另有会话，
-	 *    那也不是本步该管的账。
+	 * 4. 停非本群群代表的评估期探测（例外：还留给锚点评估用的两个次优群，
+	 *    见本函数头注释）。
 	 */
 	for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, rn, r)) {
-		struct midr_node_entry key = {};
-		struct midr_node_entry *rep_entry;
-
 		if (r->group_id == new_gid)
 			continue; /* 本群代表，留着继续探 */
+		if (r->group_id == mi->anchor_group_id[0] ||
+		    r->group_id == mi->anchor_group_id[1])
+			continue; /* 锚点候选还没评估完，留给 ANCHOR 决策执行完后收口 */
 
-		if (r->rep_rid.s_addr != INADDR_ANY)
-			midr_prefix_from_in_addr(&key.node_id, r->rep_rid);
-		else
-			midr_prefix_from_in_addr(&key.node_id, r->rep_transport);
-
-		rep_entry = midr_node_hash_find(&mi->global_view->nodes, &key);
-		if (!rep_entry || rep_entry->is_self || rep_entry->is_adjacent)
-			continue;
-
-		midr_nds_detach_node(bgp, rep_entry, MIDR_STOP_CLUSTER_CHANGE,
-				     false);
+		midr_stop_rep_probe_entry(bgp, r);
 		reps_stopped++;
 	}
 
@@ -1328,7 +1389,7 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 				 * 的群生命周期语义）：以配置群号落定、结束 join，
 				 * 不把流程卡死在探代表阶段。
 				 */
-				zlog_warn("MIDR I-7：不采纳 RECOMMEND 群 %u（本地配置群 %u）；目录中未见群 %u 的代表，按新建群处理",
+				zlog_warn("MIDR I-7：不采纳 RECOMMEND 群 %u（本地配置群 %u）；目录中无群 %u 的代表，跳过探成员直接按配置群号落定",
 					  decision->new_group_id,
 					  mi->config_group_id,
 					  mi->config_group_id);
@@ -1353,6 +1414,64 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		midr_ctrl_send_member_request(bgp, rep_transport, target_gid);
 		MIDR_FLOW_LOG("MIDR I-7：RECOMMEND 群代表 %pI4 → 进入探成员阶段，请求群 %u 成员",
 			      &rep_transport, target_gid);
+
+		/*
+		 * B2/疑2（doc/change.md）：顺带向至多 2 个"别的群"的代表也发
+		 * MEMBER_LIST_REQ，为群间锚点连接收集候选。先重置两个槽位——上一轮
+		 * join（若有）留下的群号不能带进这一轮，否则新到达的 MEMBER_LIST_RESP
+		 * 可能被误判成命中旧槽位。候选不足 2 个时未用到的槽位保持 0
+		 * （cl_handle_anchor_probe_done 按 0 跳过）。
+		 *
+		 * 【我方改动，需知会 zhc】原实现固定取 CL 的第 2/3 名（decision->
+		 * anchor_reps）当锚点候选。那是"第 1 名必定是我要进的群"这一前提下的
+		 * 写法——而配了群号的节点【不采纳】CL 的群号安排（见上方手配分支），
+		 * 第 1 名对它而言只是个外群，照原写法这类节点永远拿不到它，白丢一个
+		 * 最优候选；更早一步，若配置群号恰好等于第 2/3 名，那个槽位还会哑火
+		 * （MEMBER_LIST_RESP 分流先判"是不是我要进的群"，锚点这一路轮不到）。
+		 * 改成按【目标群】剔除：候选池 = CL 前三名（第 1 名在 new_group_id +
+		 * recommended_rep，第 2/3 名在 anchor_reps），剔掉 gid == target_gid
+		 * 的那一个，取剩下的前 2 个。没配群号时 target_gid 就是第 1 名，剔完
+		 * 剩第 2/3 名 —— 与原行为完全一致。
+		 */
+		mi->anchor_group_id[0] = 0;
+		mi->anchor_group_id[1] = 0;
+		{
+			uint32_t pool_gid[3];
+			struct in_addr pool_transport[3];
+			int npool = 0, slot = 0, i;
+
+			/* 第 1 名：CL 推荐的群及其代表。 */
+			pool_gid[npool] = decision->new_group_id;
+			pool_transport[npool] = decision->recommended_rep.u.prefix4;
+			npool++;
+
+			/* 第 2/3 名：CL 回灌的次优代表（借用指针，仅本次调用有效）。 */
+			if (decision->anchor_reps) {
+				struct listnode *an;
+				struct midr_rep_entry *ar;
+
+				for (ALL_LIST_ELEMENTS_RO(decision->anchor_reps,
+							  an, ar)) {
+					if (npool >= 3)
+						break;
+					pool_gid[npool] = ar->group_id;
+					pool_transport[npool] = ar->rep_transport;
+					npool++;
+				}
+			}
+
+			for (i = 0; i < npool && slot < 2; i++) {
+				if (pool_gid[i] == target_gid)
+					continue; /* 这是我要进的群，不是搭桥对象 */
+				mi->anchor_group_id[slot] = pool_gid[i];
+				midr_ctrl_send_member_request(bgp,
+							      pool_transport[i],
+							      pool_gid[i]);
+				MIDR_FLOW_LOG("MIDR I-7：RECOMMEND 附带请求次优群 %u 成员（锚点候选）",
+					      pool_gid[i]);
+				slot++;
+			}
+		}
 		break;
 	}
 	case MIDR_DECISION_JOIN:
@@ -1552,6 +1671,111 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		MIDR_FLOW_LOG("MIDR I-7：REP_RESIGN 群 %u，本节点卸任代表",
 			      mi->local_group_id);
 		break;
+	case MIDR_DECISION_ANCHOR: {
+		/*
+		 * B2/疑2（doc/change.md）：CL 选出的至多 4 个锚点候选
+		 * （decision->evidence，仅 node_id+metrics）。逐条按 node_id 反查
+		 * global_view 拿完整 entry（锚点候选此前已经
+		 * midr_nds_learn_anchor_candidate 灌过表，一定能查到），直接
+		 * midr_ctrl_connect()——与 connect_group 建群内会话同一原语，
+		 * 天然带 S3/S5 那几道去重/归属守卫，不需要另外处理。
+		 */
+		struct listnode *en;
+		struct midr_node_evidence *ev;
+		uint32_t connected = 0;
+
+		if (decision->evidence)
+			for (ALL_LIST_ELEMENTS_RO(decision->evidence, en, ev)) {
+				struct midr_node_entry key = {};
+				struct midr_node_entry *entry;
+
+				key.node_id = ev->node_id;
+				entry = midr_node_hash_find(
+					&mi->global_view->nodes, &key);
+				if (!entry) {
+					MIDR_LOG("MIDR I-7：ANCHOR 候选 %pFX 不在 global_view，跳过",
+						 &ev->node_id);
+					continue;
+				}
+				midr_ctrl_connect(bgp, entry);
+				connected++;
+			}
+		MIDR_FLOW_LOG("MIDR I-7：ANCHOR 处理 %u 个锚点候选，尝试建连 %u 个",
+			      decision->evidence ? (uint32_t)listcount(
+						      decision->evidence)
+						  : 0,
+			      connected);
+
+		/*
+		 * 锚点数据已经消费完，收口 reconverge 第 4 步为它俩延后的停探
+		 * （见 midr_group_reconverge 头注释"例外"那段），并把槽位清零——
+		 * 不清的话下一轮 RECOMMEND 判断"是否还留着"会被这轮的旧群号
+		 * 误伤（虽然 RECOMMEND 分支本身也会先清零，这里是双保险，两条
+		 * 路径各自独立维护自己负责的状态更清楚）。
+		 */
+		{
+			struct listnode *rn;
+			struct midr_rep_entry *r;
+
+			for (ALL_LIST_ELEMENTS_RO(mi->rep_dir, rn, r))
+				if (r->group_id == mi->anchor_group_id[0] ||
+				    r->group_id == mi->anchor_group_id[1])
+					midr_stop_rep_probe_entry(bgp, r);
+		}
+
+		/*
+		 * 【我方补，需知会 zhc】上面那圈只收了次优群的【代表】；
+		 * MEMBER_LIST_RESP 灌进来的【普通成员】同样起了探测
+		 * （midr_nds_learn_anchor_candidate → I-1），而它们既不在 rep_dir
+		 * （上面那圈扫不到）、又不带 is_adjacent（换群清理扫不到），PM 探测
+		 * 回包还会刷新 last_seen 让 expire 也永远轮不到 —— 不收口的话，每评
+		 * 估一次跨群就永久多养一批探测，且这些带着陈旧群号的条目会污染
+		 * midr_group_members()（它只匹配群号、不看活性与邻接），让"落定的群
+		 * 里是不是只有我"判错、该自任代表时不自任 → 死群。
+		 * 停探后无人再刷 last_seen，条目由 expire 正常回收，此处不必手动删。
+		 *
+		 * 【例外】本轮选中的锚点（decision->evidence）不能停：它们刚建了会话，
+		 * 是真正的跨群链路，指标要持续测给 CL 用。判据【不能只写】!is_adjacent
+		 * —— midr_ctrl_connect 不置该标记（zhc 有意为之，免得污染 CL 的本群
+		 * 链路统计），只靠它会把刚选中的对象一起停掉。
+		 * 已知残留（留给 zhc 的 ANCHOR 生命周期设计）：被选中者将来若搭桥关系
+		 * 解除，仍没有任何路径停它们的探测。
+		 */
+		{
+			struct midr_node_entry *e;
+
+			frr_each_safe (midr_node_hash, &mi->global_view->nodes,
+				       e) {
+				struct listnode *cn;
+				struct midr_node_evidence *cev;
+				bool chosen = false;
+
+				if (e->is_self || e->is_adjacent)
+					continue;
+				if (e->group_id != mi->anchor_group_id[0] &&
+				    e->group_id != mi->anchor_group_id[1])
+					continue;
+
+				if (decision->evidence)
+					for (ALL_LIST_ELEMENTS_RO(decision->evidence,
+								  cn, cev))
+						if (prefix_same(&cev->node_id,
+								&e->node_id)) {
+							chosen = true;
+							break;
+						}
+				if (chosen)
+					continue;
+
+				midr_nds_detach_node(bgp, e,
+						     MIDR_STOP_CLUSTER_CHANGE,
+						     false);
+			}
+		}
+		mi->anchor_group_id[0] = 0;
+		mi->anchor_group_id[1] = 0;
+		break;
+	}
 	}
 }
 
@@ -2276,6 +2500,7 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 	event_cancel(&mi->t_probe_timeout);
 	event_cancel(&mi->t_rep_probe_done);
 	event_cancel(&mi->t_member_probe_done);
+	event_cancel(&mi->t_anchor_probe_done);
 	event_cancel(&mi->t_bootstrap_boot);
 
 	/* Stop PM periodic probe timer */
