@@ -1,0 +1,554 @@
+commit fba7554d677fa125d9fd617f8abc152e17e36222
+Author: zhc <zhang-hc22@mails.tsinghua.edu.cn>
+Date:   Fri Jul 24 04:09:47 2026 +0000
+
+    bgpd: strip issue-tracker labels from MIDR comments
+
+diff --git a/bgpd/bgp_midr.c b/bgpd/bgp_midr.c
+index 30f3d4bbe4..a95da3ba77 100644
+--- a/bgpd/bgp_midr.c
++++ b/bgpd/bgp_midr.c
+@@ -186,7 +186,7 @@ static bool midr_global_view_del_link(struct midr_global_view *gv,
+ }
+ 
+ /* ===========================================================================
+- * B1-Q2（doc/change.md）：`no midr session` 持久排除名单
++ * `no midr session` 持久排除名单
+  * =========================================================================*/
+ 
+ bool midr_nds_is_session_excluded(struct bgp *bgp, struct in_addr locator)
+@@ -220,7 +220,7 @@ void midr_nds_session_exclude_add(struct bgp *bgp, struct in_addr locator)
+ 	a = XMALLOC(MTYPE_MIDR_SESSION_EXCLUDE, sizeof(*a));
+ 	*a = locator;
+ 	listnode_add(mi->session_blacklist, a);
+-	MIDR_FLOW_LOG("MIDR B1-Q2：%pI4 加入会话排除名单（持久排除，不再自动重连）",
++	MIDR_FLOW_LOG("MIDR 会话排除：%pI4 加入排除名单（持久排除，不再自动重连）",
+ 		      &locator);
+ }
+ 
+@@ -238,7 +238,7 @@ void midr_nds_session_exclude_del(struct bgp *bgp, struct in_addr locator)
+ 		if (a->s_addr == locator.s_addr) {
+ 			listnode_delete(mi->session_blacklist, a);
+ 			XFREE(MTYPE_MIDR_SESSION_EXCLUDE, a);
+-			MIDR_FLOW_LOG("MIDR B1-Q2：%pI4 移出会话排除名单（运维手工 midr session 显式覆盖）",
++			MIDR_FLOW_LOG("MIDR 会话排除：%pI4 移出排除名单（运维手工 midr session 显式覆盖）",
+ 				      &locator);
+ 			return;
+ 		}
+@@ -278,9 +278,8 @@ static bool midr_discovery_should_peer(struct bgp *bgp,
+ 	if (entry->group_id == 0 || entry->group_id != mi->local_group_id)
+ 		return false;
+ 
+-	/* B1-Q2（doc/change.md）：运维 `no midr session` 持久排除的节点，哪怕
+-	 * 仍同群，也不再自动纳入邻居——否则下一次发现/重收敛会把它悄悄连
+-	 * 回来，运维命令形同虚设。 */
++	/* 运维 `no midr session` 持久排除的节点，哪怕仍同群，也不再自动纳入
++	 * 邻居——否则下一次发现/重收敛会把它悄悄连回来，运维命令形同虚设。 */
+ 	midr_node_get_locator(entry, &locator);
+ 	if (locator.family == AF_INET &&
+ 	    midr_nds_is_session_excluded(bgp, locator.u.prefix4))
+@@ -558,14 +557,14 @@ void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,
+ }
+ 
+ /*
+- * B2/疑2（doc/change.md）：把一个锚点候选群成员（来自 MEMBER_LIST_RESP，群号
+- * 命中 mi->anchor_group_id[]，而非 mi->join_group_id）灌入 global_view 并
+- * I-1 启动探测。与 midr_nds_learn_member() 几乎相同，唯一差别是【不】置
++ * 把一个锚点候选群成员（来自 MEMBER_LIST_RESP，群号命中
++ * mi->anchor_group_id[]，而非 mi->join_group_id）灌入 global_view 并 I-1
++ * 启动探测。与 midr_nds_learn_member() 几乎相同，唯一差别是【不】置
+  * is_adjacent——锚点候选是跨群评估节点，不是本群邻居，一旦被算进
+- * cl_count_good_member_links() 的统计口径就会污染 B1 的留群/退群判定。
+- * 不复用同一函数：调用点意图（"这是要入的群"还是"这是拿来探探看的次优
+- * 群"）完全不同，硬把 bool 参数塞进 learn_member() 会让这个关键区别散落在
+- * 各调用点，不如各自独立、名字各自说明白自己在干什么。
++ * cl_count_good_member_links() 的统计口径就会污染留群/退群判定。不复用同一
++ * 函数：调用点意图（"这是要入的群"还是"这是拿来探探看的次优群"）完全不同，
++ * 硬把 bool 参数塞进 learn_member() 会让这个关键区别散落在各调用点，不如
++ * 各自独立、名字各自说明白自己在干什么。
+  */
+ void midr_nds_learn_anchor_candidate(struct bgp *bgp, struct in_addr rid,
+ 				     as_t asn, struct in_addr transport,
+@@ -1282,8 +1281,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
+ 			      &decision->recommended_rep, decision->new_group_id);
+ 
+ 		/*
+-		 * B2/疑2（doc/change.md）：顺带向 CL 选出的至多 2 个次优代表也发
+-		 * MEMBER_LIST_REQ，为群间锚点连接收集候选。先重置两个槽位——
++		 * 顺带向 CL 选出的至多 2 个次优代表也发 MEMBER_LIST_REQ，为群间
++		 * 锚点连接收集候选。先重置两个槽位——
+ 		 * 上一轮 join（若有）留下的群号不能带进这一轮，否则新到达的
+ 		 * MEMBER_LIST_RESP 可能被误判成命中旧槽位。候选不足 2 个时，
+ 		 * 未用到的槽位保持 0（cl_handle_anchor_probe_done 按 0 跳过）。
+@@ -1337,11 +1336,10 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
+ 		break;
+ 	case MIDR_DECISION_LEAVE:
+ 		/*
+-		 * doc/change.md B1-Q1，选项(a)：退群后清群号、自动重新走一遍
+-		 * 加入流程——而不是停在"群号=0"等外部决策（(b)），也不是整体
+-		 * 下线（那是 midr shutdown 的语义，(c)）。守卫：只在真正稳态
+-		 * （join_phase==IDLE）时处理，避免跟其它在途加入/建群冲突；
+-		 * 本节点已无群号时视为过期通知，忽略。
++		 * 退群后清群号、自动重新走一遍加入流程——而不是停在"群号=0"
++		 * 等外部决策，也不是整体下线（那是 midr shutdown 的语义）。
++		 * 守卫：只在真正稳态（join_phase==IDLE）时处理，避免跟其它在
++		 * 途加入/建群冲突；本节点已无群号时视为过期通知，忽略。
+ 		 */
+ 		if (mi->join_phase != MIDR_JOIN_IDLE) {
+ 			MIDR_LOG("MIDR I-7：LEAVE 但不在稳态（join_phase=%d），忽略",
+@@ -1447,11 +1445,10 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
+ 		break;
+ 	case MIDR_DECISION_REP_ELECT:
+ 		/*
+-		 * doc/change.md A1：本节点当选群代表。CL 判定算法尚未实现（稳
+-		 * 态优化待办），这里先接好 NDS 侧执行：幂等检查（已是代表则短
+-		 * 路，避免重复置位/重复通告）→ 置 GROUP_REP 位 → 通告全网
+-		 * （set_capability 内部发 Node NLRI）。能力位只改自己的，
+-		 * ownership 无碍。
++		 * 本节点当选群代表。CL 判定算法尚未实现（稳态优化待办），这里
++		 * 先接好 NDS 侧执行：幂等检查（已是代表则短路，避免重复置位/
++		 * 重复通告）→ 置 GROUP_REP 位 → 通告全网（set_capability 内部
++		 * 发 Node NLRI）。能力位只改自己的，ownership 无碍。
+ 		 */
+ 		if (mi->local_capabilities & MIDR_CAP_GROUP_REP) {
+ 			MIDR_LOG("MIDR I-7：REP_ELECT 但本节点已是群代表，忽略");
+@@ -1464,8 +1461,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
+ 		break;
+ 	case MIDR_DECISION_REP_RESIGN:
+ 		/*
+-		 * doc/change.md A1：本节点卸任群代表。幂等检查（已不是代表则
+-		 * 短路）→ 清 GROUP_REP 位 → 通告全网。
++		 * 本节点卸任群代表。幂等检查（已不是代表则短路）→ 清
++		 * GROUP_REP 位 → 通告全网。
+ 		 */
+ 		if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP)) {
+ 			MIDR_LOG("MIDR I-7：REP_RESIGN 但本节点当前不是群代表，忽略");
+@@ -1478,8 +1475,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
+ 		break;
+ 	case MIDR_DECISION_ANCHOR: {
+ 		/*
+-		 * B2/疑2（doc/change.md）：CL 选出的至多 4 个锚点候选
+-		 * （decision->evidence，仅 node_id+metrics）。逐条按 node_id 反查
++		 * CL 选出的至多 4 个锚点候选（decision->evidence，仅
++		 * node_id+metrics）。逐条按 node_id 反查
+ 		 * global_view 拿完整 entry（锚点候选此前已经
+ 		 * midr_nds_learn_anchor_candidate 灌过表，一定能查到），直接
+ 		 * midr_ctrl_connect()——与 connect_group 建群内会话同一原语，
+@@ -2172,7 +2169,7 @@ void bgp_midr_init(struct bgp *bgp)
+ 	mi->local_capabilities = 0;
+ 	mi->rep_dir = list_new();
+ 	mi->bootstrap_list = list_new(); /* §8.32 候选引导节点清单 */
+-	mi->session_blacklist = list_new(); /* B1-Q2 会话排除名单 */
++	mi->session_blacklist = list_new(); /* 会话排除名单 */
+ 	mi->perf_seqno = 0;
+ 	mi->cap_seqno = 0;
+ 
+@@ -2246,7 +2243,7 @@ void bgp_midr_finish(struct bgp *bgp)
+ 		list_delete(&mi->bootstrap_list);
+ 		mi->bootstrap_cur = NULL;
+ 	}
+-	if (mi->session_blacklist) { /* B1-Q2 排除名单 */
++	if (mi->session_blacklist) { /* 排除名单 */
+ 		struct listnode *node, *nnode;
+ 		struct in_addr *a;
+ 
+diff --git a/bgpd/bgp_midr.h b/bgpd/bgp_midr.h
+index 74659e0a32..7c1c92c7a2 100644
+--- a/bgpd/bgp_midr.h
++++ b/bgpd/bgp_midr.h
+@@ -238,9 +238,9 @@ enum midr_trigger_type {
+ 	MIDR_TRIGGER_PERIODIC_SYNC = 4,	    /* periodic sync timer */
+ 	MIDR_TRIGGER_NODE_CHANGE = 5,	    /* node join/leave/expire */
+ 	/*
+-	 * B2/疑2（doc/change.md）：两个次优群的候选成员限时探测完成。NDS 在
+-	 * RECOMMEND 阶段向两个次优代表要来成员列表、探测 MIDR_JOIN_PROBE_WAIT_SECS
+-	 * 秒后发出，交 CL 选锚点（cl_handle_anchor_probe_done → I-7 ANCHOR）。
++	 * 两个次优群的候选成员限时探测完成。NDS 在 RECOMMEND 阶段向两个次优
++	 * 代表要来成员列表、探测 MIDR_JOIN_PROBE_WAIT_SECS 秒后发出，交 CL
++	 * 选锚点（cl_handle_anchor_probe_done → I-7 ANCHOR）。
+ 	 */
+ 	MIDR_TRIGGER_ANCHOR_PROBE_DONE = 6,
+ };
+@@ -253,17 +253,17 @@ enum midr_decision_type {
+ 	MIDR_DECISION_SPLIT = 4,
+ 	MIDR_DECISION_CREATE = 5,
+ 	/*
+-	 * doc/change.md A1：本节点当选/卸任群代表。判定算法（谁来判、何时判）
+-	 * 是 CL 稳态优化待办，这两个类型先落地供其接入；old_group_id/
+-	 * new_group_id 均取 local_group_id（角色变更不改群归属）。
++	 * 本节点当选/卸任群代表。判定算法（谁来判、何时判）是 CL 稳态优化
++	 * 待办，这两个类型先落地供其接入；old_group_id/new_group_id 均取
++	 * local_group_id（角色变更不改群归属）。
+ 	 */
+ 	MIDR_DECISION_REP_ELECT = 6,
+ 	MIDR_DECISION_REP_RESIGN = 7,
+ 	/*
+-	 * B2/疑2（doc/change.md，采纳方案）：群间锚点连接。不改变本节点的
+-	 * group_id（old/new_group_id 均取 local_group_id，纯记录用）——真正
+-	 * 的内容在 evidence：至多 4 个跨群锚点候选（node_id + 探测指标），NDS
+-	 * 收到后对每条直接 midr_ctrl_connect()。
++	 * 群间锚点连接。不改变本节点的 group_id（old/new_group_id 均取
++	 * local_group_id，纯记录用）——真正的内容在 evidence：至多 4 个跨群
++	 * 锚点候选（node_id + 探测指标），NDS 收到后对每条直接
++	 * midr_ctrl_connect()。
+ 	 */
+ 	MIDR_DECISION_ANCHOR = 8,
+ };
+@@ -280,8 +280,8 @@ struct midr_cluster_decision {
+ 	struct prefix recommended_rep; /* only for RECOMMEND */
+ 	struct list *evidence;	       /* list of struct midr_node_evidence */
+ 	/*
+-	 * B2/疑2：仅 RECOMMEND 有效，最多 2 个次优代表（探测中顺带得到，未被
+-	 * 选中的第 2/3 名）。元素是借用指针，指向 mi->rep_dir 里的
++	 * 仅 RECOMMEND 有效，最多 2 个次优代表（探测中顺带得到，未被选中的
++	 * 第 2/3 名）。元素是借用指针，指向 mi->rep_dir 里的
+ 	 * struct midr_rep_entry，只在本次 I-7 同步调用期间有效——NDS 拿它去发
+ 	 * MEMBER_LIST_REQ，不得跨调用保存。候选不足 2 个时可能只有 0/1 个。
+ 	 */
+@@ -323,19 +323,19 @@ struct bgp_midr {
+ 	struct list *rep_dir;	     /* list of struct midr_rep_entry (rep directory) */
+ 	midr_global_view_cb cl_callback;
+ 	/*
+-	 * B1（doc/change.md）：local_group_id 最近一次实际变化（含首次落定）
+-	 * 的本地时钟时间戳，唯一写手是 midr_originate_group_update()。CL 的
+-	 * PERIODIC_SYNC 退群判定拿它做热身闸门——群号刚变化不足
+-	 * MIDR_JOIN_PROBE_WAIT_SECS 秒时跳过评估，否则会在长期 EWMA 还没收
+-	 * 敛的链路上误判"好链路不够"，导致刚入群就抖动着又退群。
++	 * local_group_id 最近一次实际变化（含首次落定）的本地时钟时间戳，
++	 * 唯一写手是 midr_originate_group_update()。CL 的 PERIODIC_SYNC 退群
++	 * 判定拿它做热身闸门——群号刚变化不足 MIDR_JOIN_PROBE_WAIT_SECS 秒时
++	 * 跳过评估，否则会在长期 EWMA 还没收敛的链路上误判"好链路不够"，导致
++	 * 刚入群就抖动着又退群。
+ 	 */
+ 	time_t group_settled_at;
+ 
+ 	/*
+-	 * B1-Q2（doc/change.md）：`no midr session` 持久排除名单——list of
+-	 * `struct in_addr *`（locator，与 midr session 命令按同一地址操作）。
+-	 * 只影响"自动重连"（midr_ctrl_connect / midr_discovery_should_peer），
+-	 * 不影响运维用 `midr session` 手工显式重连（那条路径先移出名单）。
++	 * `no midr session` 持久排除名单——list of `struct in_addr *`
++	 * （locator，与 midr session 命令按同一地址操作）。只影响"自动重连"
++	 * （midr_ctrl_connect / midr_discovery_should_peer），不影响运维用
++	 * `midr session` 手工显式重连（那条路径先移出名单）。
+ 	 */
+ 	struct list *session_blacklist;
+ 
+@@ -356,7 +356,7 @@ struct bgp_midr {
+ 	struct event *t_pm_probe;	  /* periodic PM probe of connected nodes */
+ 	struct event *t_rep_probe_done;	  /* deferred REP_PROBE_DONE after EWMA warm-up */
+ 	struct event *t_member_probe_done; /* deferred MEMBER_PROBE_DONE after EWMA warm-up */
+-	struct event *t_anchor_probe_done; /* B2/疑2：deferred ANCHOR_PROBE_DONE，见 anchor_group_id */
++	struct event *t_anchor_probe_done; /* deferred ANCHOR_PROBE_DONE，见 anchor_group_id */
+ 	struct event *t_bootstrap_boot;	  /* §8.31 一次性种子自举定时器 */
+ 
+ 	/* === New-node join (bootstrap, UDP hierarchical discovery) === */
+@@ -375,10 +375,10 @@ struct bgp_midr {
+ 	uint32_t join_members;	      /* members we initiated sessions to */
+ 
+ 	/*
+-	 * B2/疑2（doc/change.md）：正在评估的两个次优群号（RECOMMEND 时从
+-	 * CL 回灌的 anchor_reps 记下），0 = 该槽位无候选。NDS 向这两个群的
+-	 * 代表发 MEMBER_LIST_REQ、限时探测后发 ANCHOR_PROBE_DONE，CL 据此
+-	 * 重新从 gv->nodes 里按群号筛候选（见 cl_handle_anchor_probe_done）。
++	 * 正在评估的两个次优群号（RECOMMEND 时从 CL 回灌的 anchor_reps 记
++	 * 下），0 = 该槽位无候选。NDS 向这两个群的代表发 MEMBER_LIST_REQ、
++	 * 限时探测后发 ANCHOR_PROBE_DONE，CL 据此重新从 gv->nodes 里按群号
++	 * 筛候选（见 cl_handle_anchor_probe_done）。
+ 	 */
+ 	uint32_t anchor_group_id[2];
+ 
+@@ -424,7 +424,7 @@ extern void midr_nds_on_node_withdraw(struct bgp *bgp,
+ extern void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,
+ 				  struct in_addr transport, uint32_t group_id);
+ 
+-/* B2/疑2：同上，但不标邻居——锚点候选是跨群评估节点，不是本群成员。 */
++/* 同上，但不标邻居——锚点候选是跨群评估节点，不是本群成员。 */
+ extern void midr_nds_learn_anchor_candidate(struct bgp *bgp,
+ 					    struct in_addr rid, as_t asn,
+ 					    struct in_addr transport,
+@@ -567,10 +567,10 @@ extern struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
+ extern bool midr_nds_detach_by_locator(struct bgp *bgp, struct in_addr addr);
+ 
+ /*
+- * B1-Q2（doc/change.md）：`no midr session` 持久排除名单存取。add/del 由 VTY
+- * 的 `no midr session` / `midr session` 调用；is_excluded 由
+- * midr_discovery_should_peer（本文件）与 midr_ctrl_connect（bgp_midr_ctrl.c）
+- * 调用，拦截自动重连（发现阶段建邻居、换组/退群重收敛的 connect_group）。
++ * `no midr session` 持久排除名单存取。add/del 由 VTY 的 `no midr session` /
++ * `midr session` 调用；is_excluded 由 midr_discovery_should_peer（本文件）
++ * 与 midr_ctrl_connect（bgp_midr_ctrl.c）调用，拦截自动重连（发现阶段建邻居、
++ * 换组/退群重收敛的 connect_group）。
+  */
+ extern bool midr_nds_is_session_excluded(struct bgp *bgp,
+ 					 struct in_addr locator);
+diff --git a/bgpd/bgp_midr_cl.c b/bgpd/bgp_midr_cl.c
+index d6eba775e5..d1534e6347 100644
+--- a/bgpd/bgp_midr_cl.c
++++ b/bgpd/bgp_midr_cl.c
+@@ -155,8 +155,8 @@ static uint32_t cl_max_group_id(const struct midr_global_view *gv)
+ /*
+  * 判断 cand（配其链路 cand_link）排名是否严格优于 best（配 best_link）：
+  *   长期 RTT 更低 → 丢包率更低 → 带宽分数更高 → group_id 更小（稳定排序）。
+- * best 为 NULL（尚无候选）时 cand 总是更优。抽成独立函数是因为 B2/疑2 的
+- * 前 3 名排序需要反复用它（不只是找单一最优）。
++ * best 为 NULL（尚无候选）时 cand 总是更优。抽成独立函数是因为前 3 名排序
++ * 需要反复用它（不只是找单一最优）。
+  */
+ static bool cl_rep_is_better(const struct midr_rep_entry *cand_r,
+ 			     const struct midr_link_entry *cand_link,
+@@ -176,10 +176,10 @@ static bool cl_rep_is_better(const struct midr_rep_entry *cand_r,
+ 
+ /*
+  * 从 mi->rep_dir（群代表目录）中，结合 gv->links 的长期探测指标，选出性能最优的
+- * 群代表，经 I-7 RECOMMEND 回灌；同时保留第 2、3 名（B2/疑2，doc/change.md：
+- * 群间锚点连接方案），随 RECOMMEND 一并回灌给 NDS 供其请求这两个次优群的成员
+- * 列表。REP_PROBE_DONE 本来就已对目录里每个代表探测过一轮，第 2/3 名不需要
+- * 任何额外探测代价，只是原先探完即弃。
++ * 群代表，经 I-7 RECOMMEND 回灌；同时保留第 2、3 名（用于群间锚点连接方案），
++ * 随 RECOMMEND 一并回灌给 NDS 供其请求这两个次优群的成员列表。REP_PROBE_DONE
++ * 本来就已对目录里每个代表探测过一轮，第 2/3 名不需要任何额外探测代价，只是
++ * 原先探完即弃。
+  *
+  * 候选筛选条件：链路状态 UP 且已有探测数据（rtt_us > 0）。
+  * 排序规则见 cl_rep_is_better()。
+@@ -242,7 +242,7 @@ static void cl_handle_rep_probe_done(struct bgp *bgp,
+ 		d.recommended_rep.prefixlen = IPV4_MAX_BITLEN;
+ 		d.recommended_rep.u.prefix4 = top_rep[0]->rep_transport;
+ 
+-		/* B2/疑2：第 2/3 名回灌给 NDS 做锚点候选，候选不足时有几个算几个。 */
++		/* 第 2/3 名回灌给 NDS 做锚点候选，候选不足时有几个算几个。 */
+ 		d.anchor_reps = list_new();
+ 		if (top_rep[1])
+ 			listnode_add(d.anchor_reps, top_rep[1]);
+@@ -274,9 +274,8 @@ static void cl_handle_rep_probe_done(struct bgp *bgp,
+  * 用于日志的最差 RTT 和最差 loss_rate（便于排查未达标原因）。
+  *
+  * 两处复用同一把尺子：MEMBER_PROBE_DONE 拿它评估候选群（target=join_group_id）
+- * 决定要不要 JOIN；PERIODIC_SYNC（B1，doc/change.md）拿它评估本节点当前所在
+- * 群（target=local_group_id）决定要不要 LEAVE——入群/留群用同一阈值，保持
+- * 对称。
++ * 决定要不要 JOIN；PERIODIC_SYNC 拿它评估本节点当前所在群
++ * （target=local_group_id）决定要不要 LEAVE——入群/留群用同一阈值，保持对称。
+  */
+ static size_t cl_count_good_member_links(const struct bgp *bgp,
+ 					 const struct midr_global_view *gv,
+@@ -372,7 +371,7 @@ static void cl_handle_member_probe_done(struct bgp *bgp,
+ }
+ 
+ /* ===========================================================================
+- * ANCHOR_PROBE_DONE 处理（B2/疑2，doc/change.md：群间锚点连接）
++ * ANCHOR_PROBE_DONE 处理（群间锚点连接）
+  * =========================================================================*/
+ 
+ /*
+@@ -442,8 +441,8 @@ static void cl_select_anchor_candidates(const struct midr_global_view *gv,
+  * 评估 mi->anchor_group_id[0]/[1]（NDS 在 RECOMMEND 阶段从次优代表拿到、限时
+  * 探测后回调的两个次优群号，0 = 该槽位无候选）：分别选出连接最好的至多 2 个
+  * 节点，合并进 evidence，输出 ANCHOR 决策。NDS 收到后对 evidence 里每条直接
+- * midr_ctrl_connect()，形成群间锚点连接（doc/change.md 疑2 采纳方案）。
+- * 不改变本节点的 group_id，new/old_group_id 均取 local_group_id 仅作记录。
++ * midr_ctrl_connect()，形成群间锚点连接。不改变本节点的 group_id，
++ * new/old_group_id 均取 local_group_id 仅作记录。
+  */
+ static void cl_handle_anchor_probe_done(struct bgp *bgp,
+ 					const struct midr_global_view *gv)
+@@ -474,7 +473,7 @@ static void cl_handle_anchor_probe_done(struct bgp *bgp,
+ }
+ 
+ /* ===========================================================================
+- * PERIODIC_SYNC 处理（B1，doc/change.md：稳态退群判定）
++ * PERIODIC_SYNC 处理（稳态退群判定）
+  * =========================================================================*/
+ 
+ /*
+@@ -483,9 +482,9 @@ static void cl_handle_anchor_probe_done(struct bgp *bgp,
+  * "入群"用同一把尺子，够格才留、不够格就走。
+  *
+  * 两个前置守卫：
+- *   - 本节点是群代表时不评估：代表退群目前没有"先卸任再走"的编排（A1 的
+- *     REP_ELECT/REP_RESIGN 判定算法还没做），贸然退群会让整群瞬间失去代表、
+- *     答不了 MEMBER_LIST，留给后续把 A1 接上后再一并处理。
++ *   - 本节点是群代表时不评估：代表退群目前没有"先卸任再走"的编排
++ *     （REP_ELECT/REP_RESIGN 判定算法还没做），贸然退群会让整群瞬间失去
++ *     代表、答不了 MEMBER_LIST，留给后续把角色判定接上后再一并处理。
+  *   - 群号刚变化不足 MIDR_JOIN_PROBE_WAIT_SECS 秒不评估：给 PM 长期 EWMA 留
+  *     够收敛时间，否则刚 JOIN/CREATE 完成时群内链路数据还不够，会被误判成
+  *     "好链路不够"立即又 LEAVE，形成抖动。
+@@ -504,7 +503,7 @@ static void cl_handle_periodic_sync(struct bgp *bgp,
+ 		return;
+ 	}
+ 	if (mi->local_capabilities & MIDR_CAP_GROUP_REP) {
+-		MIDR_LOG("MIDR CL: PERIODIC_SYNC — 本节点是群代表，跳过退群判定（待 A1 接上）");
++		MIDR_LOG("MIDR CL: PERIODIC_SYNC — 本节点是群代表，跳过退群判定");
+ 		return;
+ 	}
+ 	if (monotime(NULL) - mi->group_settled_at < MIDR_JOIN_PROBE_WAIT_SECS) {
+@@ -582,10 +581,10 @@ static void midr_cl_on_global_view(struct bgp *bgp,
+ 
+ 	case MIDR_TRIGGER_ANCHOR_PROBE_DONE:
+ 		/*
+-		 * B2/疑2：评估的是次优群，跟正在加入的候选群是两码事，不受
+-		 * join_phase 状态机约束（不像 REP/MEMBER_PROBE_DONE 那样要求
+-		 * 处在对应加入阶段）。仅当 NDS 确实起了一轮锚点探测（至少一个
+-		 * 槽位非 0）时才处理。
++		 * 评估的是次优群，跟正在加入的候选群是两码事，不受 join_phase
++		 * 状态机约束（不像 REP/MEMBER_PROBE_DONE 那样要求处在对应加入
++		 * 阶段）。仅当 NDS 确实起了一轮锚点探测（至少一个槽位非 0）时
++		 * 才处理。
+ 		 */
+ 		if (mi->anchor_group_id[0] == 0 && mi->anchor_group_id[1] == 0) {
+ 			MIDR_LOG("MIDR CL: ANCHOR_PROBE_DONE 但无锚点候选群，忽略");
+@@ -604,10 +603,10 @@ static void midr_cl_on_global_view(struct bgp *bgp,
+ 
+ 	case MIDR_TRIGGER_PERIODIC_SYNC:
+ 		/*
+-		 * 周期同步（每 MIDR_PERIODIC_SYNC_INTERVAL 秒）：B1（doc/
+-		 * change.md）稳态退群判定，见 cl_handle_periodic_sync()。
+-		 * 换群（选到更优群后主动切换）仍是待办，退群判好之后 NDS 会
+-		 * 自动重新走一遍加入流程，效果上覆盖了"退群+另择新群"的场景。
++		 * 周期同步（每 MIDR_PERIODIC_SYNC_INTERVAL 秒）：稳态退群判定，
++		 * 见 cl_handle_periodic_sync()。换群（选到更优群后主动切换）
++		 * 仍是待办，退群判好之后 NDS 会自动重新走一遍加入流程，效果上
++		 * 覆盖了"退群+另择新群"的场景。
+ 		 */
+ 		cl_handle_periodic_sync(bgp, gv);
+ 		break;
+diff --git a/bgpd/bgp_midr_ctrl.c b/bgpd/bgp_midr_ctrl.c
+index eb803da0c9..1cebee5bca 100644
+--- a/bgpd/bgp_midr_ctrl.c
++++ b/bgpd/bgp_midr_ctrl.c
+@@ -56,11 +56,11 @@ static void midr_ctrl_member_probe_done_cb(struct event *t)
+ 	midr_nds_notify_cl(bgp, MIDR_TRIGGER_MEMBER_PROBE_DONE);
+ }
+ 
+-/* B2/疑2（doc/change.md）：两个次优群限时探测完成，交 CL 选锚点。 */
++/* 两个次优群限时探测完成，交 CL 选锚点。 */
+ static void midr_ctrl_anchor_probe_done_cb(struct event *t)
+ {
+ 	struct bgp *bgp = EVENT_ARG(t);
+-	MIDR_FLOW_LOG("MIDR B2/疑2：ANCHOR_PROBE_DONE 定时器触发，通知 CL");
++	MIDR_FLOW_LOG("MIDR 锚点：ANCHOR_PROBE_DONE 定时器触发，通知 CL");
+ 	midr_nds_notify_cl(bgp, MIDR_TRIGGER_ANCHOR_PROBE_DONE);
+ }
+ static void midr_ctrl_retx_timer(struct event *t);
+@@ -233,10 +233,10 @@ void midr_ctrl_send_announce(struct bgp *bgp, struct in_addr dst)
+ 
+ /*
+  * Drop the pending retransmit for (dst,type) — response arrived from that
+- * specific destination.  Scoped by dst (not just type) since B2/疑2 can have
+- * several MEMBER_LIST_REQ in flight to different reps at once; filtering by
+- * type alone would drop other still-outstanding destinations' retransmit
+- * tracking the moment any one of them responds.
++ * specific destination.  Scoped by dst (not just type) since several
++ * MEMBER_LIST_REQ can be in flight to different reps at once (join candidate
++ * plus runner-up groups); filtering by type alone would drop other still-
++ * outstanding destinations' retransmit tracking the moment any one responds.
+  */
+ static void midr_ctrl_drop_pending(struct bgp_midr *mi, struct in_addr dst,
+ 				   uint8_t type)
+@@ -576,8 +576,8 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
+  * probe each (I-1).  Connecting is deferred to the JOIN decision (see ⑥):
+  * only after CL judges the group worth joining does NDS connect_group.
+  *
+- * B2/疑2（doc/change.md）：RECOMMEND 阶段现在最多并发发出 3 个 MEMBER_LIST_REQ
+- * ——主候选群（mi->join_group_id）+ 至多 2 个次优群（mi->anchor_group_id[]）。
++ * RECOMMEND 阶段现在最多并发发出 3 个 MEMBER_LIST_REQ——主候选群
++ * （mi->join_group_id）+ 至多 2 个次优群（mi->anchor_group_id[]）。
+  * 三路响应都会落到这同一个函数，靠响应里自带的 group_id（items[0]，代表本身
+  * 那条）区分是哪一路：命中 join_group_id 走原有入群评估路径；命中
+  * anchor_group_id[] 走新的锚点候选路径（不置 is_adjacent，避免污染本群邻接
+@@ -650,7 +650,7 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
+ 			midr_nds_learn_anchor_candidate(
+ 				bgp, items[i].rid, ntohl(items[i].asn),
+ 				items[i].transport, item_gid);
+-			MIDR_FLOW_LOG("MIDR B2/疑2：I-1 探测锚点候选 %pI4（次优群 %u）",
++			MIDR_FLOW_LOG("MIDR 锚点：I-1 探测锚点候选 %pI4（次优群 %u）",
+ 				      &items[i].rid, item_gid);
+ 		}
+ 
+@@ -678,12 +678,12 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
+ 				&mi->t_member_probe_done);
+ 	} else {
+ 		/*
+-		 * B2/疑2：两个次优群各自异步到达，共用一个定时器——每到一路就
+-		 * 重新起 MIDR_JOIN_PROBE_WAIT_SECS 秒倒计时（与 REP/MEMBER 热身
+-		 * 同款手法），保证较晚到的那一路也能拿到足够的探测热身时间；只
+-		 * 有一路候选时同样适用（第一路到达即开始倒计时）。
++		 * 两个次优群各自异步到达，共用一个定时器——每到一路就重新起
++		 * MIDR_JOIN_PROBE_WAIT_SECS 秒倒计时（与 REP/MEMBER 热身同款
++		 * 手法），保证较晚到的那一路也能拿到足够的探测热身时间；只有
++		 * 一路候选时同样适用（第一路到达即开始倒计时）。
+ 		 */
+-		MIDR_FLOW_LOG("MIDR B2/疑2：收到次优群 %u 成员列表，ANCHOR_PROBE_DONE 将在 %d 秒后触发（等待 EWMA 热身）",
++		MIDR_FLOW_LOG("MIDR 锚点：收到次优群 %u 成员列表，ANCHOR_PROBE_DONE 将在 %d 秒后触发（等待 EWMA 热身）",
+ 			      resp_group, MIDR_JOIN_PROBE_WAIT_SECS);
+ 		event_cancel(&mi->t_anchor_probe_done);
+ 		event_add_timer(bm->master, midr_ctrl_anchor_probe_done_cb,
+@@ -766,7 +766,7 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
+ 
+ /*
+  * 传输层收到一个完整响应帧后回调。req_type = 本端当初发出的请求类型 (响应类型
+- * 配对校验, 防串台); src = 响应来源 (B2/疑2 并发多路 MEMBER_LIST_REQ 时, 供
++ * 配对校验, 防串台); src = 响应来源 (并发多路 MEMBER_LIST_REQ 时, 供
+  * drop_pending 精确清对应 (dst,type) 条目, 见 bgp_midr_ctrl.h 声明处注释);
+  * 转现有 recv_rep_list / recv_member_list 灌视图 + 推进 join。
+  */
+@@ -1066,9 +1066,8 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
+ 	midr_node_get_locator(entry, &locator);
+ 
+ 	/*
+-	 * B1-Q2（doc/change.md）：运维 `no midr session` 持久排除的地址，任何
+-	 * 自动路径（发现建邻居、connect_group 换组/退群重收敛）都不得在这里
+-	 * 悄悄把会话建回来——这正是 change.md 里"两头不靠"问题的根：
++	 * 运维 `no midr session` 持久排除的地址，任何自动路径（发现建邻居、
++	 * connect_group 换组/退群重收敛）都不得在这里悄悄把会话建回来：
+ 	 * connect_group 直接按群号遍历成员调用本函数，完全不经
+ 	 * midr_discovery_should_peer 那道闸门。此处补上是唯一能覆盖所有调用
+ 	 * 路径的地方。`midr session`（手工escape hatch）不走本函数，不受影响。
+diff --git a/bgpd/bgp_midr_ctrl.h b/bgpd/bgp_midr_ctrl.h
+index 81b85a2993..80aacd5934 100644
+--- a/bgpd/bgp_midr_ctrl.h
++++ b/bgpd/bgp_midr_ctrl.h
+@@ -218,7 +218,7 @@ extern struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp,
+ 
+ /*
+  * 传输层收到一个完整响应帧后回调。req_type = 本端当初发出的请求类型，供响应
+- * 类型配对校验；src = 响应来源（即当初请求的目的地），供 B2/疑2 并发多个
++ * 类型配对校验；src = 响应来源（即当初请求的目的地），供并发多个
+  * MEMBER_LIST_REQ（主候选群 + 至多 2 个次优群）时精确清对应的重传 pending
+  * 条目（按 (dst,type) 而非只按 type，否则某个目标的响应会误清掉另一个尚未
+  * 响应的目标的重传追踪）；内部转现有 recv_rep_list / recv_member_list 灌全
+diff --git a/bgpd/bgp_midr_vty.c b/bgpd/bgp_midr_vty.c
+index 3495d9b628..e024975f88 100644
+--- a/bgpd/bgp_midr_vty.c
++++ b/bgpd/bgp_midr_vty.c
+@@ -121,10 +121,10 @@ DEFUN(midr_session,
+ 	}
+ 
+ 	/*
+-	 * B1-Q2（doc/change.md）：手工敲这条命令是运维显式意图，必须能覆盖此
+-	 * 前的 `no midr session` 排除——否则下一次自动重收敛（connect_group）
+-	 * 又会被排除名单挡住，运维刚建好的会话反而在下一次换组/退群时消失，
+-	 * 从"手工建连"退化成"手工建一次性连接"。
++	 * 手工敲这条命令是运维显式意图，必须能覆盖此前的 `no midr session`
++	 * 排除——否则下一次自动重收敛（connect_group）又会被排除名单挡住，
++	 * 运维刚建好的会话反而在下一次换组/退群时消失，从"手工建连"退化成
++	 * "手工建一次性连接"。
+ 	 */
+ 	midr_nds_session_exclude_del(bgp, su.sin.sin_addr);
+ 
+@@ -228,10 +228,9 @@ DEFUN(no_midr_session,
+ 		peer_delete(peer);
+ 
+ 	/*
+-	 * B1-Q2（doc/change.md），选项(b)：持久排除而非临时拔线——运维显式敲
+-	 * 这条命令表达"不想再跟这个节点做邻居"，不该被下一次自动重收敛
+-	 * （换组/退群时的 connect_group）悄悄连回来。写名单在 detach 之后，
+-	 * 不影响本次清账本身。
++	 * 持久排除而非临时拔线——运维显式敲这条命令表达"不想再跟这个节点做
++	 * 邻居"，不该被下一次自动重收敛（换组/退群时的 connect_group）悄悄
++	 * 连回来。写名单在 detach 之后，不影响本次清账本身。
+ 	 */
+ 	midr_nds_session_exclude_add(bgp, su.sin.sin_addr);
+ 

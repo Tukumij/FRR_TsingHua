@@ -1,0 +1,243 @@
+commit c7b77315b567c326ce78a5446c2261687dc66753
+Author: zhc <zhang-hc22@mails.tsinghua.edu.cn>
+Date:   Fri Jul 24 03:41:49 2026 +0000
+
+    bgpd: make `no midr session` a persistent exclusion
+
+diff --git a/bgpd/bgp_midr.c b/bgpd/bgp_midr.c
+index 7c048c67c9..997af60487 100644
+--- a/bgpd/bgp_midr.c
++++ b/bgpd/bgp_midr.c
+@@ -43,6 +43,7 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_NODE_ENTRY, "MIDR node entry");
+ DEFINE_MTYPE_STATIC(BGPD, MIDR_LINK_ENTRY, "MIDR link entry");
+ DEFINE_MTYPE_STATIC(BGPD, MIDR_REP_ENTRY, "MIDR rep directory entry");
+ DEFINE_MTYPE_STATIC(BGPD, MIDR_BOOTSTRAP_ENTRY, "MIDR bootstrap candidate");
++DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_EXCLUDE, "MIDR excluded session");
+ 
+ /* ===========================================================================
+  * Hash helpers (node table is keyed by node_id prefix)
+@@ -184,6 +185,65 @@ static bool midr_global_view_del_link(struct midr_global_view *gv,
+ 	return false;
+ }
+ 
++/* ===========================================================================
++ * B1-Q2（doc/change.md）：`no midr session` 持久排除名单
++ * =========================================================================*/
++
++bool midr_nds_is_session_excluded(struct bgp *bgp, struct in_addr locator)
++{
++	struct bgp_midr *mi;
++	struct listnode *node;
++	struct in_addr *a;
++
++	if (!bgp || !bgp->midr_info || !bgp->midr_info->session_blacklist)
++		return false;
++	mi = bgp->midr_info;
++
++	for (ALL_LIST_ELEMENTS_RO(mi->session_blacklist, node, a))
++		if (a->s_addr == locator.s_addr)
++			return true;
++	return false;
++}
++
++void midr_nds_session_exclude_add(struct bgp *bgp, struct in_addr locator)
++{
++	struct bgp_midr *mi;
++	struct in_addr *a;
++
++	if (!bgp || !bgp->midr_info || !bgp->midr_info->session_blacklist)
++		return;
++	mi = bgp->midr_info;
++
++	if (midr_nds_is_session_excluded(bgp, locator))
++		return; /* 已在名单，幂等 */
++
++	a = XMALLOC(MTYPE_MIDR_SESSION_EXCLUDE, sizeof(*a));
++	*a = locator;
++	listnode_add(mi->session_blacklist, a);
++	MIDR_FLOW_LOG("MIDR B1-Q2：%pI4 加入会话排除名单（持久排除，不再自动重连）",
++		      &locator);
++}
++
++void midr_nds_session_exclude_del(struct bgp *bgp, struct in_addr locator)
++{
++	struct bgp_midr *mi;
++	struct listnode *node;
++	struct in_addr *a;
++
++	if (!bgp || !bgp->midr_info || !bgp->midr_info->session_blacklist)
++		return;
++	mi = bgp->midr_info;
++
++	for (ALL_LIST_ELEMENTS_RO(mi->session_blacklist, node, a))
++		if (a->s_addr == locator.s_addr) {
++			listnode_delete(mi->session_blacklist, a);
++			XFREE(MTYPE_MIDR_SESSION_EXCLUDE, a);
++			MIDR_FLOW_LOG("MIDR B1-Q2：%pI4 移出会话排除名单（运维手工 midr session 显式覆盖）",
++				      &locator);
++			return;
++		}
++}
++
+ /* ===========================================================================
+  * NDS node table
+  * =========================================================================*/
+@@ -213,8 +273,20 @@ static bool midr_discovery_should_peer(struct bgp *bgp,
+ 				       const struct midr_node_entry *entry)
+ {
+ 	struct bgp_midr *mi = bgp->midr_info;
++	struct prefix locator;
++
++	if (entry->group_id == 0 || entry->group_id != mi->local_group_id)
++		return false;
+ 
+-	return entry->group_id != 0 && entry->group_id == mi->local_group_id;
++	/* B1-Q2（doc/change.md）：运维 `no midr session` 持久排除的节点，哪怕
++	 * 仍同群，也不再自动纳入邻居——否则下一次发现/重收敛会把它悄悄连
++	 * 回来，运维命令形同虚设。 */
++	midr_node_get_locator(entry, &locator);
++	if (locator.family == AF_INET &&
++	    midr_nds_is_session_excluded(bgp, locator.u.prefix4))
++		return false;
++
++	return true;
+ }
+ 
+ /*
+@@ -1993,6 +2065,7 @@ void bgp_midr_init(struct bgp *bgp)
+ 	mi->local_capabilities = 0;
+ 	mi->rep_dir = list_new();
+ 	mi->bootstrap_list = list_new(); /* §8.32 候选引导节点清单 */
++	mi->session_blacklist = list_new(); /* B1-Q2 会话排除名单 */
+ 	mi->perf_seqno = 0;
+ 	mi->cap_seqno = 0;
+ 
+@@ -2065,6 +2138,14 @@ void bgp_midr_finish(struct bgp *bgp)
+ 		list_delete(&mi->bootstrap_list);
+ 		mi->bootstrap_cur = NULL;
+ 	}
++	if (mi->session_blacklist) { /* B1-Q2 排除名单 */
++		struct listnode *node, *nnode;
++		struct in_addr *a;
++
++		for (ALL_LIST_ELEMENTS(mi->session_blacklist, node, nnode, a))
++			XFREE(MTYPE_MIDR_SESSION_EXCLUDE, a);
++		list_delete(&mi->session_blacklist);
++	}
+ 
+ 	XFREE(MTYPE_BGP_MIDR, mi);
+ 	bgp->midr_info = NULL;
+diff --git a/bgpd/bgp_midr.h b/bgpd/bgp_midr.h
+index 0e171d2487..693211d122 100644
+--- a/bgpd/bgp_midr.h
++++ b/bgpd/bgp_midr.h
+@@ -311,6 +311,14 @@ struct bgp_midr {
+ 	 */
+ 	time_t group_settled_at;
+ 
++	/*
++	 * B1-Q2（doc/change.md）：`no midr session` 持久排除名单——list of
++	 * `struct in_addr *`（locator，与 midr session 命令按同一地址操作）。
++	 * 只影响"自动重连"（midr_ctrl_connect / midr_discovery_should_peer），
++	 * 不影响运维用 `midr session` 手工显式重连（那条路径先移出名单）。
++	 */
++	struct list *session_blacklist;
++
+ 	/* === Local transport address (TLV 1188) + graceful shutdown === */
+ 	struct in_addr local_transport_addr; /* our reachable locator */
+ 	bool transport_addr_set;	     /* operator configured one */
+@@ -522,6 +530,19 @@ extern struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
+ /* ⑦ `no midr neighbor` 清账：按地址反查节点表条目并 detach 全套（停探+删 link+
+  * 清 is_adjacent+拆会话）。查到返回 true，查不到 false（调用方退化为只拆会话）。 */
+ extern bool midr_nds_detach_by_locator(struct bgp *bgp, struct in_addr addr);
++
++/*
++ * B1-Q2（doc/change.md）：`no midr session` 持久排除名单存取。add/del 由 VTY
++ * 的 `no midr session` / `midr session` 调用；is_excluded 由
++ * midr_discovery_should_peer（本文件）与 midr_ctrl_connect（bgp_midr_ctrl.c）
++ * 调用，拦截自动重连（发现阶段建邻居、换组/退群重收敛的 connect_group）。
++ */
++extern bool midr_nds_is_session_excluded(struct bgp *bgp,
++					 struct in_addr locator);
++extern void midr_nds_session_exclude_add(struct bgp *bgp,
++					 struct in_addr locator);
++extern void midr_nds_session_exclude_del(struct bgp *bgp,
++					 struct in_addr locator);
+ extern bool midr_rep_dir_del(struct bgp *bgp, uint32_t group_id,
+ 			     struct in_addr rep_transport);
+ extern void midr_rep_dir_clear(struct bgp *bgp);
+diff --git a/bgpd/bgp_midr_ctrl.c b/bgpd/bgp_midr_ctrl.c
+index 6786f17bc9..872196bd63 100644
+--- a/bgpd/bgp_midr_ctrl.c
++++ b/bgpd/bgp_midr_ctrl.c
+@@ -987,6 +987,22 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
+ 	/* Peer with the node's real reachable address (TLV 1188), not its
+ 	 * router-id; router-id is only an identity and may be unroutable. */
+ 	midr_node_get_locator(entry, &locator);
++
++	/*
++	 * B1-Q2（doc/change.md）：运维 `no midr session` 持久排除的地址，任何
++	 * 自动路径（发现建邻居、connect_group 换组/退群重收敛）都不得在这里
++	 * 悄悄把会话建回来——这正是 change.md 里"两头不靠"问题的根：
++	 * connect_group 直接按群号遍历成员调用本函数，完全不经
++	 * midr_discovery_should_peer 那道闸门。此处补上是唯一能覆盖所有调用
++	 * 路径的地方。`midr session`（手工escape hatch）不走本函数，不受影响。
++	 */
++	if (locator.family == AF_INET &&
++	    midr_nds_is_session_excluded(bgp, locator.u.prefix4)) {
++		MIDR_LOG("midr_ctrl: %pFX 在会话排除名单中，跳过自动建连",
++			 &entry->node_id);
++		return;
++	}
++
+ 	prefix2sockunion(&locator, &su);
+ 
+ 	/*
+diff --git a/bgpd/bgp_midr_vty.c b/bgpd/bgp_midr_vty.c
+index 8549803536..3495d9b628 100644
+--- a/bgpd/bgp_midr_vty.c
++++ b/bgpd/bgp_midr_vty.c
+@@ -120,6 +120,14 @@ DEFUN(midr_session,
+ 		return CMD_WARNING_CONFIG_FAILED;
+ 	}
+ 
++	/*
++	 * B1-Q2（doc/change.md）：手工敲这条命令是运维显式意图，必须能覆盖此
++	 * 前的 `no midr session` 排除——否则下一次自动重收敛（connect_group）
++	 * 又会被排除名单挡住，运维刚建好的会话反而在下一次换组/退群时消失，
++	 * 从"手工建连"退化成"手工建一次性连接"。
++	 */
++	midr_nds_session_exclude_del(bgp, su.sin.sin_addr);
++
+ 	/*
+ 	 * S3 撞车守卫：必须拦在 peer_remote_as 之前——它对已存在 peer 会直接复用，
+ 	 * ASN 不同还静默改 AS（bgpd.c peer_as_change），随后整形把活的 underlay
+@@ -219,7 +227,17 @@ DEFUN(no_midr_session,
+ 	if (!midr_nds_detach_by_locator(bgp, su.sin.sin_addr))
+ 		peer_delete(peer);
+ 
+-	vty_out(vty, "MIDR session %s removed\n", argv[3]->arg);
++	/*
++	 * B1-Q2（doc/change.md），选项(b)：持久排除而非临时拔线——运维显式敲
++	 * 这条命令表达"不想再跟这个节点做邻居"，不该被下一次自动重收敛
++	 * （换组/退群时的 connect_group）悄悄连回来。写名单在 detach 之后，
++	 * 不影响本次清账本身。
++	 */
++	midr_nds_session_exclude_add(bgp, su.sin.sin_addr);
++
++	vty_out(vty,
++		"MIDR session %s removed and persistently excluded (use `midr session %s remote-as <ASN>` to reconnect)\n",
++		argv[3]->arg, argv[3]->arg);
+ 	return CMD_SUCCESS;
+ }
+ 
+@@ -1004,7 +1022,8 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
+ 		"        旧名 midr neighbor 过渡期仍可用(不再出现在补全里)\n");
+ 	vty_out(vty, "    %sno midr session <IP>%s\n", C_CMD, C_RST);
+ 	vty_out(vty,
+-		"        拆一条 MIDR 会话并清账(带守卫:运维会话拒删;旧名 no midr neighbor 同上)\n");
++		"        拆一条 MIDR 会话并清账，且持久排除该地址(不会被下次自动重收敛连回来；"
++		"带守卫:运维会话拒删；重敲 midr session <IP> remote-as <ASN> 可解除排除；旧名 no midr neighbor 同上)\n");
+ 	vty_out(vty, "    %smidr role bootstrap%s\n", C_CMD, C_RST);
+ 	vty_out(vty, "        将本节点设为 bootstrap(引导)节点\n");
+ 	vty_out(vty, "    %sno midr role bootstrap%s\n", C_CMD, C_RST);

@@ -1,0 +1,216 @@
+commit 9a9b1afacf6c831592010eefb9ddaac39f5724bf
+Author: zhc <zhang-hc22@mails.tsinghua.edu.cn>
+Date:   Fri Jul 24 03:34:50 2026 +0000
+
+    bgpd: implement CL periodic LEAVE judgement and NDS auto-rejoin
+
+diff --git a/bgpd/bgp_midr.c b/bgpd/bgp_midr.c
+index 06f2b4210a..7c048c67c9 100644
+--- a/bgpd/bgp_midr.c
++++ b/bgpd/bgp_midr.c
+@@ -1114,6 +1114,8 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
+ 		return;
+ 
+ 	bgp->midr_info->local_group_id = new_group_id;
++	/* B1：唯一写手，见 struct bgp_midr.group_settled_at 处注释。 */
++	bgp->midr_info->group_settled_at = monotime(NULL);
+ 
+ 	/* Re-originate the local Node NLRI carrying the new TLV 1185 */
+ 	midr_propagate_self(bgp, MIDR_ORIGIN_GROUP_UPDATE);
+@@ -1123,6 +1125,9 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
+ 			   new_group_id);
+ }
+ 
++/* B1：LEAVE 分支重开加入轮，定义在本文件后段的 §8.32 bootstrap 韧性一节。 */
++static void midr_bootstrap_start_attempt(struct bgp *bgp); /* forward */
++
+ void midr_nds_on_cluster_decision(struct bgp *bgp,
+ 				  const struct midr_cluster_decision *decision)
+ {
+@@ -1188,8 +1193,55 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
+ 			      decision->new_group_id, mi->join_members);
+ 		break;
+ 	case MIDR_DECISION_LEAVE:
+-		/* 待办 2：撤销 group-id 通告 + 经 I-2 停止相关探测（未实现）。 */
+-		MIDR_LOG("MIDR I-7：LEAVE 群 %u（stub）", decision->old_group_id);
++		/*
++		 * doc/change.md B1-Q1，选项(a)：退群后清群号、自动重新走一遍
++		 * 加入流程——而不是停在"群号=0"等外部决策（(b)），也不是整体
++		 * 下线（那是 midr shutdown 的语义，(c)）。守卫：只在真正稳态
++		 * （join_phase==IDLE）时处理，避免跟其它在途加入/建群冲突；
++		 * 本节点已无群号时视为过期通知，忽略。
++		 */
++		if (mi->join_phase != MIDR_JOIN_IDLE) {
++			MIDR_LOG("MIDR I-7：LEAVE 但不在稳态（join_phase=%d），忽略",
++				 mi->join_phase);
++			break;
++		}
++		if (mi->local_group_id == 0) {
++			MIDR_LOG("MIDR I-7：LEAVE 但本节点当前无群，忽略");
++			break;
++		}
++		{
++			uint32_t left_gid = mi->local_group_id;
++
++			/* 清群号、拆本群邻接、停非本群代表探测、重通告（群号 0）。 */
++			midr_group_reconverge(bgp, 0);
++
++			/*
++			 * 自动重开一轮加入，复用 §8.32 候选引导清单——与
++			 * midr_bootstrap_self_boot_cb 相同的"开新一轮"手法：置
++			 * 意图、清 failed 标记、游标指表头、发第一跳。无候选
++			 * 可用时保持无群状态，等运维补 `midr bootstrap` 候选，
++			 * 或以后有别的触发路径。
++			 */
++			if (mi->bootstrap_list &&
++			    !list_isempty(mi->bootstrap_list)) {
++				struct listnode *bn;
++				struct midr_bootstrap_entry *b;
++
++				mi->join_intent = true;
++				for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list,
++							  bn, b))
++					b->failed = false;
++				mi->bootstrap_cur =
++					listhead(mi->bootstrap_list);
++				MIDR_FLOW_LOG("MIDR I-7：LEAVE 群 %u，自动重新加入（%u 个引导候选）",
++					      left_gid,
++					      listcount(mi->bootstrap_list));
++				midr_bootstrap_start_attempt(bgp);
++			} else {
++				MIDR_FLOW_LOG("MIDR I-7：LEAVE 群 %u，无引导候选可用，节点保持无群状态",
++					      left_gid);
++			}
++		}
+ 		break;
+ 	case MIDR_DECISION_SPLIT:
+ 		midr_originate_group_update(bgp, decision->new_group_id,
+diff --git a/bgpd/bgp_midr.h b/bgpd/bgp_midr.h
+index 47e39eab8d..0e171d2487 100644
+--- a/bgpd/bgp_midr.h
++++ b/bgpd/bgp_midr.h
+@@ -302,6 +302,14 @@ struct bgp_midr {
+ 	uint32_t local_capabilities; /* local capability bitmap (TLV 1187) */
+ 	struct list *rep_dir;	     /* list of struct midr_rep_entry (rep directory) */
+ 	midr_global_view_cb cl_callback;
++	/*
++	 * B1（doc/change.md）：local_group_id 最近一次实际变化（含首次落定）
++	 * 的本地时钟时间戳，唯一写手是 midr_originate_group_update()。CL 的
++	 * PERIODIC_SYNC 退群判定拿它做热身闸门——群号刚变化不足
++	 * MIDR_JOIN_PROBE_WAIT_SECS 秒时跳过评估，否则会在长期 EWMA 还没收
++	 * 敛的链路上误判"好链路不够"，导致刚入群就抖动着又退群。
++	 */
++	time_t group_settled_at;
+ 
+ 	/* === Local transport address (TLV 1188) + graceful shutdown === */
+ 	struct in_addr local_transport_addr; /* our reachable locator */
+diff --git a/bgpd/bgp_midr_cl.c b/bgpd/bgp_midr_cl.c
+index 1df400adde..b0b2b68ff5 100644
+--- a/bgpd/bgp_midr_cl.c
++++ b/bgpd/bgp_midr_cl.c
+@@ -26,6 +26,7 @@
+ #include "log.h"
+ #include "prefix.h"
+ #include "linklist.h"
++#include "monotime.h"
+ 
+ #include "bgpd/bgpd.h"
+ #include "bgpd/bgp_midr.h"
+@@ -228,8 +229,13 @@ static void cl_handle_rep_probe_done(struct bgp *bgp,
+  * =========================================================================*/
+ 
+ /*
+- * 统计目标群（mi->join_group_id）内满足入群条件的 is_adjacent 邻居数量，
+- * 并收集用于日志的最差 RTT 和最差 loss_rate（便于排查未达标原因）。
++ * 统计 target_group_id 群内满足入群阈值条件的 is_adjacent 邻居数量，并收集
++ * 用于日志的最差 RTT 和最差 loss_rate（便于排查未达标原因）。
++ *
++ * 两处复用同一把尺子：MEMBER_PROBE_DONE 拿它评估候选群（target=join_group_id）
++ * 决定要不要 JOIN；PERIODIC_SYNC（B1，doc/change.md）拿它评估本节点当前所在
++ * 群（target=local_group_id）决定要不要 LEAVE——入群/留群用同一阈值，保持
++ * 对称。
+  */
+ static size_t cl_count_good_member_links(const struct bgp *bgp,
+ 					 const struct midr_global_view *gv,
+@@ -324,6 +330,64 @@ static void cl_handle_member_probe_done(struct bgp *bgp,
+ 	midr_nds_on_cluster_decision(bgp, &d);
+ }
+ 
++/* ===========================================================================
++ * PERIODIC_SYNC 处理（B1，doc/change.md：稳态退群判定）
++ * =========================================================================*/
++
++/*
++ * 稳态退群判定：复用 cl_count_good_member_links() 对本节点当前所在群
++ * （而非候选群）计好链路数，跌破 MIDR_CL_MIN_GOOD_LINKS 时输出 LEAVE——与
++ * "入群"用同一把尺子，够格才留、不够格就走。
++ *
++ * 两个前置守卫：
++ *   - 本节点是群代表时不评估：代表退群目前没有"先卸任再走"的编排（A1 的
++ *     REP_ELECT/REP_RESIGN 判定算法还没做），贸然退群会让整群瞬间失去代表、
++ *     答不了 MEMBER_LIST，留给后续把 A1 接上后再一并处理。
++ *   - 群号刚变化不足 MIDR_JOIN_PROBE_WAIT_SECS 秒不评估：给 PM 长期 EWMA 留
++ *     够收敛时间，否则刚 JOIN/CREATE 完成时群内链路数据还不够，会被误判成
++ *     "好链路不够"立即又 LEAVE，形成抖动。
++ */
++static void cl_handle_periodic_sync(struct bgp *bgp,
++				    const struct midr_global_view *gv)
++{
++	struct bgp_midr *mi = bgp->midr_info;
++	uint32_t worst_rtt = 0;
++	double worst_loss = 0.0;
++	size_t good_links;
++	struct midr_cluster_decision d = {};
++
++	if (mi->local_group_id == 0) {
++		MIDR_LOG("MIDR CL: PERIODIC_SYNC — 本节点当前无群，跳过退群判定");
++		return;
++	}
++	if (mi->local_capabilities & MIDR_CAP_GROUP_REP) {
++		MIDR_LOG("MIDR CL: PERIODIC_SYNC — 本节点是群代表，跳过退群判定（待 A1 接上）");
++		return;
++	}
++	if (monotime(NULL) - mi->group_settled_at < MIDR_JOIN_PROBE_WAIT_SECS) {
++		MIDR_LOG("MIDR CL: PERIODIC_SYNC — 群号刚变化不足 %d 秒，跳过退群判定（等 EWMA 热身）",
++			 MIDR_JOIN_PROBE_WAIT_SECS);
++		return;
++	}
++
++	good_links = cl_count_good_member_links(bgp, gv, mi->local_group_id,
++						&worst_rtt, &worst_loss);
++	if (good_links >= MIDR_CL_MIN_GOOD_LINKS) {
++		MIDR_LOG("MIDR CL: PERIODIC_SYNC — 群 %u 仍有 %zu/%u 条好链路，留群",
++			 mi->local_group_id, good_links, MIDR_CL_MIN_GOOD_LINKS);
++		return;
++	}
++
++	d.decision_type = MIDR_DECISION_LEAVE;
++	d.old_group_id = mi->local_group_id;
++	d.new_group_id = 0;
++	MIDR_FLOW_LOG("MIDR CL: PERIODIC_SYNC → 群 %u 仅 %zu/%u 条好链路"
++		      "（最差 rtt=%u us, loss=%.4f），LEAVE",
++		      mi->local_group_id, good_links, MIDR_CL_MIN_GOOD_LINKS,
++		      worst_rtt, worst_loss);
++	midr_nds_on_cluster_decision(bgp, &d);
++}
++
+ /* ===========================================================================
+  * I-3 主回调
+  * =========================================================================*/
+@@ -383,11 +447,12 @@ static void midr_cl_on_global_view(struct bgp *bgp,
+ 
+ 	case MIDR_TRIGGER_PERIODIC_SYNC:
+ 		/*
+-		 * 周期同步（每 MIDR_PERIODIC_SYNC_INTERVAL 秒）：
+-		 * 稳态实现：检查留群条件（长期 RTT < 40ms，≥3 节点），
+-		 * 不满足时触发换群或退群（stub）。
++		 * 周期同步（每 MIDR_PERIODIC_SYNC_INTERVAL 秒）：B1（doc/
++		 * change.md）稳态退群判定，见 cl_handle_periodic_sync()。
++		 * 换群（选到更优群后主动切换）仍是待办，退群判好之后 NDS 会
++		 * 自动重新走一遍加入流程，效果上覆盖了"退群+另择新群"的场景。
+ 		 */
+-		MIDR_LOG("MIDR CL: PERIODIC_SYNC — 稳态分群重评估（stub）");
++		cl_handle_periodic_sync(bgp, gv);
+ 		break;
+ 
+ 	case MIDR_TRIGGER_NODE_CHANGE:

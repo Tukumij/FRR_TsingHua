@@ -1,0 +1,541 @@
+commit 9af636dfcde6fc9ff9d11996b4943bc43fad2930
+Author: zhc <zhang-hc22@mails.tsinghua.edu.cn>
+Date:   Fri Jul 24 08:51:15 2026 +0000
+
+    midr-test: add more test for ANCHOR and leaving group logic
+
+diff --git a/midr-test/.gitignore b/midr-test/.gitignore
+new file mode 100644
+index 0000000000..4ea2488b87
+--- /dev/null
++++ b/midr-test/.gitignore
+@@ -0,0 +1,2 @@
++*.log
++*.png
+\ No newline at end of file
+diff --git a/midr-test/cl-test/check_result.sh b/midr-test/cl-test/check_result.sh
+index d26f2c9f8f..1f9b034fc3 100755
+--- a/midr-test/cl-test/check_result.sh
++++ b/midr-test/cl-test/check_result.sh
+@@ -26,6 +26,10 @@ echo ""
+ echo "--- CL decisions ---"
+ grep -E "MIDR CL:|JOIN|CREATE|RECOMMEND" "$newnode_log" 2>/dev/null | tail -15 || true
+ 
++echo ""
++echo "--- Anchor-connection phase (group-3 and group-2 runner-up groups) ---"
++grep -E "锚点|ANCHOR" "$newnode_log" 2>/dev/null | tail -20 || true
++
+ echo ""
+ echo "--- PM I-5 metric samples (last 5 per node) ---"
+ for node in g1a g2a g1b g1c g1d g1e; do
+@@ -48,5 +52,17 @@ else
+     echo "  PENDING: no CL decision yet (increase --timeout or check logs)"
+ fi
+ 
++anchor_line=$(grep "MIDR I-7：ANCHOR " "$newnode_log" 2>/dev/null | tail -1 || true)
++if [[ -n "$anchor_line" ]]; then
++    connected=$(echo "$anchor_line" | grep -oP "尝试建连 \K[0-9]+" || echo "?")
++    if [[ "$connected" == "4" ]]; then
++        echo "  PASS: anchor connections established to all 4 candidates (2 in group 3, 2 in group 2)  ✓"
++    else
++        echo "  INFO: anchor decision processed but only connected $connected/4 candidates — check logs"
++    fi
++else
++    echo "  PENDING: no ANCHOR decision yet (increase --timeout or check logs)"
++fi
++
+ echo ""
+ echo "Logs are in: $LOGDIR/"
+diff --git a/midr-test/cl-test/configs/bgpd-g1a.conf b/midr-test/cl-test/configs/bgpd-g1a.conf
+index 64602db090..d6127e90eb 100644
+--- a/midr-test/cl-test/configs/bgpd-g1a.conf
++++ b/midr-test/cl-test/configs/bgpd-g1a.conf
+@@ -25,6 +25,11 @@ router bgp 65011
+   ! Group 2 representative — cross-group BGP-LS, g1a learns g2a transport addr
+   neighbor 10.10.21.2 remote-as 65021
+   neighbor 10.10.21.2 ebgp-multihop 3
++  ! Group 3 representative — cross-group BGP-LS, g1a learns g3a transport addr
++  ! (also gives dynamic rep-candidate derivation, midr_rep_candidates(), a real
++  ! GROUP_REP-bit node to find, on top of the static "midr rep group 3" below)
++  neighbor 10.10.31.2 remote-as 65031
++  neighbor 10.10.31.2 ebgp-multihop 3
+ 
+   address-family link-state link-state
+     neighbor 10.10.12.2 activate
+@@ -32,13 +37,15 @@ router bgp 65011
+     neighbor 10.10.14.2 activate
+     neighbor 10.10.15.2 activate
+     neighbor 10.10.21.2 activate
++    neighbor 10.10.31.2 activate
+   exit-address-family
+ 
+   midr transport-address 10.10.11.2
+   midr group-id 1
+   midr role group-rep
+   midr role bootstrap
+-  ! Static rep directory served to joining nodes (both groups)
++  ! Static rep directory served to joining nodes (all three groups)
+   midr rep group 1 transport 10.10.11.2 remote-as 65011
+   midr rep group 2 transport 10.10.21.2 remote-as 65021
++  midr rep group 3 transport 10.10.31.2 remote-as 65031
+ !
+diff --git a/midr-test/cl-test/configs/bgpd-g3a.conf b/midr-test/cl-test/configs/bgpd-g3a.conf
+new file mode 100644
+index 0000000000..fa2b8a4024
+--- /dev/null
++++ b/midr-test/cl-test/configs/bgpd-g3a.conf
+@@ -0,0 +1,28 @@
++! Node g3a: Group 3 representative
++! Transport 10.10.31.2 | ASN 65031 | Router-ID 10.0.31.1
++frr version 10.0
++hostname node-g3a
++log file logs/bgpd-g3a.log debugging
++log timestamp precision 3
++
++debug bgp midr
++
++router bgp 65031
++  bgp router-id 10.0.31.1
++  no bgp ebgp-requires-policy
++  no bgp network import-check
++
++  neighbor 10.10.11.2 remote-as 65011
++  neighbor 10.10.11.2 ebgp-multihop 3
++  neighbor 10.10.32.2 remote-as 65032
++  neighbor 10.10.32.2 ebgp-multihop 3
++
++  address-family link-state link-state
++    neighbor 10.10.11.2 activate
++    neighbor 10.10.32.2 activate
++  exit-address-family
++
++  midr transport-address 10.10.31.2
++  midr group-id 3
++  midr role group-rep
++!
+diff --git a/midr-test/cl-test/configs/bgpd-g3b.conf b/midr-test/cl-test/configs/bgpd-g3b.conf
+new file mode 100644
+index 0000000000..dae952507c
+--- /dev/null
++++ b/midr-test/cl-test/configs/bgpd-g3b.conf
+@@ -0,0 +1,24 @@
++! Node g3b: Group 3 member
++! Transport 10.10.32.2 | ASN 65032 | Router-ID 10.0.32.1
++frr version 10.0
++hostname node-g3b
++log file logs/bgpd-g3b.log debugging
++log timestamp precision 3
++
++debug bgp midr
++
++router bgp 65032
++  bgp router-id 10.0.32.1
++  no bgp ebgp-requires-policy
++  no bgp network import-check
++
++  neighbor 10.10.31.2 remote-as 65031
++  neighbor 10.10.31.2 ebgp-multihop 3
++
++  address-family link-state link-state
++    neighbor 10.10.31.2 activate
++  exit-address-family
++
++  midr transport-address 10.10.32.2
++  midr group-id 3
++!
+diff --git a/midr-test/cl-test/plot_cl.py b/midr-test/cl-test/plot_cl.py
+index 23237377c2..2724cb89f0 100644
+--- a/midr-test/cl-test/plot_cl.py
++++ b/midr-test/cl-test/plot_cl.py
+@@ -18,7 +18,7 @@ and g2a probed simultaneously, with g2a's RTT sitting well above the
+ threshold; phase 2 (MEMBER probing) shows g1a-g1e probed simultaneously, all
+ converging below the threshold, ending in JOIN.
+ 
+-Node IDs differ between phases (this test's fixed 8-node topology,
++Node IDs differ between phases (this test's fixed 10-node topology,
+ midr-test/cl-test/configs/*.conf): phase 1 probes a rep by its transport
+ address (e.g. g1a=10.10.11.2, g2a=10.10.21.2); phase 2 probes members by
+ their router-id (e.g. g1a=10.0.11.1, g1b=10.0.12.1, ...). Both IDs for the
+@@ -66,6 +66,7 @@ RTT_THRESHOLD_MS = 20.0
+ IP_TO_NAME = {
+     "10.10.11.2": "g1a",  # group-1 rep, probed by transport addr (phase 1)
+     "10.10.21.2": "g2a",  # group-2 rep, probed by transport addr (phase 1)
++    "10.10.31.2": "g3a",  # group-3 rep, probed by transport addr (phase 1)
+     "10.0.11.1":  "g1a",  # group-1 member, probed by router-id (phase 2)
+     "10.0.12.1":  "g1b",
+     "10.0.13.1":  "g1c",
+@@ -73,6 +74,8 @@ IP_TO_NAME = {
+     "10.0.15.1":  "g1e",
+     "10.0.21.1":  "g2a",
+     "10.0.22.1":  "g2b",
++    "10.0.31.1":  "g3a",  # group-3 anchor candidate, probed by router-id (anchor phase)
++    "10.0.32.1":  "g3b",
+ }
+ 
+ TS_PAT = r'(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+)'
+diff --git a/midr-test/cl-test/run_test.sh b/midr-test/cl-test/run_test.sh
+index 450f343d84..63a472beb4 100755
+--- a/midr-test/cl-test/run_test.sh
++++ b/midr-test/cl-test/run_test.sh
+@@ -1,21 +1,28 @@
+ #!/bin/bash
+ # run_test.sh — Main CL integration test.
+ #
+-# Topology: 8 nodes in separate Linux network namespaces, all connected via an
+-# ns-hub L3 router.  tc-netem adds one-way delay on hub→node interfaces:
+-#   Group 1 (g1a-g1e): 3 ms  → PM long-term RTT ≈  3 ms  (< 20 ms threshold)
+-#   Group 2 (g2a-g2b): 50 ms → PM long-term RTT ≈ 50 ms  (> 20 ms threshold)
++# Topology: 10 nodes in separate Linux network namespaces, all connected via
++# an ns-hub L3 router.  tc-netem adds one-way delay on hub→node interfaces:
++#   Group 1 (g1a-g1e): 3 ms  → PM long-term RTT ≈  3 ms  (< 20 ms threshold) — best, chosen
++#   Group 3 (g3a-g3b): 10 ms → PM long-term RTT ≈ 10 ms  (< 20 ms threshold) — 2nd, 1st anchor group
++#   Group 2 (g2a-g2b): 50 ms → PM long-term RTT ≈ 50 ms  (> 20 ms threshold) — 3rd, 2nd anchor group
+ #
+-# Expected result: newnode JOINs group 1 after ≈125 seconds.
++# Expected result: newnode JOINs group 1 after ≈125 seconds, and — as a side
++# effect of the same RECOMMEND event (doc/change-reply.md B2/疑2) — anchor-
++# connects to the best 2 nodes in each of the two runner-up groups (3 and 2),
++# completing a few seconds after JOIN.
+ # Timing breakdown (MIDR_JOIN_PROBE_WAIT_SECS = 60):
+ #   t=0    All nodes start; newnode sends REP_LIST_REQ immediately.
+-#   t≈5    BGP-LS sessions establish; g1a builds full group-1 member list.
++#   t≈5    BGP-LS sessions establish; g1a builds full group-1 member list and
++#          learns g2a/g3a (cross-group BGP-LS neighbors) for its rep directory.
+ #   t≈3    g1a replies to REP_LIST_REQ (or retry at t≈3 if g1a not ready yet).
+-#   t≈63   REP_PROBE_DONE fires (60 s EWMA warm-up):
+-#             g1a long-term RTT ≈ 2.9 ms  < g2a ≈ 48 ms → CL RECOMMEND group 1
+-#   t≈63   NDS sends MEMBER_LIST_REQ; g1a replies with 5 members (g1a-g1e).
+-#   t≈123  MEMBER_PROBE_DONE fires (60 s EWMA warm-up):
+-#             5 members × RTT < 20 ms → CL JOIN group 1
++#   t≈63   REP_PROBE_DONE fires (60 s EWMA warm-up): ranks g1a(≈2.9ms) <
++#          g3a(≈9.7ms) < g2a(≈48ms) → CL RECOMMEND group 1, anchor_reps=[g3a,g2a].
++#   t≈63   NDS sends MEMBER_LIST_REQ to g1a (main) and to g3a/g2a (anchors).
++#   t≈123  MEMBER_PROBE_DONE fires: 5 group-1 members × RTT < 20 ms → CL JOIN group 1.
++#   t≈123  ANCHOR_PROBE_DONE fires (~same time, own independent timer): CL
++#          picks the best 2 nodes in group 3 and the best 2 in group 2 → I-7
++#          ANCHOR → NDS connects to all 4.
+ #
+ # Usage: sudo ./run_test.sh [--no-setup] [--timeout SECS]
+ 
+@@ -51,8 +58,8 @@ fi
+ mkdir -p "$TESTDIR/logs"
+ rm -rf /tmp/midr-cl-vty && mkdir -p /tmp/midr-cl-vty
+ 
+-# ---- 3. Start group nodes first (g1a, g1b, g1c, g1d, g1e, g2a, g2b) --------
+-NODES=(g1a g1b g1c g1d g1e g2a g2b)
++# ---- 3. Start group nodes first (groups 1, 2, 3) ----------------------------
++NODES=(g1a g1b g1c g1d g1e g2a g2b g3a g3b)
+ echo "[run_test] Starting group nodes..."
+ for node in "${NODES[@]}"; do
+     mkdir -p "/tmp/midr-cl-vty/$node"
+@@ -99,6 +106,26 @@ if [[ $elapsed -ge $TIMEOUT ]]; then
+     echo "[run_test] ✗ Timed out — no JOIN decision in ${TIMEOUT}s."
+ fi
+ 
++# ---- 5b. Wait a bit more for the anchor-connection side effect --------------
++# ANCHOR_PROBE_DONE runs on its own independent timer (restarted whenever
++# either runner-up group's member list arrives), so it can land a few seconds
++# after JOIN. Give it up to 30 s before declaring it missing.
++if [[ $elapsed -lt $TIMEOUT ]]; then
++    echo "[run_test] Waiting up to 30s for the ANCHOR decision (group-3/group-2 anchor connections)..."
++    anchor_elapsed=0
++    while [[ $anchor_elapsed -lt 30 ]]; do
++        if grep -q "MIDR I-7：ANCHOR " "$LOG" 2>/dev/null; then
++            echo "[run_test] ✓ ANCHOR decision detected at t≈$((elapsed + anchor_elapsed))s!"
++            break
++        fi
++        sleep 3
++        anchor_elapsed=$((anchor_elapsed + 3))
++    done
++    if [[ $anchor_elapsed -ge 30 ]]; then
++        echo "[run_test] ✗ No ANCHOR decision seen within 30s of JOIN — check logs."
++    fi
++fi
++
+ # ---- 6. Show result summary -------------------------------------------------
+ echo ""
+ bash "$TESTDIR/check_result.sh"
+diff --git a/midr-test/cl-test/setup.sh b/midr-test/cl-test/setup.sh
+index 1ecc678342..27c95e9f7d 100755
+--- a/midr-test/cl-test/setup.sh
++++ b/midr-test/cl-test/setup.sh
+@@ -1,10 +1,10 @@
+ #!/bin/bash
+ # setup.sh — Create network namespaces and tc-netem link emulation for CL test.
+-# Topology: star via ns-hub (L3 router), 8 nodes in separate namespaces.
++# Topology: star via ns-hub (L3 router), 10 nodes in separate namespaces.
+ # Link delay is added on hub's EGRESS toward each node (hub→node direction).
+ set -e
+ 
+-NODES=(g1a g1b g1c g1d g1e g2a g2b newnode)
++NODES=(g1a g1b g1c g1d g1e g2a g2b g3a g3b newnode)
+ 
+ echo "[setup] Removing any previous namespaces..."
+ for node in "${NODES[@]}"; do
+@@ -23,9 +23,14 @@ ip netns exec ns-hub sysctl -qw net.ipv4.ip_forward=1
+ 
+ # /30 subnets: each node gets hub.x.1 (hub side) / hub.x.2 (node side)
+ # Delay = one-way delay on hub→node egress interface (controls RTT from newnode)
+-#   Group 1 (g1a-g1e): 3 ms  → RTT from newnode ≈  3 ms  (well below 20 ms threshold)
+-#   Group 2 (g2a-g2b): 50 ms → RTT from newnode ≈ 50 ms  (well above 20 ms threshold)
++#   Group 1 (g1a-g1e): 3 ms  → RTT from newnode ≈  3 ms  (well below 20 ms threshold) — best, chosen by RECOMMEND
++#   Group 3 (g3a-g3b): 10 ms → RTT from newnode ≈ 10 ms  (below 20 ms threshold)      — 2nd best, 1st anchor group
++#   Group 2 (g2a-g2b): 50 ms → RTT from newnode ≈ 50 ms  (well above 20 ms threshold) — 3rd best, 2nd anchor group
+ #   newnode:            0 ms  → no added delay
++# Groups 2 and 3 exist so REP_PROBE_DONE's top-3 ranking has two real runner-up
++# candidates to exercise the anchor-connection feature (doc/change-reply.md B2/疑2):
++# after RECOMMEND picks group 1, NDS also requests member lists from groups 3 and
++# 2 (in that rank order) and CL picks the best 2 nodes in each to anchor-connect.
+ 
+ declare -A HUBIP
+ declare -A NODEIP
+@@ -33,13 +38,17 @@ declare -A DELAY
+ HUBIP=( [g1a]=10.10.11.1  [g1b]=10.10.12.1  [g1c]=10.10.13.1
+         [g1d]=10.10.14.1  [g1e]=10.10.15.1
+         [g2a]=10.10.21.1  [g2b]=10.10.22.1
++        [g3a]=10.10.31.1  [g3b]=10.10.32.1
+         [newnode]=10.10.99.1 )
+ NODEIP=( [g1a]=10.10.11.2  [g1b]=10.10.12.2  [g1c]=10.10.13.2
+          [g1d]=10.10.14.2  [g1e]=10.10.15.2
+          [g2a]=10.10.21.2  [g2b]=10.10.22.2
++         [g3a]=10.10.31.2  [g3b]=10.10.32.2
+          [newnode]=10.10.99.2 )
+ DELAY=( [g1a]=3ms [g1b]=3ms [g1c]=3ms [g1d]=3ms [g1e]=3ms
+-        [g2a]=50ms [g2b]=50ms [newnode]=0ms )
++        [g2a]=50ms [g2b]=50ms
++        [g3a]=10ms [g3b]=10ms
++        [newnode]=0ms )
+ 
+ for node in "${NODES[@]}"; do
+     hv="v-${node}-h"   # hub-side veth
+diff --git a/midr-test/cl-test/teardown.sh b/midr-test/cl-test/teardown.sh
+index 37d5cea19c..4691645ab6 100755
+--- a/midr-test/cl-test/teardown.sh
++++ b/midr-test/cl-test/teardown.sh
+@@ -2,7 +2,7 @@
+ # teardown.sh — Kill bgpd processes and remove all test namespaces.
+ set -e
+ 
+-NODES=(g1a g1b g1c g1d g1e g2a g2b newnode)
++NODES=(g1a g1b g1c g1d g1e g2a g2b g3a g3b newnode)
+ 
+ echo "[teardown] Killing bgpd instances..."
+ for node in "${NODES[@]}"; do
+diff --git a/midr-test/cl-test/test_leave_rejoin.sh b/midr-test/cl-test/test_leave_rejoin.sh
+new file mode 100755
+index 0000000000..047d556bf5
+--- /dev/null
++++ b/midr-test/cl-test/test_leave_rejoin.sh
+@@ -0,0 +1,88 @@
++#!/bin/bash
++# test_leave_rejoin.sh — Exercise the B1-Q1 steady-state LEAVE + auto-rejoin path.
++#
++# Prerequisite: run_test.sh has already been run against this same topology and
++# newnode has JOINed group 1 (bgpd instances for all nodes are still running in
++# their namespaces — this script does not start or stop bgpd).
++#
++# What it does:
++#   1. Degrades newnode's own hub link (tc netem delay on v-newnode-h) enough
++#      to push every group's RTT — including group 1's — well past the 20 ms
++#      join/stay threshold.
++#   2. Waits for PERIODIC_SYNC's steady-state LEAVE judgement
++#      (cl_handle_periodic_sync in bgp_midr_cl.c) to fire once the
++#      group_settled_at grace window has elapsed and the degraded links have
++#      had time to drag the long-term EWMA above threshold.
++#   3. Confirms NDS executed LEAVE (group cleared) and automatically restarted
++#      the join flow via the bootstrap candidate list.
++#
++# This does not wait for a second full JOIN/CREATE outcome (the link is still
++# degraded, so there's nothing good to join) — it only validates that LEAVE
++# fires and the rejoin attempt is actually initiated.
++#
++# Usage: sudo ./test_leave_rejoin.sh
++
++set -e
++
++SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
++LOG="$SCRIPT_DIR/logs/bgpd-newnode.log"
++VETH="v-newnode-h"          # hub-side veth toward newnode, see setup.sh
++DEGRADED_DELAY="200ms"      # one-way; RTT to every group jumps well above 20ms
++# Grace period (MIDR_JOIN_PROBE_WAIT_SECS) + up to one PERIODIC_SYNC tick
++# (MIDR_PERIODIC_SYNC_INTERVAL) + margin for EWMA to actually cross the
++# threshold and for scheduling jitter.
++WAIT_TIMEOUT=150
++
++fail() { echo "[test_leave_rejoin] ✗ $1"; exit 1; }
++pass() { echo "[test_leave_rejoin] ✓ $1"; }
++
++[[ -f "$LOG" ]] || fail "$LOG not found — run run_test.sh first"
++grep -q "MIDR CL: MEMBER_PROBE_DONE → JOIN 群" "$LOG" || \
++    fail "newnode hasn't JOINed a group yet — run run_test.sh to completion first"
++ip netns exec ns-hub ip link show "$VETH" >/dev/null 2>&1 || \
++    fail "$VETH not found in ns-hub — is the topology from setup.sh still up?"
++
++restore_link() {
++    ip netns exec ns-hub tc qdisc del dev "$VETH" root 2>/dev/null || true
++}
++trap restore_link EXIT
++
++echo "[test_leave_rejoin] Degrading $VETH to ${DEGRADED_DELAY} one-way delay..."
++ip netns exec ns-hub tc qdisc replace dev "$VETH" root netem delay "$DEGRADED_DELAY"
++pass "link degraded — every group's RTT from newnode is now well above the 20ms threshold"
++
++lines_before=$(wc -l < "$LOG")
++
++echo "[test_leave_rejoin] Waiting up to ${WAIT_TIMEOUT}s for the steady-state LEAVE judgement..."
++elapsed=0
++leave_seen=0
++while [[ $elapsed -lt $WAIT_TIMEOUT ]]; do
++    if tail -n +"$lines_before" "$LOG" | grep -q "MIDR CL: PERIODIC_SYNC.*LEAVE"; then
++        leave_seen=1
++        break
++    fi
++    printf "\r  elapsed: %3ds / %ds" "$elapsed" "$WAIT_TIMEOUT"
++    sleep 5
++    elapsed=$((elapsed + 5))
++done
++echo ""
++
++[[ $leave_seen -eq 1 ]] || fail "no 'PERIODIC_SYNC ... LEAVE' decision within ${WAIT_TIMEOUT}s — check logs / thresholds"
++pass "CL emitted LEAVE at t≈${elapsed}s after degrading the link"
++
++if tail -n +"$lines_before" "$LOG" | grep -q "MIDR I-7：LEAVE 群 .*，自动重新加入"; then
++    pass "NDS executed LEAVE and restarted the join flow via the bootstrap candidate list"
++elif tail -n +"$lines_before" "$LOG" | grep -q "MIDR I-7：LEAVE 群 .*，无引导候选可用"; then
++    fail "NDS executed LEAVE but had no bootstrap candidate to rejoin through (check 'midr bootstrap' config / §8.32 candidate list)"
++else
++    fail "no 'MIDR I-7：LEAVE' NDS execution line found after the CL decision — check midr_nds_on_cluster_decision"
++fi
++
++if tail -n +"$lines_before" "$LOG" | grep -q "MIDR JOIN: sent REP_LIST_REQ to bootstrap"; then
++    pass "rejoin attempt confirmed — a fresh REP_LIST_REQ was sent to the bootstrap"
++else
++    fail "expected a fresh REP_LIST_REQ after rejoin was triggered, found none"
++fi
++
++echo ""
++echo "[test_leave_rejoin] All checks passed. Restoring $VETH to its original (no delay) state..."
+diff --git a/midr-test/cl-test/test_session_exclude.sh b/midr-test/cl-test/test_session_exclude.sh
+new file mode 100755
+index 0000000000..ba2a458218
+--- /dev/null
++++ b/midr-test/cl-test/test_session_exclude.sh
+@@ -0,0 +1,96 @@
++#!/bin/bash
++# test_session_exclude.sh — Exercise `no midr session` / `midr session` persistent
++# exclusion semantics (B1-Q2: excluded nodes must not be silently reconnected by
++# the next automatic reconvergence; an explicit `midr session ... remote-as`
++# must always be able to override the exclusion).
++#
++# Prerequisite: run_test.sh has already been run against this same topology and
++# newnode has JOINed group 1 (bgpd instances for all nodes are still running in
++# their namespaces — this script does not start or stop bgpd).
++#
++# What it does, against newnode (group 1, members g1a-g1e):
++#   1. `no midr session <g1b>`      → session torn down + added to exclude list.
++#   2. Force a reconvergence (`midr group-id 0` then `midr group-id 1` — a
++#      no-op group membership round trip that still calls the same
++#      connect_group() reconvergence path a real LEAVE/rejoin or manual
++#      `midr group-id` change would) → g1b must stay disconnected.
++#   3. `midr session <g1b> remote-as <ASN>` → exclusion lifted, session rebuilt.
++#
++# Usage: sudo ./test_session_exclude.sh
++
++set -e
++
++SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
++LOG="$SCRIPT_DIR/logs/bgpd-newnode.log"
++VTY="/tmp/midr-cl-vty/newnode"
++
++# Target: g1b, an ordinary group-1 member (not the rep, to keep this test
++# independent of REP_LIST/MEMBER_LIST re-serving behavior).
++TARGET_TRANSPORT="10.10.12.2"
++TARGET_ASN="65012"
++TARGET_RID="10.0.12.1"
++
++fail() { echo "[test_session_exclude] ✗ $1"; exit 1; }
++pass() { echo "[test_session_exclude] ✓ $1"; }
++
++[[ -S "$VTY/bgpd.vty" ]] || fail "no vty socket at $VTY — run run_test.sh first and leave it running"
++[[ -f "$LOG" ]] || fail "$LOG not found — run run_test.sh first"
++grep -q "MIDR CL: MEMBER_PROBE_DONE → JOIN 群" "$LOG" || \
++    fail "newnode hasn't JOINed a group yet — run run_test.sh to completion first"
++
++vty() { vtysh --vty_socket "$VTY" "$@"; }
++
++# Baseline: confirm g1b is currently connected before we start excluding it.
++vty -c "show midr neighbors" | grep -q "$TARGET_TRANSPORT" || \
++    echo "[test_session_exclude] warning: $TARGET_TRANSPORT not seen in 'show midr neighbors' yet — proceeding anyway"
++
++lines_before=$(wc -l < "$LOG")
++
++echo "[test_session_exclude] Step 1: no midr session $TARGET_TRANSPORT"
++vty -c "configure terminal" -c "router bgp 65099" -c "no midr session $TARGET_TRANSPORT"
++sleep 1
++tail -n +"$lines_before" "$LOG" | grep -q "MIDR 会话排除：${TARGET_TRANSPORT} 加入排除名单" \
++    && pass "exclusion recorded for $TARGET_TRANSPORT" \
++    || fail "no '加入排除名单' log line found for $TARGET_TRANSPORT"
++
++lines_before=$(wc -l < "$LOG")
++
++echo "[test_session_exclude] Step 2: forcing a reconvergence (group-id 0 -> 1)..."
++vty -c "configure terminal" -c "router bgp 65099" -c "midr group-id 0"
++sleep 2
++vty -c "configure terminal" -c "router bgp 65099" -c "midr group-id 1"
++sleep 3
++
++if tail -n +"$lines_before" "$LOG" | grep -q "midr_ctrl: ${TARGET_RID}/32 在会话排除名单中，跳过自动建连"; then
++    pass "reconvergence skipped $TARGET_RID as expected (still excluded)"
++else
++    fail "expected 'skipped $TARGET_RID' log line not found — exclusion did not survive reconvergence"
++fi
++
++if vty -c "show midr neighbors" | grep -q "$TARGET_TRANSPORT"; then
++    fail "$TARGET_TRANSPORT shows up in 'show midr neighbors' — it got reconnected despite exclusion"
++else
++    pass "$TARGET_TRANSPORT absent from 'show midr neighbors' — stays disconnected"
++fi
++
++lines_before=$(wc -l < "$LOG")
++
++echo "[test_session_exclude] Step 3: midr session $TARGET_TRANSPORT remote-as $TARGET_ASN (explicit override)"
++vty -c "configure terminal" -c "router bgp 65099" -c "midr session $TARGET_TRANSPORT remote-as $TARGET_ASN"
++sleep 1
++tail -n +"$lines_before" "$LOG" | grep -q "MIDR 会话排除：${TARGET_TRANSPORT} 移出排除名单" \
++    && pass "exclusion lifted for $TARGET_TRANSPORT" \
++    || fail "no '移出排除名单' log line found for $TARGET_TRANSPORT"
++
++echo "[test_session_exclude] Waiting up to 15s for the session to re-establish..."
++for _ in $(seq 1 5); do
++    if vty -c "show midr neighbors" | grep -q "$TARGET_TRANSPORT"; then
++        pass "$TARGET_TRANSPORT reconnected after explicit override"
++        echo ""
++        echo "[test_session_exclude] All checks passed."
++        exit 0
++    fi
++    sleep 3
++done
++
++fail "$TARGET_TRANSPORT never reappeared in 'show midr neighbors' after explicit override"
+diff --git a/midr-test/pm-test/midr-pm-test.toml b/midr-test/pm-test/midr-pm-test.toml
+index 6ce68b4eea..01a90f73d4 100644
+--- a/midr-test/pm-test/midr-pm-test.toml
++++ b/midr-test/pm-test/midr-pm-test.toml
+@@ -27,7 +27,7 @@ delay = "20ms"
+ 
+ [cells.up_loss]
+ type = "Loss"
+-pattern = [0.0]
++pattern = [0.05]
+ 
+ # ── Downlink cells (ns-right → ns-left) ───────────────────────────────────────
+ [cells.dn_bw]
+@@ -45,7 +45,7 @@ delay = "20ms"
+ 
+ [cells.dn_loss]
+ type = "Loss"
+-pattern = [0.0]
++pattern = [0.05]
+ 
+ # ── Wiring: uplink left→right, downlink right→left ─────────────────────────────
+ [links]
