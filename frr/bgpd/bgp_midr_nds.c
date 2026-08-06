@@ -1140,6 +1140,8 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 		return;
 
 	bgp->midr_nds_info->local_group_id = new_group_id;
+	/* B1：唯一写手，见 struct bgp_midr_nds.group_settled_at 处注释。 */
+	bgp->midr_nds_info->group_settled_at = monotime(NULL);
 
 	/* Re-originate the local Node NLRI carrying the new TLV 1185 */
 	midr_nds_report_node(bgp, MIDR_ORIGIN_GROUP_UPDATE);
@@ -1200,6 +1202,14 @@ static void midr_join_settle_group(struct bgp *bgp, uint32_t gid)
 	mi->join_intent = false;
 	mi->join_group_id = 0;
 }
+
+/*
+ * LEAVE 分支重开一轮加入；定义在本文件后段（§8.32 bootstrap 韧性一节）。
+ * 【我方改动】zhc 原补丁在此前置声明的是 midr_bootstrap_start_attempt——他手写
+ * 了"置意图/清 failed/游标归位/发第一跳"四步；我方 08-06 已把同一段抽成
+ * midr_join_round_start（手动 bootstrap、种子自举、退网重入三处共用），改调它。
+ */
+static void midr_join_round_start(struct bgp *bgp); /* forward */
 
 void midr_nds_on_cluster_decision(struct bgp *bgp,
 				  const struct midr_cluster_decision *decision)
@@ -1301,8 +1311,64 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 			      decision->new_group_id, mi->join_members);
 		break;
 	case MIDR_DECISION_LEAVE:
-		/* 待办 2：撤销 group-id 通告 + 经 I-2 停止相关探测（未实现）。 */
-		MIDR_LOG("MIDR I-7：LEAVE 群 %u（stub）", decision->old_group_id);
+		/*
+		 * doc/change.md B1-Q1，选项(a)：退群后清群号、自动重新走一遍
+		 * 加入流程——而不是停在"群号=0"等外部决策（(b)），也不是整体
+		 * 下线（那是 midr shutdown 的语义，(c)）。守卫：只在真正稳态
+		 * （join_phase==IDLE）时处理，避免跟其它在途加入/建群冲突；
+		 * 本节点已无群号时视为过期通知，忽略。
+		 */
+		if (mi->join_phase != MIDR_JOIN_IDLE) {
+			MIDR_LOG("MIDR I-7：LEAVE 但不在稳态（join_phase=%d），忽略",
+				 mi->join_phase);
+			break;
+		}
+		/*
+		 * 【我方补，语义变更——需知会 zhc】手配群号的节点不听 CL 的退群：
+		 * 群号归属由配置决定（决策 midr-shutdown-semantics §5.2）。真退了也
+		 * 白退——重开的那一轮 join 里 RECOMMEND/CREATE 两个分支都按配置群号
+		 * 落定，转一圈还是回同一个群，只是白拆一遍会话。
+		 * 判据用 config_group_id 而非 local_group_id：后者是运行值、会被 I-7
+		 * 改，分不清"配的"还是"JOIN 来的"。
+		 */
+		if (mi->config_group_id != 0) {
+			MIDR_LOG("MIDR I-7：忽略 LEAVE——本节点手配群号 %u，归属听配置不听 CL",
+				 mi->config_group_id);
+			break;
+		}
+		if (mi->local_group_id == 0) {
+			MIDR_LOG("MIDR I-7：LEAVE 但本节点当前无群，忽略");
+			break;
+		}
+		/*
+		 * 退群只有在"退完还能重新找群"时才划算——没有引导候选就没有回
+		 * 头路，reconverge(0) 会先拆掉当前（哪怕不完美但至少连通）的群
+		 * 内会话，然后卡在无群状态出不来，比留在原群更差。这里提前判
+		 * 断，没候选就直接放弃整个 LEAVE（不拆会话、不清群号），等运
+		 * 维补 `midr bootstrap` 候选或以后有别的触发路径再说。
+		 */
+		if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list)) {
+			MIDR_LOG("MIDR I-7：LEAVE 群 %u 但无引导候选可回退，放弃退群（留在原群好过无群）",
+				 mi->local_group_id);
+			break;
+		}
+		{
+			uint32_t left_gid = mi->local_group_id;
+
+			/* 清群号、拆本群邻接、停非本群代表探测、重通告（群号 0）。 */
+			midr_group_reconverge(bgp, 0);
+
+			/*
+			 * 自动重开一轮加入，复用 §8.32 候选引导清单。
+			 * 【我方改动】原补丁在此手写了"置意图/清 failed/游标归位/
+			 * 发第一跳"四步；我方已把同一段抽成 midr_join_round_start
+			 * （手动 bootstrap、种子自举、退网重入三处共用），改调它，
+			 * 免得同一段逻辑两份。
+			 */
+			MIDR_FLOW_LOG("MIDR I-7：LEAVE 群 %u，自动重新加入（%u 个引导候选）",
+				      left_gid, listcount(mi->bootstrap_list));
+			midr_join_round_start(bgp);
+		}
 		break;
 	case MIDR_DECISION_SPLIT:
 		midr_originate_group_update(bgp, decision->new_group_id,
