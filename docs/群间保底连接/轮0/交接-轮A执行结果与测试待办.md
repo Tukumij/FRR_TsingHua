@@ -58,6 +58,13 @@ cd frr/midr-test/cl-test
 ./test_session_exclude.sh   # 同上
 ```
 
+**再加验 12 节点 clab 双轮回归**（执行总纲"实验与验证规矩"第 1 条要求，**别漏**）：判据与坑见 `docs/midr-clab-regression.md`（轮 A=JOIN 群 1 / 轮 B=停 g1d/g1e 后 CREATE 群 4）。比 netns cl-test 更接近真实，而本轮合入的 c-8（留群阈值封顶）恰恰改的是 PERIODIC_SYNC 判定，正该在 12 节点环境验。
+
+```bash
+# 宿主重启过则先重建 veth+netem：clab deploy -t containerlab/midr-join.clab.yaml --reconfigure
+# 日常换二进制别 destroy+deploy，用总纲第 4 条那段循环（bgpd 和 vtysh 两个都要拷）
+```
+
 - **pm-test 免跑**：不触 PM 路径，且 c-7 改 toml 基线（丢包 0→5%）那笔已剔除，pm-test 基线未动。
 - **五个脚手架坑跑前必看**：决策 `docs/decisions/midr-bootstrap-resilience.md` §5（teardown 不杀 bgpd／日志 append 致假阳性／`pkill -f` 自杀→用 `[l]ibs` 方括号写法／bgpd.db 全局共享／宿主 FRR 重启自启每轮必查）。
 - **ANCHOR 段过不了是预期，不算失败**：跨群会话建不成——PEER_REQUEST 接收侧"目标群号 ≠ 我群就丢"未放宽（我方原有规则，只为同群加入设计），属**轮 B 闸门**。`check_result.sh` 的锚点判据只 grep 本端"尝试建连 N"、没验 Established，所以它可能反而"过"——**别把它当成搭桥真的通了**。
@@ -66,16 +73,21 @@ cd frr/midr-test/cl-test
 
 1. 测试结论补记本文档；
 2. 经用户确认后 `SYNLS -thu`（工作区已干净时它只推不提交）。⚠ 该命令内部是 `git add .`，执行期间任何临时文件都不许进 TsingHua 工作区；
-3. 轮 B（骨干网 + 闸门）开工前必读：核对档 §D2 与 §G 四条防重走、`docs/群间保底连接/方案定稿.md` 结论 15/20–23、执行总纲"总执行顺序"计划单。轮 B 前置含保底轮 1（阶段 0 验证环境），若未跑需先补或并进轮 B 开头。
+3. **下一步不是轮 B，是保底轮 1**（执行总纲步 1.5，08-06 钉死"不并行"）：命令体检（`midr session`/`midr role`/`show midr *` 多处失修）+ 新实验拓扑一份四用（专职引导 / underlay-overlay 真分离 / 分家 rep 双会话预演 / BGP 保活验证）。它产出的正是轮 B 要用的验证环境。**谁来做（续同会话 / 新会话 / 用户手动）按总纲要求在轮 A 汇报时当场拍板。**
+4. 轮 1 顺带触发两件事：**8212 专题**（真分离拓扑最可能暴露它，一旦观察到 LS 不通就地做；硬期限是交付前）与**后备三项重评**（保活深化 / 分家四件 / 骨干自动化，输入都来自轮 1 的 ③④）。
+5. 再之后才是轮 B（骨干网 + 闸门），开工前必读：核对档 §D2 与 §G 四条防重走、`docs/群间保底连接/方案定稿.md` 结论 15/20–23、执行总纲"总执行顺序"计划单。
 
 ## 6. 新会话开场白（粘贴用）
 
 ```
-读 @docs/群间保底连接/轮0/交接-轮A执行结果与测试待办.md，执行 §4：跑 cl-test 三个测试。
+读 @docs/群间保底连接/轮0/交接-轮A执行结果与测试待办.md，执行 §4 的验证。
 
 要点：
 - 代码已合并完成（六笔，3a60793..84cdcd0），编译过、工作区干净，别再动代码；
-- 跑前必做 systemctl stop frr，并复查 §4 列的五个脚手架坑；
+- 两套都要跑：netns cl-test 三件套（主流程 + leave_rejoin + session_exclude）
+  与 12 节点 clab 双轮回归；pm-test 免跑；
+- 跑前必做 systemctl stop frr，并复查 §4 列的脚手架坑；clab 若宿主重启过要先
+  --reconfigure 重建 veth+netem，换二进制别 destroy+deploy；
 - ANCHOR 段过不了是预期（等轮 B 闸门），记档不算失败；注意 check_result.sh
   的锚点判据没验 Established，它"过"了也不代表跨群会话真建起来了；
 - 三处我方改动与三个测试的静态交互已核清（§3），无需重查；
