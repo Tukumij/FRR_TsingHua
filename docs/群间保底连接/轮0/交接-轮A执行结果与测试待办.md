@@ -69,6 +69,72 @@ cd frr/midr-test/cl-test
 - **五个脚手架坑跑前必看**：决策 `docs/decisions/midr-bootstrap-resilience.md` §5（teardown 不杀 bgpd／日志 append 致假阳性／`pkill -f` 自杀→用 `[l]ibs` 方括号写法／bgpd.db 全局共享／宿主 FRR 重启自启每轮必查）。
 - **ANCHOR 段过不了是预期，不算失败**：跨群会话建不成——PEER_REQUEST 接收侧"目标群号 ≠ 我群就丢"未放宽（我方原有规则，只为同群加入设计），属**轮 B 闸门**。`check_result.sh` 的锚点判据只 grep 本端"尝试建连 N"、没验 Established，所以它可能反而"过"——**别把它当成搭桥真的通了**。
 
+### 执行结果（2026-08-07，两套全绿）
+
+环境：宿主 FRR 测前停、测后恢复；clab 因宿主重启过 veth 已丢，先 `--reconfigure` 重建再灌新二进制（bgpd + vtysh 两个，md5 校验一致）。
+
+#### netns cl-test：三件套 + 两个补测
+
+判据一律查事实（`show midr join` / `show midr neighbors`），不采信脚本的日志断言。
+
+| # | 实验 | 结果 | 事实判据 |
+|---|---|---|---|
+| 1 | run_test.sh 主流程 | ✅ PASS | t=125s JOIN 群 1；group-id=1；群 1 五条 Established |
+| 2 | ANCHOR 段 | ❌ **预期失败** | 4 条跨群会话全 `Active (no route)`，0 条 Established |
+| 3 | test_leave_rejoin.sh | ✅ PASS | t≈25s LEAVE；群号清 0、join_phase 回 probing-reps、群 1 会话全拆；**40s 后自动重新 JOIN、5 条 Established**（脚本本身只验到"发起了请求"，此为补验的闭环） |
+| 4 | test_session_exclude.sh | ✅ PASS | 三步全过，Step 3"移出排除名单"照出（我方改动 #5 的落点） |
+| 5 | **补测：改动 #2 正向**（三个测试都没覆盖） | ✅ PASS | `config_group_id=1` 时劣化链路 → CL 照常判 LEAVE → NDS `忽略 LEAVE——本节点手配群号 1`；群号保持 1、5 条会话不动。与 #3（`=0` 走完整 LEAVE）构成旧败新过对照 |
+| 6 | 补测：改动 #5 幂等分支 | ✅ PASS | 会话已是 overlay 时再敲 `midr session` → `已存在…已确保形态一致`，会话不受损 |
+
+**ANCHOR 失败的因果链已坐实**（比原推测更硬）：newnode 发的 PEER_REQUEST 带自己的群号 1 → 对端 `ignoring PEER_REQUEST from 10.0.99.1 (target group 1, ours 2/3)` → 重传 5 次放弃。**环境因素已排除**：newnode 有默认路由、PM 对 50ms 侧探测实测通。
+
+**check_result.sh 假 PASS 实证**：它见"尝试建连 4"即报 `PASS: anchor connections established to all 4 candidates ✓`，而事实 0 条 Established。§4 的警告成立。
+
+#### clab 12 节点双轮
+
+| 轮 | 结果 | 判据 |
+|---|---|---|
+| 轮 A（JOIN） | ✅ PASS | RECOMMEND 群 1（rtt=181us）**≠ 目录首条群 3**；t0+120s JOIN 群 1；group-id=1、5 条 Established；反证 `st_loss=1.000` 0 次、冒充键探测 0 次 |
+| 轮 B（CREATE） | ✅ PASS | RECOMMEND 仍选群 1；`群 1 仅 3/5 条好链路，CREATE 新群 4`；group-id=4 |
+| ANCHOR（两轮） | ❌ 预期失败 | 同 netns |
+
+**c-8（留群阈值封顶）拿到两级实证**。交接文档只说"正该在 12 节点环境验"没说验法——验法是盯**非代表的群 1 成员**：
+
+- 群 1 五台：g1b `仍有 4/4 条好链路（认识 4 个邻接节点），留群`；无 c-8 则 `4 < 5` 当场判退
+- 群 1 减到三台：g1b 连续 `2/2 条好链路，留群`；无 c-8 则小群每 30s 判一次退群、集体散伙（正是其注释所述"群越小越先散伙"）
+- 边界正确：**入群**仍用绝对阈值（轮 B 的 `3/5`），只有**留群**封顶（`2/2`），两者未互相污染
+
+**改动 #2 在轮 B 挡住了一次竞态判退**（真实回归中自然浮现，非构造）：停 g1d/g1e 后出现窗口——PM 探测失败感知快于节点表 15s expire，分子已掉、分母仍是旧值，g1b 于 20:00:08 判 `3/5 → LEAVE`、20:00:38 判 `2/3 → LEAVE`，两次均被 `忽略 LEAVE——本节点手配群号 1` 挡住（g1b 的 frr.conf 静态配了群号），群 1 三台得以保持完整、轮 B 判据成立。
+
+> **口径澄清（08-07 讨论后修正，别把这条当普适正确性收益）**：改动 #2 有两个独立价值，适用范围相反。① **省一次无谓拆会话+重建**（原始设计目的，决策 §5.2）——群越大拆得越多，**大群收益大**；② **挡住上述竞态**——**只对小群成立**：大群（如 20 台死 2 台）窗口期内 good_links 仍 ≥5，压根不会判 LEAVE，碰不到这个竞态。原稿"救了场"的说法夸大了②的普适性。
+
+#### 顺带记档（本轮不改，留后续轮次）
+
+1. **量具不准**：LEAVE 后 `show midr join` 的 `Members linked` 未清零（显示 5，而会话表已空）→ 进保底轮 1 命令体检清单。
+2. **CL 视图与会话计数口径差**：补测时 CL 报"认识 4 个邻接节点"而 `show midr neighbors` 有 5 条 Established（g1b 刚重建会话、`is_adjacent` 未同步）→ 轮 B 台账判据若用这两个数需注意口径。
+3. **CL 侧一条三级链条**（轮 A 实测 + 08-07 讨论厘清；本轮不改，是否反馈 zhc 待轮 C 定）——小群一旦被判退就再也回不来：
+   - ① **判退带随机性**：留群判定的分子（PM 指标）与分母（节点表 `total_adjacent`）来自两个更新速度不同的数据源。expire 窗口 15s、PERIODIC_SYNC 周期 30s，撞上就判退、没撞上就 `2/2 留群`——同一物理事件（两台机器下线）的输出随定时器相位摇摆。
+   - ② **退了回不去**：入群阈值 5 **不封顶**（c-8 只封顶留群），小群成员数本就 <5，重走 join 必转 CREATE；且 RECOMMEND 只按代表链路质量选群、不看群规模，探完成员不够也**不回退次优群**（`bgp_midr_cl.c:342` zhc 自注"当前不支持次优代表重试流程"）。
+   - ③ **永久孤立**：CREATE 后自任代表，被 PERIODIC_SYNC 第一道守卫「本节点是群代表，跳过退群判定」短路而不再评估；成员数 1 又吸不到新节点（新节点探它只得 1 条好链路，必然另起 CREATE）。合群逻辑无人实现。
+
+   本次靠改动 #2 兜住①（限配了静态群号的节点，**没配的没有这道保险**）。①② zhc 代码里有注释自认待办，③ 未见任何记录。
+
+   **⊕ 补充两条（08-07 讨论追加，比上面三级更要紧）**：
+
+   - **④ 入群是个死锁——群永远长不出来**：要 JOIN 群 X 得先有 ≥5 条好链路，而 X 的成员只能靠别人 JOIN 增加，**先有鸡还是先有蛋**。查证：`MIDR_DECISION_JOIN` 全代码只有一个产生点（`bgp_midr_cl.c:360`），条件 `good_links >= 5` 无封顶无例外（封顶只在留群那条路）。于是新节点接连到来时会**每人建一个单节点群**：X1 探现有群都不够 5 → CREATE 群 N；X2 探（含只有一台的群 N）仍不够 → CREATE 群 N+1……**唯一的种子来源是静态配置 `midr group-id`**——clab 群 1 那 5 台是 frr.conf 写死的，newnode 能 JOIN 成功正因为群开局就有 5 台，不是长出来的。**当前 CL 只支持"群事先规划好"的部署，不支持自组织成群。** 这条是主路径上的设计缺口，比①②③三条边界情况都值得反馈。
+   - **① 的窗口在换 BGP 保活后会变大**：MIDR 自己的 keepalive+expire 将随第二组合并删除、改用 BGP 原生保活，届时"多久发现对方死"由 holdtime 决定（默认 180s）。留群判定每 30s 一次，180s 窗口内会判 6 次——**比现在 15s 撞一半概率更糟**。此条不会随合并自动消失，反要盯 holdtime 定多少（轮 1 实验 ④ 顺带测）。
+
+   > 附带澄清（讨论中厘清）：②说的"回不来"不是"回不到原群"——退群本就是为了离开原群，那不是问题；真正的问题是**退群后去不了任何有意义的群，只能自建单节点群**，而这一条完全由 ④ 决定。
+4. **PEER_REQUEST 放弃时的 warn 文案误导**：写"请检查本端到 X 的 underlay 路由"，实际原因是对端闸门拒绝。轮 B 放宽闸门后该场景消失，但文案本身值得改。
+5. **teardown.sh 的 pkill 会杀掉调用它的命令链**（本次实测 exit 144）—— `midr-bootstrap-resilience.md` §5 坑 3 的直接复现，`cd` 与 `teardown` 务必分两条命令。
+6. clab 下 vtysh 报 `frr.conf processing failure: 11` 是通用噪声（frr.conf 内无 wlk traceroute 命令；MIDR 配置全部生效，**不是**手册坑 3 的"目录空空"症状）。
+7. 两套环境下 ANCHOR "尝试建连 4"最终都只余 2 条 Active 残留（rep 那两条被 CREATE/LEAVE 的 detach 清掉），非新问题，记以备轮 B 对照。
+
+#### 执行中遇到的两个环境前提（下次照做）
+
+- **`test_session_exclude.sh` 调裸 `vtysh`，命中的是系统那个**（apt 装的官方 FRR 10.5.0，不含 MIDR）→ 跑前把仓库 vtysh 前置进 PATH。同"换二进制要连 vtysh 一起换"的机制：vtysh 自带编译期命令表，解析不过就不转发给 bgpd。
+- **三个测试顺序不能反**：`test_session_exclude.sh` 的 Step 2 会把 `config_group_id` 设成 1，而"配置群号非 0 就忽略 LEAVE"正是改动 #2 —— 反着跑会让 `test_leave_rejoin.sh` 必然失败。§4 给的顺序正确，原因比文档所述更强。
+
 ## 5. 跑完之后
 
 1. 测试结论补记本文档；
