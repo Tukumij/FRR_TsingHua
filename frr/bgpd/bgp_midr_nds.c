@@ -1363,6 +1363,57 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 			      create_gid);
 		break;
 	}
+	case MIDR_DECISION_REP_ELECT:
+		/*
+		 * doc/change.md A1：本节点当选群代表。CL 判定算法尚未实现（稳
+		 * 态优化待办），这里先接好 NDS 侧执行：幂等检查（已是代表则短
+		 * 路，避免重复置位/重复通告）→ 置 GROUP_REP 位 → 通告全网
+		 * （set_capability 内部发 Node NLRI）。能力位只改自己的，
+		 * ownership 无碍。
+		 */
+		if (mi->local_capabilities & MIDR_CAP_GROUP_REP) {
+			MIDR_LOG("MIDR I-7：REP_ELECT 但本节点已是群代表，忽略");
+			break;
+		}
+		/*
+		 * 【我方补】群号 0 不得当代表：引导节点按约定就挂群号 0，一个
+		 * "群 0 的代表"会替并不存在的群应答 MEMBER_LIST 请求，还会被
+		 * midr_rep_candidates 推导进代表名录、污染每个新节点收到的目录。
+		 * 告警而非静默忽略：走到这里多半是 CL 侧判据漏了群号有效性。
+		 */
+		if (mi->local_group_id == 0) {
+			zlog_warn("MIDR I-7：拒绝 REP_ELECT——本节点当前无群号（群 0 不得设代表）");
+			break;
+		}
+		midr_nds_set_capability(bgp, mi->local_capabilities |
+					      MIDR_CAP_GROUP_REP);
+		MIDR_FLOW_LOG("MIDR I-7：REP_ELECT 群 %u，本节点当选代表",
+			      mi->local_group_id);
+		break;
+	case MIDR_DECISION_REP_RESIGN:
+		/*
+		 * doc/change.md A1：本节点卸任群代表。幂等检查（已不是代表则
+		 * 短路）→ 清 GROUP_REP 位 → 通告全网。
+		 */
+		if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP)) {
+			MIDR_LOG("MIDR I-7：REP_RESIGN 但本节点当前不是群代表，忽略");
+			break;
+		}
+		midr_nds_set_capability(bgp, mi->local_capabilities &
+					      ~MIDR_CAP_GROUP_REP);
+		/*
+		 * 【我方补】清位只改能力位，而组装 REP_LIST_RESP 的来源一
+		 * （mi->rep_dir 全量排前）【不看能力位】——名录里若还留着自己
+		 * 那条，卸任后仍会对外宣称自己是代表。按 (本群, 本机 transport)
+		 * 删掉自己那条。只做这一刀：来源一/来源二的整体结构留到对接第
+		 * 二组、来源二改成从他们视图取数时一起审视（核对档 A-3 乙）。
+		 */
+		if (mi->local_transport_addr.s_addr != INADDR_ANY)
+			midr_rep_dir_del(bgp, mi->local_group_id,
+					 mi->local_transport_addr);
+		MIDR_FLOW_LOG("MIDR I-7：REP_RESIGN 群 %u，本节点卸任代表",
+			      mi->local_group_id);
+		break;
 	}
 }
 
