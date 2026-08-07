@@ -112,7 +112,7 @@ cd frr/midr-test/cl-test
 
 #### 顺带记档（本轮不改，留后续轮次）
 
-1. **量具不准**：`show midr join` 的 `Members linked` 是历史快照、只在 JOIN 时写一次（LEAVE/换组/CREATE 都不更新，实测退群后仍显示 5 而会话表已空）→ 修法已定为轮 1 C-11，详见 `轮1/轮1执行计划.md` §1.3 盲区 4。
+1. **量具不准**：`show midr join` 的 `Members linked` 是历史快照、只在 JOIN 时写一次（LEAVE/换组/CREATE 都不更新，实测退群后仍显示 5 而会话表已空）→ 修法已定为轮 1 C-10，详见 `轮1/轮1执行计划.md` §1.3 盲区 4。
 2. **CL 视图与会话计数数的不是一个东西**：CL 数同群且 `is_adjacent` 的成员，`show midr neighbors` 数已建立的会话、不看该标记。补测时 CL 报 4、neighbors 显示 5，**成因是 `midr session` 手配的会话不置 `is_adjacent`**（`no midr session` 会清、重建时不置回，都走 `midr_ctrl_connect`）——**长期保持，不是暂时没同步**。轮 B 台账判据若用这两个数需注意口径；详见 `轮1/轮1执行计划.md` §1.3 盲区 5。
 3. **CL 侧：群长不出来（入群死锁）**——轮 A 实测 + 08-07 讨论定性；本轮不改，反馈内容以 `轮0/核对-zhc改动逐处.md` 为准。
 
