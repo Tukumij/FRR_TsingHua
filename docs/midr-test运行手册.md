@@ -146,6 +146,8 @@ grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
 | 7 | **cl-test 旧日志致假 PASS** | 新一轮 t=0 就报 `✓ JOIN detected` | `run_test.sh` 只 `mkdir -p logs` 不清旧日志（脚本内确认），check 靠 grep JOIN 行——上轮的 JOIN 行会被当本轮命中。跑前 `rm -f logs/*.log`（清理三件套） |
 | 8 | pkill 自杀 | 清理命令把自己/父脚本一起杀 | 用方括号写法 `pkill -9 -f "[l]ibs/bgpd"`（`[l]` 使模式不匹配 pkill 命令行本身）；不带方括号的 `libs/bgpd` 会自匹配 |
 | 9 | **bgpd.db 全局共享** | 种子表跨实例/跨轮污染，自举误触发 | 9 实例 + 宿主 FRR 共用 `/var/lib/frr/bgpd.db` 的 `midr_bootstrap_seed`；测完清：`sqlite3 /var/lib/frr/bgpd.db 'DELETE FROM midr_bootstrap_seed;'` |
+| 10 | **`test_session_exclude.sh` 调裸 `vtysh`** | 命令全报错，测试必失败 | 裸 `vtysh` 命中系统 `/usr/bin/vtysh`——那是 apt 装的官方 FRR（10.5.0），**不含 MIDR 任何命令**。跑前把仓库 vtysh 前置进 PATH：`PATH=<repo>/frr/vtysh/.libs:$PATH`（同"换二进制要连 vtysh 一起换"的机制：vtysh 自带编译期命令表，解析不过就不转发给 bgpd） |
+| 11 | **三个测试顺序不能反** | `test_leave_rejoin.sh` 必失败 | `test_session_exclude.sh` 的 Step 2 会把 `config_group_id` 设成 1，而"配置群号非 0 就忽略 LEAVE"是既有语义，反着跑 leave_rejoin 永远等不到退群。顺序固定：`run_test.sh` → `test_leave_rejoin.sh` → `test_session_exclude.sh` |
 
 ## 5. 与 TsingHua 10 节点 clab 老回归的关系
 
