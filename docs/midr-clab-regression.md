@@ -108,8 +108,8 @@ sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" 
 > 触发时刻完全由手敲命令决定，debug 早开晚开都不会错过日志。
 
 > **种子自举会抢跑（§8.31，实测确认）**：newnode 之前入过网、把 g1a（BOOTSTRAP 位）写进了
-> 种子库，restart 后 **10s** 三守卫全过（有种子/无群号/无人工命令）会**自动**发起 join——
-> 手敲的 bootstrap 命令此时只是"已有在途加入，仅入列"。对判据无影响（目标同为 g1a），
+> 种子库，restart 后 **10s**（等网络就绪）两道守卫全过（有候选／无人工命令抢先）会**自动**
+> 发起 join——手敲的 bootstrap 命令此时只是"已有在途加入，仅入列"。对判据无影响（目标同为 g1a），
 > 但 ① debug 开晚于 10s 会错过 rep 段日志（此时可用 `PM I-5: node=10.0.0.x` 回灌行作
 > 真名键探测的等价证据）；② 别被"没敲命令 join 就 in-progress"吓到，这是韧性特性在工作。
 

@@ -534,8 +534,14 @@ DEFUN(midr_bootstrap,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	vty_out(vty, "MIDR: joining via bootstrap %s AS %u ...\n", argv[2]->arg,
-		asn);
+	/*
+	 * 回显只说"开始加入"，不提具体引导节点——这条命令的语义是【追加候选】
+	 * （§8.32），敲下去未必就是去连你刚填的这个：已有在途 join 时它只是入
+	 * 列排队，无在途时发第一跳的也是候选清单的【首条】（手配按加入顺序排、
+	 * 种子排后），未必是刚敲的这条。具体走了哪条分支、实际在连谁，由
+	 * midr_join_via_bootstrap() 里的两条 FLOW_LOG 记录。
+	 */
+	vty_out(vty, "MIDR: 开始加入\n");
 	midr_join_via_bootstrap(bgp, &su, asn);
 	return CMD_SUCCESS;
 }

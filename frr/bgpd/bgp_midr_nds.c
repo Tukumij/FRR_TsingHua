@@ -2211,13 +2211,35 @@ void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 
 	/* 已有在途 join：只入列不打断——新候选排进清单，failover 轮得到它。 */
 	if (mi->join_intent) {
-		MIDR_FLOW_LOG("MIDR JOIN: 已有在途加入，候选 %pSU 仅入列（现共 %u 个候选）",
-			      su, listcount(mi->bootstrap_list));
+		struct midr_bootstrap_entry *cur =
+			mi->bootstrap_cur ? listgetdata(mi->bootstrap_cur)
+					  : NULL;
+
+		/* 把"实际在连谁"一并记下：命令回显只说"开始加入"，运维要区分
+		 * "我这条生效了没有"就得看这里。 */
+		if (cur)
+			MIDR_FLOW_LOG("MIDR JOIN: 已有在途加入，候选 %pSU 仅入列（现共 %u 条）；当前仍在尝试 %pI4",
+				      su, listcount(mi->bootstrap_list),
+				      &cur->transport);
+		else
+			MIDR_FLOW_LOG("MIDR JOIN: 已有在途加入，候选 %pSU 仅入列（现共 %u 条）",
+				      su, listcount(mi->bootstrap_list));
 		return;
 	}
 
 	/* 开新一轮：表意图、清 failed 标记、游标指表头、向首个候选发第一跳。 */
 	midr_join_round_start(bgp);
+
+	/* 发第一跳的是清单【首条】，未必是刚敲进来的那条（手配按加入顺序排、
+	 * 种子排后），所以把真正的目标记进日志。 */
+	if (mi->bootstrap_cur) {
+		struct midr_bootstrap_entry *first =
+			listgetdata(mi->bootstrap_cur);
+
+		MIDR_FLOW_LOG("MIDR JOIN: joining via %pI4 AS %u（候选清单首条，现共 %u 条）",
+			      &first->transport, first->asn,
+			      listcount(mi->bootstrap_list));
+	}
 }
 
 /*
