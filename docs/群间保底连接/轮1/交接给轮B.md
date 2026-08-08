@@ -10,7 +10,7 @@
 | 命令体检（24 处 `install_element` 全覆盖） | ✅ 产出 `轮1/体检-命令状态表.md`，提交 `b3fd855` |
 | C-6 / C-7 / C-8 / C-10 / C-11 五个小改动 | ✅ 全部旧败新过，提交 `2e1e340` |
 | **C-9 transport 地址自动推导** | ❌ **评估后取消**，见 §3 |
-| 顺手三项（08-09） | ✅ `midr rep group` 加引导节点守卫、加可选 `router-id`；`show midr reps` 下半段只对引导节点显示 |
+| 收尾顺手（08-09） | ✅ `midr rep group` 加引导节点守卫 + 可选 `router-id`、`show midr reps` 下半段只对引导节点显示（`6c86b6f`）；`midr bootstrap` 回显纠正 + 文档纠错七处（`5d2e398`） |
 
 原计划的"六个小改动"实为五个 + 一个取消。①②④ 搭台子与保活实验早已挪轮 B、③ 分家预演已删除（08-08 收窄，总纲已记）。
 
@@ -28,7 +28,7 @@
 
 编译零新增告警（`bgp_midr_nds_vty.o` 干净；`bgp_midr_pm.c` 那两条 `-Wbad-function-cast` 是既有的，本轮未碰 PM）。
 
-**改动只落在一个文件** `bgpd/bgp_midr_nds_vty.c`（+120 / −3），无新增文件，`subdir.am` 未动。
+**这五项只落在一个文件** `bgpd/bgp_midr_nds_vty.c`（+120 / −3）。⚠ 但**整个轮 1 动过三个文件**——收尾那两笔另外改了 `bgpd/bgp_midr_nds.c`（bootstrap 两分支日志）与 `containerlab/configs-midr/g1a/frr.conf`（群 2 那条加 `router-id`）。全程无新增文件，`subdir.am` 未动。
 
 ## 3. C-9 取消：结论与查实的两条事实
 
@@ -42,18 +42,32 @@
 
 → 今后若再有人提"不配 transport 等于操作事故、加个兜底吧"，先看这两条。**现状维持：transport 必须显式配。**
 
-## 4. lab 当前状态（轮 B 开工必读）
+## 4. lab：开工直接重建，别接着用上一轮的状态
 
-- **宿主关过两次机，veth 丢过两次**，均用 `clab deploy -t containerlab/midr-join.clab.yaml --reconfigure` 重建 + 按总纲规矩 4 的 cp 循环灌二进制。开工先 `ip -br addr` 自检有无 `eth1+`。
-- 容器内 bgpd 与 vtysh 都是 08-09 收尾后重编的。⚠ `midr rep group` 改过命令字符串，**vtysh 必须跟 bgpd 一起拷**，否则 frr.conf 那行静默灌失败。
-- **newnode 已入群 1**，不是文档基线写的"未入网"。原因是种子自举（§5 第 1 条），重启也回不去。要回基线：
-  ```bash
-  docker exec clab-midr-join-newnode sqlite3 /var/lib/frr/bgpd.db "delete from midr_bootstrap_seed;"
-  docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh restart
-  ```
-- **测试残留（无害）**：g1a 内存里有一条 `10.99.0.98` 的会话排除记录（体检验 `no midr session` 时留下，不跨重启）。
-- **既有现象、非本轮造成**：newnode 挂着 4 条跨群 `Active` 僵尸会话（join 期 ANCHOR 跨群评估发起、对端从未配置故永不 Established）。归轮 B（结论 20 台账 / 结论 23 死心拆除）。
-- 全网 12 台节点表各 12 条、群号正确（g1×5=1、g2×3=2、g3×3=3、newnode=1）。
+轮 1 期间 lab 被反复折腾（宿主关机三次、验证时留过手配候选和测试垃圾）。**上一轮的状态不值得研究、也不该当基线**，照下面重来一遍最省事：
+
+```bash
+cd /home/scripts/TsingHua
+# 1. 自检数据面（宿主重启过 veth 就没了）
+docker exec clab-midr-join-g1a ip -br addr | grep eth1
+# 2. 没有 eth1+ 就重建（netem 会一起恢复）
+clab deploy -t containerlab/midr-join.clab.yaml --reconfigure
+# 3. 灌二进制
+cd frr && for n in g1a g1b g1c g1d g1e g2a g2b g2c g3a g3b g3c newnode; do
+  c=clab-midr-join-$n
+  docker cp bgpd/.libs/bgpd   $c:/usr/lib/frr/bgpd
+  docker cp vtysh/.libs/vtysh $c:/usr/bin/vtysh
+  docker exec -u root $c /usr/lib/frr/frrinit.sh restart
+done
+```
+
+⚠ **bgpd 和 vtysh 两个都要拷** —— 轮 1 改过 `midr rep group` 的命令字符串，只换 bgpd 会让 frr.conf 那行**静默**灌失败。
+
+⚠ **newnode 重建后会自己入群**（种子自举，§5-1）。要"未入网"基线，先清种子表再重启它：
+
+```bash
+docker exec clab-midr-join-newnode sqlite3 /var/lib/frr/bgpd.db "delete from midr_bootstrap_seed;"
+```
 
 ## 5. 体检溢出、轮 B 要当心的四条
 
@@ -65,7 +79,7 @@
    - **下半段** `Local rep directory` = 本地目录 `rep_dir`，**08-09 起只对引导节点显示**（普通节点上它是 join 那一刻收来的死快照，无刷新无老化，展示只会被误读成"这是配的"）。
    - 下半段的 `rid` 列：手配时带了 `router-id` 参数就有值，没带则为 `-`——应答 REP_LIST 时虽会按 transport 反查真名，但**只填进发出去的报文、不回写本地条目**。所以 `-` 不代表出错。
 
-完整状态表与红线表见 `轮1/体检-命令状态表.md`（§2 状态表 / §3 红线表 / §4 只记档不修 6 条 / §7 lab 状态）。
+完整状态表与红线表见 `轮1/体检-命令状态表.md`（§2 状态表 / §3 红线表 / §4 只记档不修 7 条 / §7 lab 状态）。
 
 ## 6. 轮 B 装什么（照总纲，此处只留指针）
 
