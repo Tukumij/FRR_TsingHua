@@ -315,13 +315,51 @@ DEFUN(midr_role_group_rep,
       "Act as a group representative\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	struct bgp_midr_nds *mi;
+	struct midr_node_entry *ne;
 
 	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
+	mi = bgp->midr_nds_info;
 
-	midr_nds_set_capability(bgp, bgp->midr_nds_info->local_capabilities |
+	/*
+	 * C-8：两道守卫。
+	 *
+	 * 【这条命令为什么是鸡肋】换届机制没实现、CL 选举是 stub（CL 侧一处
+	 * 都不发 REP_ELECT），所以它现在唯一的正当用途是"僵尸群救场"——群里
+	 * 代表没了、CL 又选不出新的，运维手动顶一个上去。它不是常规工具，
+	 * 常规路径是任务甲的角色自动推导（按能力位）。
+	 *
+	 * 守卫①：群号为 0 拒绝。与轮 A 给 I-7 REP_ELECT 分支加的那道一致
+	 * （bgp_midr_nds.c 内 REP_ELECT）——引导节点群号就是 0，"群 0 的代表"
+	 * 会污染 rep 目录与名录。
+	 *
+	 * 守卫②：群里已有代表则拒绝。换届没落地时再指一个，除了造出双代表
+	 * 没有别的用处。跳过自己，所以重复敲仍然幂等。
+	 * 【何时该放开第②道】等 CL 真会发 REP_ELECT / REP_RESIGN（选举、换届
+	 * 落地）之后，"手动指定第二个代表"才有正当场景（例如运维强制换届），
+	 * 届时应改成"告警但允许"，而不是继续拒绝。
+	 */
+	if (mi->local_group_id == 0) {
+		vty_out(vty,
+			"%% 本节点当前无群号（群 0 不得设代表）——先配 `midr group-id <N>`\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	frr_each (midr_node_hash, &mi->global_view->nodes, ne) {
+		if (ne->is_self || ne->group_id != mi->local_group_id)
+			continue;
+		if (!midr_node_is_group_rep(ne))
+			continue;
+		vty_out(vty,
+			"%% 群 %u 已有代表 %pI4——当前不支持双代表（CL 换届落地前，本命令只留给僵尸群救场）\n",
+			mi->local_group_id, &ne->node_id.u.prefix4);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	midr_nds_set_capability(bgp, mi->local_capabilities |
 					     MIDR_CAP_GROUP_REP);
 	vty_out(vty, "MIDR role group-rep set\n");
 	return CMD_SUCCESS;
@@ -816,6 +854,7 @@ DEFUN(show_midr_neighbors,
 	struct listnode *node;
 	char caps_buf[64];
 	bool any = false;
+	unsigned int established = 0;
 
 	if (!bgp) {
 		vty_out(vty, "%% No BGP instance found\n");
@@ -846,6 +885,8 @@ DEFUN(show_midr_neighbors,
 			continue;
 
 		any = true;
+		if (peer->connection->status == Established)
+			established++;
 
 		/*
 		 * 按对端 router-id 反查节点表：节点表以 node_id(router-id) 为键，
@@ -896,8 +937,20 @@ DEFUN(show_midr_neighbors,
 			vty_out(vty, "%-10s %s\n", "n/a", "n/a");
 	}
 
-	if (!any)
+	if (!any) {
 		vty_out(vty, "%% No MIDR (BGP-LS) sessions\n");
+		return CMD_SUCCESS;
+	}
+
+	/*
+	 * C-11：口径说明必须落在输出里——排查的人看终端不翻文档。
+	 * 本表列的是"激活了 BGP-LS 的 peer"，不区分建没建起来：拆过又被对端
+	 * 重连的、跨群 ANCHOR 探测留下的，都会以非 Established 状态长期挂在
+	 * 表内。数"有几条会话可用"必须看下面这个数，不能数行数。
+	 */
+	vty_out(vty,
+		"共 %u 条已建立会话（State 非 Established 的行也在表内，别按行数计）\n",
+		established);
 
 	return CMD_SUCCESS;
 }
@@ -930,6 +983,7 @@ DEFUN(show_midr_join,
 	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_ctrl_pending *pend;
+	char anchor_buf[32];
 
 	if (!bgp || !bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
@@ -964,6 +1018,17 @@ DEFUN(show_midr_join,
 		midr_join_phase_str(mi->join_phase));
 	vty_out(vty, "Local group-id : %u\n", mi->local_group_id);
 	/*
+	 * C-6：配置群号（`midr group-id N` 的值），与上面的运行值分离——CL 的
+	 * JOIN/CREATE 只改运行值（local_group_id），配置值不动。两值不同时才
+	 * 看得出"手配群号不听 CL 退群"那道守卫是否生效，故必须能单独看到。
+	 * 未配时字段值为 0，直接印 0 会跟"群 0"（引导节点的合法群号）混淆，
+	 * 故印 "-"。
+	 */
+	if (mi->config_group_id)
+		vty_out(vty, "Configured gid : %u\n", mi->config_group_id);
+	else
+		vty_out(vty, "Configured gid : -\n");
+	/*
 	 * join_group_id 记的是"正在评估/加入的候选群"（RECOMMEND 阶段选定），
 	 * 不是"已加入的群"——真身永远看 Local group-id。原名 "Joined group"
 	 * 会误导：CL 走 CREATE 分支自建群时二者不同（候选 2 / 实建 4）。
@@ -972,7 +1037,59 @@ DEFUN(show_midr_join,
 	if (mi->join_group_id)
 		vty_out(vty, "Target group   : %u (加入中的候选群)\n",
 			mi->join_group_id);
-	vty_out(vty, "Members linked : %u\n", mi->join_members);
+	/*
+	 * C-7：正在评估的两个备选群（ANCHOR 候选）。join 的 RECOMMEND 阶段由
+	 * CL 回灌进 anchor_group_id[2]，NDS 据此向这两个群的代表发
+	 * MEMBER_LIST_REQ 限时探测，探完发 ANCHOR_PROBE_DONE 交 CL 重选。
+	 * ⚠ 与上面的 Target group 不是一回事：那个是已选定、正在加入的候选群；
+	 * 这两个是仍在评估、尚未选中的次优群。
+	 * 槽位值 0 = 该槽无候选；两槽皆空印 "(none)"——0 本身是合法群号，
+	 * 不能拿它当"没有"。
+	 */
+	if (mi->anchor_group_id[0] && mi->anchor_group_id[1])
+		snprintf(anchor_buf, sizeof(anchor_buf), "%u, %u",
+			 mi->anchor_group_id[0], mi->anchor_group_id[1]);
+	else if (mi->anchor_group_id[0])
+		snprintf(anchor_buf, sizeof(anchor_buf), "%u",
+			 mi->anchor_group_id[0]);
+	else if (mi->anchor_group_id[1])
+		snprintf(anchor_buf, sizeof(anchor_buf), "%u",
+			 mi->anchor_group_id[1]);
+	else
+		snprintf(anchor_buf, sizeof(anchor_buf), "(none)");
+	vty_out(vty, "Anchor cands   : %s\n", anchor_buf);
+
+	/*
+	 * C-10：改实时统计（原先直接印 mi->join_members）。那是个死数——唯一
+	 * 写入点在 I-7 的 JOIN 分支，只在 JOIN 成功那一刻写一次，之后 LEAVE /
+	 * 换组 / CREATE 都不回写（实测：拆掉两台同群会话后实际只剩 3 条，它
+	 * 仍显示 5）。join_members 字段本身保留，只是不再拿它当显示源。
+	 *
+	 * 三级判定：
+	 *  ① join 进行中 → 不给数字。learn_member 会在 join 那 60s 给候选群
+	 *     成员提前置 is_adjacent（为让 CL 统计得到，bgp_midr_ctrl.c 中有意
+	 *     设计），此刻数出来的既不是"已入群成员"也不是"已建会话"，任何
+	 *     数字都似是而非。
+	 *  ② 运行群号为 0（未入群）→ 无"同群"可言，印 "-"。
+	 *  ③ 稳态 → 实时遍历节点表：同群 ∧ 已邻接 ∧ 非自己。
+	 * 不复用 midr_group_members()：它不看 is_adjacent，复用还得再过滤一遍。
+	 */
+	if (mi->join_phase != MIDR_JOIN_IDLE) {
+		vty_out(vty, "Members linked : (加入中，请稍候)\n");
+	} else if (!mi->local_group_id) {
+		vty_out(vty, "Members linked : -\n");
+	} else {
+		struct midr_node_entry *ne;
+		unsigned int linked = 0;
+
+		frr_each (midr_node_hash, &mi->global_view->nodes, ne) {
+			if (ne->is_self || !ne->is_adjacent)
+				continue;
+			if (ne->group_id == mi->local_group_id)
+				linked++;
+		}
+		vty_out(vty, "Members linked : %u (同群且已邻接)\n", linked);
+	}
 
 	vty_out(vty, "Pending ctrl requests:\n");
 	if (!mi->ctrl_pending || list_isempty(mi->ctrl_pending)) {
