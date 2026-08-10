@@ -96,6 +96,40 @@ DEFUN(midr_group_id,
 /* "neighbor"一词让人误当配邻接/加群命令，实际它只造会话不碰账）        */
 /* ------------------------------------------------------------------ */
 
+/*
+ * 运维规范的命令层提醒（2026-08-11 半边残留评审定案，执行计划答疑 93）：
+ * `midr session` / `no midr session` **一律双端对称执行**。
+ *
+ * 为什么要在回显里喊这一嗓子：这两条命令都只动本机那半边。单边配 → 对端不知
+ * 情、不回配，本机半边永远停在 Active；单边拆 → 对端那半边成了没人管的僵尸
+ * （它既不会重连也不会自己消失）。这类"单侧残留"没有便宜的自动解法，评审定案
+ * 是**先用运维规范治源头**，代码侧只做兜底（B2 提前死心治"对方活着且拒我"、
+ * B1 断连老化治"对方活着但单侧退出"，后者归批 5）。
+ */
+#define MIDR_SESSION_SYMMETRY_HINT                                             \
+	"%% 提醒：本命令只改本机这一侧。请在对端对称执行，否则会留下单侧半边会话\n"
+
+/*
+ * 把 `[no] midr session <IP>` 的入参地址解析成 router-id。
+ *
+ * 排除名单以 router-id 为键（08-11 批 2，Q2：排除记的是"这个人别再连"，改
+ * transport 不该让拉黑失效），而这三条命令的入参是地址，故需要这层翻译。两个
+ * 来源，按可靠性排序：
+ *   ① `peer->remote_id` —— 对端 OPEN 报文里报的真名，会话起来过就一定准；
+ *   ② 节点表按 transport 反查 —— 会话没起来时的回落（对端 NLRI 仍可能经别的
+ *      路径泛洪到本机）。
+ * 都拿不到返回 0，调用方须告警并跳过排除动作（宁可不落表，也不拿地址当 rid
+ * 混进以 router-id 为键的表里——那正是换键要根治的病）。
+ */
+static struct in_addr midr_vty_rid_for_session_addr(struct bgp *bgp,
+						    struct in_addr addr,
+						    struct peer *peer)
+{
+	if (peer && peer->remote_id.s_addr != INADDR_ANY)
+		return peer->remote_id;
+	return midr_nds_rid_by_transport(bgp, addr);
+}
+
 DEFUN(midr_session,
       midr_session_cmd,
       "midr session A.B.C.D remote-as (1-4294967295)",
@@ -129,21 +163,23 @@ DEFUN(midr_session,
 	peer = peer_lookup(bgp, &su);
 	if (peer) {
 		if (midr_nds_peer_is_overlay(peer)) {
+			struct in_addr rid = midr_vty_rid_for_session_addr(
+				bgp, su.sin.sin_addr, peer);
+
 			/* 已是 MIDR 自建会话：幂等重整形（同值短路、不 reset），不改 AS。 */
 			midr_nds_ctrl_setup_overlay_peer(bgp, peer);
 			/* 本路径命令【成功】，同样是运维显式意图 → 一并解除排除
-			 * （见下方 peer_remote_as 前那段注释）。 */
-			midr_nds_session_exclude_del(bgp, su.sin.sin_addr);
+			 * （见下方 peer_remote_as 前那段注释）。排除名单以 rid 为键。 */
+			if (rid.s_addr != INADDR_ANY)
+				midr_nds_session_exclude_del(bgp, rid);
 			/* 台账家规②：运维点名 → 记 MANUAL（粘性，之后自动流程
 			 * 不改写它的原因）。会话已存在也照记——记账不看去重。 */
 			midr_nds_ledger_note(bgp, su.sin.sin_addr,
-					     MIDR_SESSION_MANUAL,
-					     midr_nds_rid_by_transport(
-						     bgp, su.sin.sin_addr),
-					     0);
+					     MIDR_SESSION_MANUAL, rid, 0);
 			vty_out(vty,
 				"MIDR session %s 已存在（MIDR overlay 会话），已确保形态一致\n",
 				argv[2]->arg);
+			vty_out(vty, "%s", MIDR_SESSION_SYMMETRY_HINT);
 			return CMD_SUCCESS;
 		}
 		/* 运维会话占用该地址：拒绝接管（运维优先，绝不动它）。 */
@@ -169,8 +205,22 @@ DEFUN(midr_session,
 	 * 实际该节点已能被自动流程连回来（副作用先于校验）。挪到守卫之后，只在
 	 * 命令真要往下走时才解除；守卫里"已是 overlay 会话"那条【成功】路径另
 	 * 补了一次。
+	 *
+	 * 排除名单以 router-id 为键（08-11 批 2）：这条路径上 peer 尚未建立
+	 * （下面才 peer_remote_as），只能靠节点表反查。查不到就解除不了——告警
+	 * 说清楚，别让运维以为拉黑已经撤了。
 	 */
-	midr_nds_session_exclude_del(bgp, su.sin.sin_addr);
+	{
+		struct in_addr rid = midr_vty_rid_for_session_addr(
+			bgp, su.sin.sin_addr, NULL);
+
+		if (rid.s_addr != INADDR_ANY)
+			midr_nds_session_exclude_del(bgp, rid);
+		else if (midr_nds_session_blacklist_nonempty(bgp))
+			vty_out(vty,
+				"%% 注意：查不到 %s 的 router-id（节点表里没有它），无法解除可能存在的排除记录；会话照建，但自动重收敛仍可能被排除名单挡住\n",
+				argv[2]->arg);
+	}
 
 	ret = peer_remote_as(bgp, &su, NULL, &asn, AS_EXTERNAL, NULL);
 	if (ret != 0) {
@@ -192,6 +242,7 @@ DEFUN(midr_session,
 			     midr_nds_rid_by_transport(bgp, su.sin.sin_addr), 0);
 
 	vty_out(vty, "MIDR session %s AS %u created\n", argv[2]->arg, asn);
+	vty_out(vty, "%s", MIDR_SESSION_SYMMETRY_HINT);
 	return CMD_SUCCESS;
 }
 
@@ -219,6 +270,7 @@ DEFUN(no_midr_session,
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	union sockunion su;
 	struct peer *peer;
+	struct in_addr excl_rid;
 
 	if (str2sockunion(argv[3]->arg, &su) < 0) {
 		vty_out(vty, "%% Invalid IP address: %s\n", argv[3]->arg);
@@ -243,6 +295,13 @@ DEFUN(no_midr_session,
 	}
 
 	/*
+	 * 排除名单以 router-id 为键（08-11 批 2），而本命令的入参是地址——**必须
+	 * 在拆会话之前**把 rid 解析出来：peer 一删，peer->remote_id 这个最可靠的
+	 * 来源就没了。
+	 */
+	excl_rid = midr_vty_rid_for_session_addr(bgp, su.sin.sin_addr, peer);
+
+	/*
 	 * S6 清账：按地址反查节点表条目，查到走 detach 全套（停探 + 删 link +
 	 * 清 is_adjacent + 拆会话）；查不到（该地址不对应已知节点）退化为只拆会话。
 	 */
@@ -258,12 +317,23 @@ DEFUN(no_midr_session,
 	 * 持久排除而非临时拔线——运维显式敲这条命令表达"不想再跟这个节点做
 	 * 邻居"，不该被下一次自动重收敛（换组/退群时的 connect_group）悄悄
 	 * 连回来。写名单在 detach 之后，不影响本次清账本身。
+	 * 键 = 上面预先解析好的 router-id（08-11 批 2）。
 	 */
-	midr_nds_session_exclude_add(bgp, su.sin.sin_addr);
-
-	vty_out(vty,
-		"MIDR session %s removed and persistently excluded (use `midr session %s remote-as <ASN>` to reconnect)\n",
-		argv[3]->arg, argv[3]->arg);
+	if (excl_rid.s_addr != INADDR_ANY) {
+		midr_nds_session_exclude_add(bgp, excl_rid);
+		vty_out(vty,
+			"MIDR session %s removed and persistently excluded (rid %pI4; use `midr session %s remote-as <ASN>` to reconnect)\n",
+			argv[3]->arg, &excl_rid, argv[3]->arg);
+	} else {
+		/* 解析不出真名 = 没法记进以 router-id 为键的名单。会话照拆，但
+		 * 必须说清楚"这次没拉黑"——否则运维以为拉黑了，自动重收敛却把它
+		 * 连回来。宁可不落表，也不拿地址冒充 rid 混进表里。 */
+		vty_out(vty,
+			"MIDR session %s removed\n", argv[3]->arg);
+		vty_out(vty,
+			"%% 未能持久排除：查不到该地址对应的 router-id（会话未曾 Established 且节点表中无此节点）。自动重收敛可能把它连回来；待学到该节点后重敲本命令即可拉黑\n");
+	}
+	vty_out(vty, "%s", MIDR_SESSION_SYMMETRY_HINT);
 	return CMD_SUCCESS;
 }
 

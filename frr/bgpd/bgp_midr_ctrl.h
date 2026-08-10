@@ -54,6 +54,23 @@ enum midr_ctrl_msg_type {
 	MIDR_CTRL_ANNOUNCE = 6,	  /* new node -> each candidate member: "this is
 					   * who I am" so it can validate my PM probes.
 					   * One-way, no reply expected. */
+	/*
+	 * B2（2026-08-11 半边残留评审定案，执行计划答疑 93）：接收侧拒绝
+	 * PEER_REQUEST 时回发一包，让发起方**提前死心**——不必盲等 3s×5=15s
+	 * 才靠超时拆掉自己预配的半边。
+	 *
+	 * 新增消息类型不碰"帧不动"红线：红线的准确范围是"PEER_REQUEST 帧不加
+	 * 字段、不为闸门升协议版"；新增一种类型是常规操作（批 3 的
+	 * BOOTSTRAP_LIST 同样是新类型）。协议版本号不动。
+	 *
+	 * 字段语义与 PEER_REQUEST **完全一致**：requester_* 三件恒表示"本包
+	 * 发送者自己"（这里就是拒绝方），target_group = 拒绝方自己的群号。
+	 * 发起方据 requester_transport 去 ctrl_pending 里找"我是不是正朝这个
+	 * 地址发着 PEER_REQUEST"——找不到就丢（防伪，见 midr_ctrl_udp_recv）。
+	 * 拒绝原因不进帧（reserved 保持保留位）：原因写在拒绝方自己的日志里，
+	 * 发起方只需知道"被拒了"。要带原因码时再启用 reserved，届时另议。
+	 */
+	MIDR_CTRL_PEER_REJECT = 7,
 };
 
 /*

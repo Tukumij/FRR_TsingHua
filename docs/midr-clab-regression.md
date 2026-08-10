@@ -82,7 +82,16 @@ sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
 | t0+秒级 | 目录到手 | newnode 日志 `REP_LIST_RESP with 3 reps`；探测键=真名（`start probing 10.0.0.11/32 -> 10.99.0.11` 等三条）；**无** `st_loss=1.000` 假失败行；**无** `rid=0，跳过该条` 告警（08-11 起 rid=0 是异常值） |
 | t0+60s | RECOMMEND | `RECOMMEND 群 1 代表 10.99.0.11`——按指标选择的直接证据 = 日志里 g1a rtt 亚毫秒级 vs g2a≈25ms/g3a≈45ms，选了最快的那个（08-11 起不再有"≠目录首条"这条判据，目录纯推导、序不可控） |
 | t0+120s | JOIN | `JOIN 群 1（5 条好链路，达到 5 条阈值）`；`建连 5 个成员` |
-| 稳态 | 收尾 | newnode `show midr join`：`Local group-id : 1`；`show midr neighbors` 5 条 Established（g1a–g1e transport）；跨群节点只探不连 |
+| 稳态 | 收尾 | newnode `show midr join`：`Local group-id : 1`；`show midr neighbors` **4 条 Established + 1 条已知误拒**（见下）；跨群节点只探不连 |
+
+> **轮 A 会话计数为什么是 4 不是 5（2026-08-11 起，保底轮 2 批 2 记档）**：newnode→g1a 那条被
+> **引导负面守卫**拒掉（`拒绝 PEER_REQUEST —— 本机是引导节点，而发起方…是普通成员`），批 2 的
+> B2 `PEER_REJECT` 落地后被拒方会立即拆掉自己那半边，于是 `10.99.0.11` 整行从表里消失。
+> 这是 **12 节点 lab 特有的失真**：g1a 一台兼任引导 + 群 1 成员 + 群 1 代表，而守卫的前提是
+> 引导专职化（⑧=A，不配群号、不参群），"普通成员→引导"在专职形态下不存在合法边。
+> **定性：记档接受，不修不救**（评审 08-11 定案：不为过渡态失真改终态守卫）。
+> **JOIN 判定不受影响**——好链路数来自 UDP 探测、不依赖 BGP 会话数，受影响的只有这个计数判据。
+> 新台子（批 4 起）引导专职化后此场景不存在。详见 `群间保底连接/轮2/引导守卫误拒同群边-问题提出.md`。
 
 全程 ≈125s，判据放宽到 **3 分钟**。日志看 `containerlab/logs-midr/newnode/frr.log`
 （bind 挂载，宿主直接 tail，别进容器）。

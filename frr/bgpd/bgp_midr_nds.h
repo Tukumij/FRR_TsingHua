@@ -638,17 +638,35 @@ extern struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
 extern bool midr_nds_detach_by_locator(struct bgp *bgp, struct in_addr addr);
 
 /*
- * `no midr session` 持久排除名单存取。add/del 由 VTY 的 `no midr session` /
- * `midr session` 调用；is_excluded 由 midr_discovery_should_peer（本文件）
- * 与 midr_ctrl_connect（bgp_midr_ctrl.c）调用，拦截自动重连（发现阶段建邻居、
- * 换组/退群重收敛的 connect_group）。
+ * `no midr session` 持久排除名单存取。**键 = router-id（真名）**（2026-08-11
+ * 批 2 由地址换来：排除记的是"这个人别再连"，改 transport 不该让拉黑失效）。
+ * add/del 由 VTY 的 `no midr session` / `midr session` 调用（那两条命令的入参
+ * 是地址，需先解析成 rid）；is_excluded 有三个读点：midr_discovery_should_peer
+ * （本文件，发起侧）、midr_ctrl_connect（bgp_midr_ctrl.c，建连前最后一道）、
+ * PEER_REQUEST 接收侧闸门（bgp_midr_ctrl.c，08-11 批 2 新增，报文自带
+ * requester_rid 正好对上键）。三处一道都不能丢。
  */
-extern bool midr_nds_is_session_excluded(struct bgp *bgp,
-					 struct in_addr locator);
-extern void midr_nds_session_exclude_add(struct bgp *bgp,
-					 struct in_addr locator);
-extern void midr_nds_session_exclude_del(struct bgp *bgp,
-					 struct in_addr locator);
+extern bool midr_nds_is_session_excluded(struct bgp *bgp, struct in_addr rid);
+extern void midr_nds_session_exclude_add(struct bgp *bgp, struct in_addr rid);
+extern void midr_nds_session_exclude_del(struct bgp *bgp, struct in_addr rid);
+/* 名单非空？只给 VTY 判断"要不要为解析不出 rid 而告警"用。 */
+extern bool midr_nds_session_blacklist_nonempty(struct bgp *bgp);
+
+/*
+ * 发起侧成员判断：这个节点是不是"我该自动互联的同群成员"（同群 ∧ 非 self ∧
+ * 排除 group-0 ∧ 不在排除名单）。
+ *
+ * **语义定性 = 成员判断，不是闸门**（方案定稿结论 15）：跨群的路——CL 的
+ * ANCHOR、骨干互连、代表挂靠——一律**不经过它**，直接走 midr_ctrl_connect
+ * （只过排除名单 + 卫生兜底）。想放跨群就把这里改宽，等于把它变回总闸门，
+ * 是定稿明确否掉的方向；改窄则同群自动互联漏边。
+ *
+ * 调用方：发现链 midr_nds_on_node_discovered、编排两处判断、以及
+ * midr_ctrl_connect_group 逐成员过它（结论 15 点名的终态调用形状，故本函数
+ * 对外可见；名字维持不改）。
+ */
+extern bool midr_discovery_should_peer(struct bgp *bgp,
+				       const struct midr_node_entry *entry);
 
 /*
  * 会话台账存取（结论 20）。三条家规体现在这里：

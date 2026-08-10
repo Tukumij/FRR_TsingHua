@@ -189,9 +189,14 @@ static bool midr_global_view_del_link(struct midr_global_view *gv,
 
 /* ===========================================================================
  * `no midr session` 持久排除名单
+ *
+ * 键 = **router-id（真名）**，2026-08-11（保底轮 2 批 2，Q2）由 locator/地址换来。
+ * 排除的语义是"这个**人**别再连"，而节点身份是 router-id；原先按地址为键，运维
+ * 改了对端 transport 之后拉黑就静默失效（旧记档 F5）。台账记"边"用 transport、
+ * 排除名单记"人"用 router-id——两张表两义两键，各取所长。
  * =========================================================================*/
 
-bool midr_nds_is_session_excluded(struct bgp *bgp, struct in_addr locator)
+bool midr_nds_is_session_excluded(struct bgp *bgp, struct in_addr rid)
 {
 	struct bgp_midr_nds *mi;
 	struct listnode *node;
@@ -202,12 +207,21 @@ bool midr_nds_is_session_excluded(struct bgp *bgp, struct in_addr locator)
 	mi = bgp->midr_nds_info;
 
 	for (ALL_LIST_ELEMENTS_RO(mi->session_blacklist, node, a))
-		if (a->s_addr == locator.s_addr)
+		if (a->s_addr == rid.s_addr)
 			return true;
 	return false;
 }
 
-void midr_nds_session_exclude_add(struct bgp *bgp, struct in_addr locator)
+/* 名单里有没有东西。只给 VTY 用：`midr session` 解析不出 rid、解除不了排除时，
+ * 靠它决定要不要提醒运维——名单本来就是空的就别拿告警吓人。 */
+bool midr_nds_session_blacklist_nonempty(struct bgp *bgp)
+{
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->session_blacklist)
+		return false;
+	return !list_isempty(bgp->midr_nds_info->session_blacklist);
+}
+
+void midr_nds_session_exclude_add(struct bgp *bgp, struct in_addr rid)
 {
 	struct bgp_midr_nds *mi;
 	struct in_addr *a;
@@ -216,17 +230,17 @@ void midr_nds_session_exclude_add(struct bgp *bgp, struct in_addr locator)
 		return;
 	mi = bgp->midr_nds_info;
 
-	if (midr_nds_is_session_excluded(bgp, locator))
+	if (midr_nds_is_session_excluded(bgp, rid))
 		return; /* 已在名单，幂等 */
 
 	a = XMALLOC(MTYPE_MIDR_SESSION_EXCLUDE, sizeof(*a));
-	*a = locator;
+	*a = rid;
 	listnode_add(mi->session_blacklist, a);
-	MIDR_FLOW_LOG("MIDR 会话排除：%pI4 加入排除名单（持久排除，不再自动重连）",
-		      &locator);
+	MIDR_FLOW_LOG("MIDR 会话排除：router-id %pI4 加入排除名单（持久排除，不再自动重连）",
+		      &rid);
 }
 
-void midr_nds_session_exclude_del(struct bgp *bgp, struct in_addr locator)
+void midr_nds_session_exclude_del(struct bgp *bgp, struct in_addr rid)
 {
 	struct bgp_midr_nds *mi;
 	struct listnode *node;
@@ -237,11 +251,11 @@ void midr_nds_session_exclude_del(struct bgp *bgp, struct in_addr locator)
 	mi = bgp->midr_nds_info;
 
 	for (ALL_LIST_ELEMENTS_RO(mi->session_blacklist, node, a))
-		if (a->s_addr == locator.s_addr) {
+		if (a->s_addr == rid.s_addr) {
 			listnode_delete(mi->session_blacklist, a);
 			XFREE(MTYPE_MIDR_SESSION_EXCLUDE, a);
-			MIDR_FLOW_LOG("MIDR 会话排除：%pI4 移出排除名单（运维手工 midr session 显式覆盖）",
-				      &locator);
+			MIDR_FLOW_LOG("MIDR 会话排除：router-id %pI4 移出排除名单（运维手工 midr session 显式覆盖）",
+				      &rid);
 			return;
 		}
 }
@@ -401,20 +415,31 @@ static bool midr_discovery_filter(struct bgp *bgp, struct midr_node_entry *entry
  *   ③ CL 联络集合 —— 待 I-7 加决策词、CL 认领后接
  * ②③ 未落地前不预置空分支（判据没出来，写了也是猜）。
  */
-static bool midr_discovery_should_peer(struct bgp *bgp,
-				       const struct midr_node_entry *entry)
+bool midr_discovery_should_peer(struct bgp *bgp,
+				const struct midr_node_entry *entry)
 {
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
-	struct prefix locator;
+
+	/*
+	 * 自己不是自己的邻居。三个老调用点都在外面先挡了 is_self（发现链经粗筛
+	 * midr_discovery_filter、on_node_nlri 在 `if (!entry->is_self)` 块内、
+	 * reconverge 拆旧群的循环头跳过 self），所以这道判据原先"看起来"在函数体
+	 * 里——08-11 批 2 让 connect_group 改为逐成员过本函数时露了馅：那条路
+	 * 没有外部 is_self 前置，本机于是给自己建了条会话、还朝自己发 PEER_REQUEST
+	 * （实测：`建连 6 个成员`——群里明明只有 5 台）。判据收进函数体，"统一入口"
+	 * 这句才真成立，将来新调用点也不必各自记得再挡一次。
+	 */
+	if (entry->is_self)
+		return false;
 
 	if (entry->group_id == 0 || entry->group_id != mi->local_group_id)
 		return false;
 
 	/* 运维 `no midr session` 持久排除的节点，哪怕仍同群，也不再自动纳入
-	 * 邻居——否则下一次发现/重收敛会把它悄悄连回来，运维命令形同虚设。 */
-	midr_node_get_locator(entry, &locator);
-	if (locator.family == AF_INET &&
-	    midr_nds_is_session_excluded(bgp, locator.u.prefix4))
+	 * 邻居——否则下一次发现/重收敛会把它悄悄连回来，运维命令形同虚设。
+	 * 键 = router-id（08-11 批 2 由 locator 换来，见排除名单节头注释）。 */
+	if (entry->node_id.family == AF_INET &&
+	    midr_nds_is_session_excluded(bgp, entry->node_id.u.prefix4))
 		return false;
 
 	return true;

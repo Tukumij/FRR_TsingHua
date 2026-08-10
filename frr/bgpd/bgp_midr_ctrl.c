@@ -90,6 +90,8 @@ const char *midr_ctrl_msg_type_str(uint8_t type)
 		return "MEMBER_LIST_REQ";
 	case MIDR_CTRL_MEMBER_LIST_RESP:
 		return "MEMBER_LIST_RESP";
+	case MIDR_CTRL_PEER_REJECT:
+		return "PEER_REJECT";
 	default:
 		return "UNKNOWN";
 	}
@@ -252,6 +254,21 @@ static void midr_ctrl_drop_pending(struct bgp_midr_nds *mi, struct in_addr dst,
 		}
 }
 
+/* 同款判据的只读版：本机此刻是否正朝 dst 发着某类请求。
+ * B2 收 PEER_REJECT 时用它防伪——没在朝人家敲门，就没理由接受人家的拒绝。 */
+static bool midr_ctrl_has_pending(struct bgp_midr_nds *mi, struct in_addr dst,
+				  uint8_t type)
+{
+	struct listnode *node;
+	struct midr_ctrl_pending *p;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->ctrl_pending, node, p))
+		if (p->type == type &&
+		    p->target_transport.s_addr == dst.s_addr)
+			return true;
+	return false;
+}
+
 /*
  * Notify a target node to peer back with us, and queue retransmits so a lost
  * datagram does not leave the reverse session unconfigured.
@@ -270,6 +287,63 @@ static void midr_ctrl_send_peer_request(struct bgp *bgp,
 				  MIDR_CTRL_PEER_REQUEST, mi->local_group_id);
 	MIDR_FLOW_LOG("midr_ctrl: sent PEER_REQUEST to %pI4 (group %u)",
 		  &locator.u.prefix4, mi->local_group_id);
+}
+
+/*
+ * B2（结论 23 的加速件，答疑 93）：拒绝一条 PEER_REQUEST 时回发一包，告诉
+ * 发起方"别等了"。**不进重传队列**——发一次就完（`midr_ctrl_send_req` 直发、
+ * 不 enqueue）：丢了就退回发起方那边 3s×5 的超时死心兜底，天然安全，也不必
+ * 为它再造一套 pending 状态。
+ *
+ * 目标地址取请求帧里的 requester_transport（发起方自报的可达地址）——它正是
+ * 我们回配时会去连的那个地址，也正是发起方 ctrl_pending 里那条的键，两边对得上。
+ */
+static void midr_ctrl_send_peer_reject(struct bgp *bgp, struct in_addr dst)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+
+	if (dst.s_addr == INADDR_ANY)
+		return; /* 请求帧没自报 transport，无处可回 */
+
+	midr_ctrl_send_req(mi, dst, MIDR_CTRL_PEER_REJECT, mi->local_group_id);
+	MIDR_FLOW_LOG("midr_ctrl: sent PEER_REJECT to %pI4", &dst);
+}
+
+/*
+ * 死心拆除（结论 23）：PEER_REQUEST 重传耗尽后，把本机当初为它预配的那半边
+ * peer 拆掉。对端从没回配过，这条会话永远到不了 Established。
+ *
+ * 拆之前**必过 ⑦ 归属守卫** `midr_nds_peer_is_overlay`（双条件 = 打了
+ * PEER_FLAG_MIDR_OVERLAY 标记 ∧ 除 BGP-LS 外无激活地址族）：万一这个 transport
+ * 地址恰好撞上运维用 loopback 手配的静态邻居，不认人就会把原生会话拆了——那是
+ * 事故（07-22 真踩过 locator 误命中）。运维优先，认不出就只销账、不动会话本体。
+ *
+ * 台账照销：账记的是"MIDR 需要这条边"，需求已经宣告失败，账就该没（家规③的
+ * 行为语义）。会话本体的去留由 ⑦ 决定，两件事分开。
+ *
+ * `why` = 死心原因，由调用方给：两条路进来（重传耗尽 / 收到 PEER_REJECT），
+ * 语义同款但**原因不同**，写死在这里会说假话（B2 验收实测到过：明明是被拒，
+ * 日志却报"重传 5 次无回应"）。
+ */
+static void midr_ctrl_drop_half_peer(struct bgp *bgp, struct in_addr transport,
+				     const char *why)
+{
+	union sockunion su;
+	struct peer *peer;
+
+	midr_su_from_in_addr(&su, transport);
+	peer = peer_lookup(bgp, &su);
+
+	if (peer && midr_nds_peer_is_overlay(peer)) {
+		zlog_warn("midr_ctrl: 拆除 %pI4 的半边会话——%s（到此为止，不再重试）",
+			  &transport, why);
+		peer_delete(peer);
+	} else if (peer) {
+		MIDR_LOG("midr_ctrl: %pI4 死心，但该地址上是运维原生会话，只销账不拆会话（⑦ 守卫）",
+			 &transport);
+	}
+
+	midr_nds_ledger_drop(bgp, transport);
 }
 
 /*
@@ -318,6 +392,28 @@ static void midr_ctrl_retx_timer(struct event *t)
 			if (p->type == MIDR_CTRL_REP_LIST_REQ) {
 				rep_failed = p->target_transport;
 				rep_gave_up = true;
+			}
+			/*
+			 * 死心拆除（方案定稿结论 23，08-11 批 2）：PEER_REQUEST
+			 * 死心 = 对端始终没回配，本机当初为它预配的**半边 peer**
+			 * 就此永远停在 Active——不拆的话它跟着进程一辈子，
+			 * `show midr neighbors` 里长期挂着一行僵尸、台账也留着一笔
+			 * 无主的账（批 0 实测：死心后 5 分钟仍在，零重传零回收）。
+			 *
+			 * 只做三件事，**到此为止**：过 ⑦ 守卫认人 → 拆半边 → 销账。
+			 * 不回调、不给候选标 failed（那是 REP_LIST_REQ 的 failover
+			 * 语义，PEER_REQUEST 没有"换一个试"这回事）、S5 那两道去重
+			 * 一行不改。
+			 */
+			if (p->type == MIDR_CTRL_PEER_REQUEST) {
+				char why[96];
+
+				snprintf(why, sizeof(why),
+					 "PEER_REQUEST 重传 %d 次无回应，对端始终未回配",
+					 MIDR_CTRL_RETX_MAX);
+				midr_ctrl_drop_half_peer(bgp,
+							 p->target_transport,
+							 why);
 			}
 			list_delete_node(mi->ctrl_pending, node);
 			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
@@ -840,17 +936,89 @@ static void midr_ctrl_udp_recv(struct event *t)
 		memcpy(&msg, buf, sizeof(msg));
 		target_group = ntohl(msg.target_group);
 
-		/* Receiver-side filter: only act if the request targets our
-		 * group; unrelated nodes ignore it (this is what makes the
-		 * unavoidable broadcast harmless and the connect targeted). */
-		if (target_group == 0 || target_group != mi->local_group_id) {
-			MIDR_LOG("midr_ctrl: ignoring PEER_REQUEST from %pI4 (target group %u, ours %u)",
-				   &msg.requester_rid, target_group,
-				   mi->local_group_id);
+		/*
+		 * ===== 接收侧过滤（方案定稿结论 15 终形，08-11 批 2 重写）=====
+		 *
+		 * 原先这里是**群号白名单**："target_group 不等于本机群号就丢"。它
+		 * 是群间零连接的两个死因之一（另一个是发起侧只认同群）——CL 选出的
+		 * 跨群锚点、代表挂靠引导、引导之间的骨干边，全部被它挡死。白名单本
+		 * 身也防不住什么：群号在报文里是明文，外人照填；"防成员越界"不在威
+		 * 胁模型内，真安全要靠 ② 的鉴权。故整条删除，**不复活**（红线）。
+		 *
+		 * 新顺序（① 包长/版本已在上面做过）：
+		 *   ② 鉴权（留位，见下）
+		 *   ③ 发起方在排除名单 → 拒
+		 *   ③′ 引导角色守卫（负面式，仅本机是引导时生效）
+		 *   ④ 其余一律回配 + 台账登记
+		 *
+		 * 总原则：**结构由发起侧塑造，普通节点接收侧只记账不设卡**。
+		 */
+
+		/*
+		 * ② 鉴权 —— 留位，本轮不做。
+		 * PEER_REQUEST 目前无任何身份校验：谁都能伪造 requester_rid/
+		 * transport 让本机去建一条会话。当前威胁模型是实验室与受控组网，
+		 * 故后置；**真实部署前必须补上**（时点：骨干网完成 + 合并第一组 +
+		 * 合并第二组之后）。届时走协议 v2→v3 加签名头，与本批"帧不动"
+		 * 的约束不冲突——那是另一个专题。
+		 */
+
+		/*
+		 * ③ 排除名单：运维 `no midr session` 拉黑过的节点，不许它反过来
+		 * 把会话拽起来。这是 §G 四条里点名"接收侧还缺的那道"——此前
+		 * should_peer 与 midr_ctrl_connect 各有一道，唯独接收路径没有，
+		 * 于是拉黑的对端只要主动发 PEER_REQUEST 就能绕回来。
+		 * 键正好对得上：名单以 router-id 为键（批 2 换键），而报文自带
+		 * requester_rid。
+		 */
+		if (midr_nds_is_session_excluded(bgp, msg.requester_rid)) {
+			MIDR_LOG("midr_ctrl: 拒绝 PEER_REQUEST —— 发起方 rid %pI4 在会话排除名单中",
+				 &msg.requester_rid);
+			midr_ctrl_send_peer_reject(bgp,
+						   msg.requester_transport);
 			return;
 		}
 
-		/* The message is self-describing — build a transient entry and
+		/*
+		 * ③′ 引导角色守卫（负面式，**仅本机带 BOOTSTRAP 位时生效**）。
+		 *
+		 * 引导节点只跟两种人建会话：别的引导（骨干互连，运维手配）、以及
+		 * 来挂靠的群代表。**不存在合法的"普通成员 → 引导"边**，所以在引导
+		 * 上把这类请求拒掉不会制造死路（这正是"负面式"的含义：不列白名单说
+		 * 谁能进，只点名一类不该来的）。
+		 *
+		 * 判据 = 查节点表，**明确识别**为普通成员（既非 BOOTSTRAP 又非
+		 * GROUP_REP）才拒；**查不到一律放行**——宁放勿拒，为的是兜住挂靠的
+		 * 时序：代表刚翻上 GROUP_REP 位就来挂靠，而本机可能还没收到它那条
+		 * 带新能力位的 Node NLRI。
+		 *
+		 * 最坏误拒窗（定稿结论 15 记）：对端能力位变化到本机看见之间。轮 2~4
+		 * 期间该窗口 = 节点表 expire 15s；轮 4 挂上第二组回调后，优雅下线是
+		 * 秒级、猝死则为 holdtime。窗口内被误拒的一方会重试（3s×5），通常
+		 * 下一轮就过。
+		 */
+		if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP) {
+			struct midr_node_entry rkey = {};
+			struct midr_node_entry *rentry;
+
+			rkey.node_id.family = AF_INET;
+			rkey.node_id.prefixlen = IPV4_MAX_BITLEN;
+			rkey.node_id.u.prefix4 = msg.requester_rid;
+			rentry = midr_node_hash_find(&mi->global_view->nodes,
+						     &rkey);
+			if (rentry &&
+			    !(rentry->capabilities &
+			      (MIDR_CAP_BOOTSTRAP | MIDR_CAP_GROUP_REP))) {
+				MIDR_LOG("midr_ctrl: 拒绝 PEER_REQUEST —— 本机是引导节点，而发起方 %pI4 在节点表里是普通成员（无 BOOTSTRAP/GROUP_REP 位）",
+					 &msg.requester_rid);
+				midr_ctrl_send_peer_reject(
+					bgp, msg.requester_transport);
+				return;
+			}
+		}
+
+		/* ④ 其余一律回配。
+		 * The message is self-describing — build a transient entry and
 		 * peer back; no dependency on the BGP-LS node table. */
 		req.node_id.family = AF_INET;
 		req.node_id.prefixlen = IPV4_MAX_BITLEN;
@@ -870,13 +1038,54 @@ static void midr_ctrl_udp_recv(struct event *t)
 		 *   == 我的群号 → 同群互联，这条边我方同样有需求，我退群时该拆；
 		 *      记成 PEER_REQ_REPLY 会让"只拆 SAME_GROUP"的清理判据漏掉它。
 		 *   != 我的群号 → 才是真回声（需求 owner 在对端，我不该主动拆）。
-		 * 上面那道群号白名单（批 2 删）在时本判断恒真；白名单删掉后自然分岔，
-		 * 此处零改动 —— 同一个比较从"拒绝判据"降级为"记账判据"。
+		 * 群号白名单删掉后（08-11 批 2）本判断真正开始分岔，同一个比较就此
+		 * 从"拒绝判据"降级为"记账判据"。
+		 * 加 `target_group != 0` 一条：0 = 未分群，两个未分群的节点不算
+		 * "同群"（本机是引导时 local_group_id 恒 0，不加这条会把每一条挂靠
+		 * 边都记成 SAME_GROUP）。
 		 */
 		midr_ctrl_connect(bgp, &req,
-				  target_group == mi->local_group_id
+				  (target_group != 0 &&
+				   target_group == mi->local_group_id)
 					  ? MIDR_SESSION_SAME_GROUP
 					  : MIDR_SESSION_PEER_REQ_REPLY);
+		break;
+	}
+	case MIDR_CTRL_PEER_REJECT: {
+		/*
+		 * B2：对端明确拒绝了我的 PEER_REQUEST（答疑 93）。
+		 *
+		 * **防伪判据**：5859 通道尚无鉴权，谁都能伪造一包 REJECT 让我拆
+		 * 会话。所以只认"我确实正朝这个地址发着 PEER_REQUEST"的——去
+		 * ctrl_pending 里按 (PEER_REQUEST, 发送者 transport) 查，查不到
+		 * **直接丢**。伪造者得先知道我此刻正朝谁建连，窗口极小；何况伪造
+		 * PEER_REQUEST 的危害本来就更大，不因本特性变差。
+		 * 判据用帧里自报的 transport 而非 UDP 源地址：overlay 是多跳的，
+		 * 源地址取决于 underlay 选路，未必等于对端 transport（也就未必等于
+		 * pending 的键）。
+		 *
+		 * 处理 = **提前死心**，与 3s×5 超时死心完全同款语义（结论 23）：
+		 * 停重传 + 拆自己预配的半边 + warn 到此为止，**不回调、不给候选标
+		 * failed**（那是 REP_LIST_REQ 的 failover 语义，PEER_REQUEST 没有
+		 * "换一个试"这回事）。区别只是快——秒级，而不是盲等 15s。
+		 */
+		if (n < (ssize_t)sizeof(msg))
+			return;
+		memcpy(&msg, buf, sizeof(msg));
+
+		if (!midr_ctrl_has_pending(mi, msg.requester_transport,
+					   MIDR_CTRL_PEER_REQUEST)) {
+			MIDR_LOG("midr_ctrl: 丢弃 PEER_REJECT —— 本机并未朝 %pI4 发 PEER_REQUEST（防伪判据）",
+				 &msg.requester_transport);
+			return;
+		}
+
+		zlog_warn("midr_ctrl: %pI4 拒绝了本机的 PEER_REQUEST（rid %pI4），提前死心：停止重传并拆除半边会话（拒绝原因见对端日志）",
+			  &msg.requester_transport, &msg.requester_rid);
+		midr_ctrl_drop_pending(mi, msg.requester_transport,
+				       MIDR_CTRL_PEER_REQUEST);
+		midr_ctrl_drop_half_peer(bgp, msg.requester_transport,
+					 "对端明确回了 PEER_REJECT（提前死心）");
 		break;
 	}
 	case MIDR_CTRL_REP_LIST_REQ:
@@ -1079,14 +1288,15 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 	midr_node_get_locator(entry, &locator);
 
 	/*
-	 * 运维 `no midr session` 持久排除的地址，任何自动路径（发现建邻居、
-	 * connect_group 换组/退群重收敛）都不得在这里悄悄把会话建回来：
-	 * connect_group 直接按群号遍历成员调用本函数，完全不经
-	 * midr_discovery_should_peer 那道闸门。此处补上是唯一能覆盖所有调用
-	 * 路径的地方。`midr session`（手工escape hatch）不走本函数，不受影响。
+	 * 运维 `no midr session` 持久排除的节点，任何自动路径（发现建邻居、
+	 * connect_group 换组/退群重收敛、CL 的 ANCHOR、挂靠）都不得在这里悄悄
+	 * 把会话建回来。跨群那几条路本就绕开 midr_discovery_should_peer（定稿
+	 * 结论 15：它是成员判断不是闸门），所以本处是唯一能覆盖全部调用路径的
+	 * 地方，两道一个都不能丢。`midr session`（手工 escape hatch）不走本函数，
+	 * 不受影响。键 = router-id（08-11 批 2 由地址换来）。
 	 */
-	if (locator.family == AF_INET &&
-	    midr_nds_is_session_excluded(bgp, locator.u.prefix4)) {
+	if (entry->node_id.family == AF_INET &&
+	    midr_nds_is_session_excluded(bgp, entry->node_id.u.prefix4)) {
 		MIDR_LOG("midr_ctrl: %pFX 在会话排除名单中，跳过自动建连",
 			 &entry->node_id);
 		return;
@@ -1251,9 +1461,19 @@ int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id,
 		return 0;
 
 	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
-		if (entry->is_self)
-			continue;
-		if (entry->group_id != group_id)
+		/*
+		 * 逐成员过 midr_discovery_should_peer（定稿结论 15 点名的终态调用
+		 * 形状）。它判的正是"同群 ∧ 非 self ∧ 排除 group-0 ∧ 未排除"，与
+		 * 这里原先的裸筛（非 self + 同群）相比只多了排除名单一道——效果与
+		 * connect 内那道等价、双保险仍在，真正的好处是**统一入口**：将来
+		 * should_peer 加任何条件，换组/JOIN 建连这条路不会被漏掉。
+		 *
+		 * 注意它比的是"本机群号"而非入参 group_id：唯一调用方
+		 * midr_group_reconverge（手动换组与 I-7 JOIN 都汇到它）在第 1 步
+		 * midr_originate_group_update 里已把 local_group_id 置成 new_gid，
+		 * 到第 2 步调本函数时两者恒等，故等价。
+		 */
+		if (!midr_discovery_should_peer(bgp, entry))
 			continue;
 		midr_ctrl_connect(bgp, entry, reason);
 		/*
