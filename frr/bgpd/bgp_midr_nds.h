@@ -312,6 +312,34 @@ struct midr_nds_facts;
  * 绝不解引用。见 bgp_midr.h（原名拷入的接口头文件）。 */
 struct midr_context;
 
+/*
+ * 会话台账（方案定稿结论 20）——给每条 MIDR 会话记一笔"它为什么存在"。
+ *
+ * 为什么要账：轮 2 起会话来源变多（同群自动 / 骨干 / 挂靠 / CL 群间 / 手配 /
+ * 应邀回配），而自动清理原本的判据是拿 midr_discovery_should_peer 现推"这条边
+ * 该不该有"——同群的边推得出来，骨干/挂靠/群间的边（对端不同群）推不出来，会被
+ * 当成无主边误拆。改成建的时候记原因、拆的时候查账。
+ *
+ * 键 = transport：账记的是"边"，随会话生灭、寿命等于会话寿命，登记那一刻
+ * transport 必知而对端 router-id 未必知（手配 `midr session` 只给地址）。
+ * "身份要稳"的红利归长命的"人"单 = 排除名单（键 = router-id）。两表两义两键。
+ */
+enum midr_session_reason {
+	MIDR_SESSION_SAME_GROUP = 0, /* 同群自动互联 */
+	MIDR_SESSION_BACKBONE,	     /* 引导↔引导骨干互连（本轮手工，见 Q7） */
+	MIDR_SESSION_ATTACH,	     /* 群代表挂靠引导 */
+	MIDR_SESSION_CL_ANCHOR,	     /* CL 群间锚点（I-7 ANCHOR）决策 */
+	MIDR_SESSION_MANUAL,	     /* 运维 `midr session` 手配 */
+	MIDR_SESSION_PEER_REQ_REPLY, /* 应邀回配（收到 PEER_REQUEST） */
+};
+
+struct midr_session_ledger_entry {
+	struct in_addr transport; /* 键 */
+	enum midr_session_reason reason;
+	struct in_addr remote_rid; /* 值：认人（show / 对账"这条边对面是谁"） */
+	uint32_t remote_group;	   /* 值：对端群号 */
+};
+
 /* §2.7 MIDR instance state, hung off bgp->midr_nds_info */
 struct bgp_midr_nds {
 	struct bgp *bgp; /* back-pointer */
@@ -352,6 +380,15 @@ struct bgp_midr_nds {
 	 * `midr session` 手工显式重连（那条路径先移出名单）。
 	 */
 	struct list *session_blacklist;
+
+	/*
+	 * 会话台账——list of `struct midr_session_ledger_entry *`，键 =
+	 * transport。每建一条 MIDR 会话登记一笔"建它的原因"，拆会话的两个出口
+	 * （midr_try_disconnect / bgp_midr_nds_finish）顺手销账，保证账与会话不
+	 * 脱节。定义与三条家规见 struct midr_session_ledger_entry 头注释与
+	 * midr_nds_ledger_note()。
+	 */
+	struct list *session_ledger;
 
 	/* === Local transport address (TLV 1188) + graceful shutdown === */
 	struct in_addr local_transport_addr; /* our reachable locator */
@@ -612,6 +649,29 @@ extern void midr_nds_session_exclude_add(struct bgp *bgp,
 					 struct in_addr locator);
 extern void midr_nds_session_exclude_del(struct bgp *bgp,
 					 struct in_addr locator);
+
+/*
+ * 会话台账存取（结论 20）。三条家规体现在这里：
+ *   ① 登记在建连函数的去重检查【之前】——会话可能早已存在（手工建过、复用了
+ *      原生会话），这时不必再建，但"这条边承担着某用途"这笔账必须记上，否则
+ *      将来凭账认边时它无名无姓、被清理流程当无主边误拆；
+ *   ② MANUAL 粘性——运维点名的原因不被后续自动流程覆盖（事实字段照更新）；
+ *   ③ 复用原生会话的边照记账，⑦ 守卫拒拆会话本体时账照销——由拆口
+ *      （midr_try_disconnect 开头）无条件销账实现，不需要账里存标记
+ *      〔08-10 定案：原 `reused` 字段已删。复用会话根本不打 OVERLAY 标
+ *      （两道去重直接 return，整形 helper 只在新建路径上调），⑦ 认人靠
+ *      peer flag ∧ LS 签名、不靠账；该字段功能性为零，且分家删复用分支后必死〕。
+ * note() 为幂等 upsert；drop() 对不存在的键是空操作。
+ */
+extern void midr_nds_ledger_note(struct bgp *bgp, struct in_addr transport,
+				 enum midr_session_reason reason,
+				 struct in_addr remote_rid,
+				 uint32_t remote_group);
+extern void midr_nds_ledger_drop(struct bgp *bgp, struct in_addr transport);
+extern const struct midr_session_ledger_entry *
+midr_nds_ledger_lookup(struct bgp *bgp, struct in_addr transport);
+extern const char *midr_session_reason_str(enum midr_session_reason reason);
+
 extern bool midr_rep_dir_del(struct bgp *bgp, uint32_t group_id,
 			     struct in_addr rep_transport);
 extern void midr_rep_dir_clear(struct bgp *bgp);

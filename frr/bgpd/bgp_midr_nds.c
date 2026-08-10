@@ -45,6 +45,7 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_LINK_ENTRY, "MIDR link entry");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_REP_ENTRY, "MIDR rep directory entry");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_BOOTSTRAP_ENTRY, "MIDR bootstrap candidate");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_EXCLUDE, "MIDR excluded session");
+DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_LEDGER, "MIDR session ledger entry");
 
 /* ===========================================================================
  * Hash helpers (node table is keyed by node_id prefix)
@@ -246,6 +247,127 @@ void midr_nds_session_exclude_del(struct bgp *bgp, struct in_addr locator)
 }
 
 /* ===========================================================================
+ * 会话台账（结论 20）——每条 MIDR 会话记一笔"它为什么存在"
+ *
+ * 与上面排除名单是两张表、两个语义、两种键：账记"边"（键 transport，随会话
+ * 生灭），单记"人"（键 router-id，跨会话存续）。设计理由见 bgp_midr_nds.h 里
+ * struct midr_session_ledger_entry 的头注释。
+ * =========================================================================*/
+
+const char *midr_session_reason_str(enum midr_session_reason reason)
+{
+	switch (reason) {
+	case MIDR_SESSION_SAME_GROUP:
+		return "SAME_GROUP";
+	case MIDR_SESSION_BACKBONE:
+		return "BACKBONE";
+	case MIDR_SESSION_ATTACH:
+		return "ATTACH";
+	case MIDR_SESSION_CL_ANCHOR:
+		return "CL_ANCHOR";
+	case MIDR_SESSION_MANUAL:
+		return "MANUAL";
+	case MIDR_SESSION_PEER_REQ_REPLY:
+		return "PEER_REQ_REPLY";
+	}
+	return "UNKNOWN";
+}
+
+static struct midr_session_ledger_entry *
+midr_ledger_find(struct bgp_midr_nds *mi, struct in_addr transport)
+{
+	struct listnode *node;
+	struct midr_session_ledger_entry *e;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, e))
+		if (e->transport.s_addr == transport.s_addr)
+			return e;
+	return NULL;
+}
+
+const struct midr_session_ledger_entry *
+midr_nds_ledger_lookup(struct bgp *bgp, struct in_addr transport)
+{
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->session_ledger)
+		return NULL;
+	return midr_ledger_find(bgp->midr_nds_info, transport);
+}
+
+void midr_nds_ledger_note(struct bgp *bgp, struct in_addr transport,
+			  enum midr_session_reason reason,
+			  struct in_addr remote_rid, uint32_t remote_group)
+{
+	struct bgp_midr_nds *mi;
+	struct midr_session_ledger_entry *e;
+
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->session_ledger)
+		return;
+	if (transport.s_addr == INADDR_ANY)
+		return; /* 无键可记（不该发生，防御） */
+	mi = bgp->midr_nds_info;
+
+	e = midr_ledger_find(mi, transport);
+	if (e) {
+		/*
+		 * 原因改写规则，两条"不许降级"（事实字段 rid/群号照更新，
+		 * 粘的只是原因）：
+		 *
+		 * 家规②：MANUAL 粘性——运维点名建的边不被后续自动流程（同群重
+		 * 收敛、挂靠、ANCHOR）改写，否则自动拆除判据会把运维的边当自动边。
+		 *
+		 * PEER_REQ_REPLY 只填不改——它是双向建连握手的**回声**，不是需求
+		 * 来源：A 因同群连 B，B 回敬一个 PEER_REQUEST，A 这边再走一次
+		 * connect。若允许改写，A 的账就从 SAME_GROUP 变成 PEER_REQ_REPLY，
+		 * 离群清理"只拆 SAME_GROUP 的边"便找不到它、会话泄漏。
+		 * 【实测挖出】批 1 首跑：newnode 同群 5 条全被改写成 PEER_REQ_REPLY。
+		 * 无账时照记——批 2 放开跨群回配后，那种边确实只知道"有人请我回连"。
+		 */
+		if (reason == MIDR_SESSION_PEER_REQ_REPLY)
+			; /* 回声不改写既有原因 */
+		else if (e->reason != MIDR_SESSION_MANUAL ||
+			 reason == MIDR_SESSION_MANUAL)
+			e->reason = reason;
+		if (remote_rid.s_addr != INADDR_ANY)
+			e->remote_rid = remote_rid;
+		if (remote_group)
+			e->remote_group = remote_group;
+		return;
+	}
+
+	e = XCALLOC(MTYPE_MIDR_SESSION_LEDGER, sizeof(*e));
+	e->transport = transport;
+	e->reason = reason;
+	e->remote_rid = remote_rid;
+	e->remote_group = remote_group;
+	listnode_add(mi->session_ledger, e);
+
+	MIDR_FLOW_LOG("MIDR 台账：登记 %pI4 原因=%s rid=%pI4 群=%u", &transport,
+		      midr_session_reason_str(reason), &remote_rid,
+		      remote_group);
+}
+
+void midr_nds_ledger_drop(struct bgp *bgp, struct in_addr transport)
+{
+	struct bgp_midr_nds *mi;
+	struct listnode *node, *nnode;
+	struct midr_session_ledger_entry *e;
+
+	if (!bgp || !bgp->midr_nds_info || !bgp->midr_nds_info->session_ledger)
+		return;
+	mi = bgp->midr_nds_info;
+
+	for (ALL_LIST_ELEMENTS(mi->session_ledger, node, nnode, e)) {
+		if (e->transport.s_addr != transport.s_addr)
+			continue;
+		MIDR_FLOW_LOG("MIDR 台账：销账 %pI4（原因=%s）", &transport,
+			      midr_session_reason_str(e->reason));
+		list_delete_node(mi->session_ledger, node);
+		XFREE(MTYPE_MIDR_SESSION_LEDGER, e);
+		return;
+	}
+}
+
+/* ===========================================================================
  * NDS node table
  * =========================================================================*/
 
@@ -364,7 +486,7 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
 
 	/* 4. 成为邻居：确定 peer 后才标 is_adjacent，直连，并显式通知 CL。 */
 	entry->is_adjacent = true;
-	midr_ctrl_connect(bgp, entry);
+	midr_ctrl_connect(bgp, entry, MIDR_SESSION_SAME_GROUP);
 	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
 
 	MIDR_FLOW_LOG("MIDR 发现：节点 %pFX 群 %u -> 建邻居（探测+建连）",
@@ -755,7 +877,8 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 
 	/* 2. 与新群成员建连（离群 new_gid==0 时无成员可连，跳过）。 */
 	if (new_gid != 0)
-		connected = midr_ctrl_connect_group(bgp, new_gid);
+		connected = midr_ctrl_connect_group(bgp, new_gid,
+						    MIDR_SESSION_SAME_GROUP);
 
 	/* 3. 拆旧群：邻接但已不同群的节点全部 detach。 */
 	frr_each (midr_node_hash, &mi->global_view->nodes, entry) {
@@ -1694,7 +1817,11 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 						 &ev->node_id);
 					continue;
 				}
-				midr_ctrl_connect(bgp, entry);
+				/* 台账：CL 群间锚点边——这条边对端不同群，
+				 * should_peer 推不出来，清理时全靠账认。
+				 * 【我方改动，需知会 zhc】本行原为两参调用。 */
+				midr_ctrl_connect(bgp, entry,
+						  MIDR_SESSION_CL_ANCHOR);
 				connected++;
 			}
 		MIDR_FLOW_LOG("MIDR I-7：ANCHOR 处理 %u 个锚点候选，尝试建连 %u 个",
@@ -2464,6 +2591,7 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	mi->rep_dir = list_new();
 	mi->bootstrap_list = list_new(); /* §8.32 候选引导节点清单 */
 	mi->session_blacklist = list_new(); /* 会话排除名单 */
+	mi->session_ledger = list_new();    /* 会话台账（结论 20） */
 	mi->perf_seqno = 0;
 	mi->cap_seqno = 0;
 
@@ -2552,6 +2680,14 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 		for (ALL_LIST_ELEMENTS(mi->session_blacklist, node, nnode, a))
 			XFREE(MTYPE_MIDR_SESSION_EXCLUDE, a);
 		list_delete(&mi->session_blacklist);
+	}
+	if (mi->session_ledger) { /* 会话台账：实例销毁 = 全部会话消失，账清空 */
+		struct listnode *node, *nnode;
+		struct midr_session_ledger_entry *e;
+
+		for (ALL_LIST_ELEMENTS(mi->session_ledger, node, nnode, e))
+			XFREE(MTYPE_MIDR_SESSION_LEDGER, e);
+		list_delete(&mi->session_ledger);
 	}
 
 	XFREE(MTYPE_BGP_MIDR, mi);

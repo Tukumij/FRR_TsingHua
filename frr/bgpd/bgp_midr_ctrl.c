@@ -865,7 +865,19 @@ static void midr_ctrl_udp_recv(struct event *t)
 			  &msg.requester_rid, &msg.requester_transport,
 			  (unsigned int)req.asn, target_group);
 
-		midr_ctrl_connect(bgp, &req);
+		/*
+		 * 台账原因按"我这边为什么也需要这条边"记，不按"谁先动手"记。
+		 * target_group 是发起方自己的群号（见 midr_ctrl_send_peer_request）：
+		 *   == 我的群号 → 同群互联，这条边我方同样有需求，我退群时该拆；
+		 *      记成 PEER_REQ_REPLY 会让"只拆 SAME_GROUP"的清理判据漏掉它。
+		 *   != 我的群号 → 才是真回声（需求 owner 在对端，我不该主动拆）。
+		 * 上面那道群号白名单（批 2 删）在时本判断恒真；白名单删掉后自然分岔，
+		 * 此处零改动 —— 同一个比较从"拒绝判据"降级为"记账判据"。
+		 */
+		midr_ctrl_connect(bgp, &req,
+				  target_group == mi->local_group_id
+					  ? MIDR_SESSION_SAME_GROUP
+					  : MIDR_SESSION_PEER_REQ_REPLY);
 		break;
 	}
 	case MIDR_CTRL_REP_LIST_REQ:
@@ -1047,11 +1059,13 @@ bool midr_nds_peer_is_overlay(struct peer *peer)
 	return true;
 }
 
-void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
+void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
+		       enum midr_session_reason reason)
 {
 	union sockunion su;
 	struct prefix locator;
 	struct peer *peer;
+	struct in_addr remote_rid = { .s_addr = INADDR_ANY };
 	as_t asn = entry->asn;
 	int ret;
 
@@ -1080,6 +1094,22 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry)
 	}
 
 	prefix2sockunion(&locator, &su);
+
+	/*
+	 * 台账家规①：登记放在下面两道去重检查【之前】。"MIDR 需要这条边"和
+	 * "要不要新建会话"是两回事——会话可能早就存在（手工建过、复用了原生
+	 * 会话），那时不必再建，但这笔账必须记上，否则将来凭账认边时它无名无姓，
+	 * 会被清理流程当无主边误拆。排除名单那道拦在前面是对的：被排除 = 这条边
+	 * 根本不该有，记账无意义。
+	 * 家规③（复用原生会话的边也记账、⑦ 拒拆时账照销）由本处登记 + 拆口
+	 * 无条件销账共同实现，账里不再存 reused 标记（08-10 定案：复用会话根本
+	 * 不打 OVERLAY 标、⑦ 认人不靠账，该字段功能性为零）。
+	 */
+	if (entry->node_id.family == AF_INET)
+		remote_rid = entry->node_id.u.prefix4;
+	if (locator.family == AF_INET)
+		midr_nds_ledger_note(bgp, locator.u.prefix4, reason, remote_rid,
+				     entry->group_id);
 
 	/*
 	 * S5 第一道去重（⑦）：transport 地址上已有会话。地址被占 = 无法另建（BGP
@@ -1164,6 +1194,15 @@ static void midr_try_disconnect(struct bgp *bgp,
 	midr_node_get_locator(entry, &locator);
 	prefix2sockunion(&locator, &su);
 
+	/*
+	 * 拆口销账（结论 20）：走到这里 = MIDR 判定"这条边我不需要了"，需求没了
+	 * 账就销——放在最前面，三条退出路径（无 peer / ⑦ 拒拆 / 真拆）都覆盖到。
+	 * ⑦ 拒拆那条尤其要销：守卫护的是运维会话本体，台账记的是我方需求，
+	 * 两件事（答疑 14）。账留着会让后续凭账认边把运维会话认成 MIDR 的边。
+	 */
+	if (locator.family == AF_INET)
+		midr_nds_ledger_drop(bgp, locator.u.prefix4);
+
 	struct peer *peer = peer_lookup(bgp, &su);
 	if (!peer)
 		return;
@@ -1203,7 +1242,8 @@ void midr_mark_topology(struct bgp *bgp, const struct midr_node_entry *entry)
 		   &entry->node_id, entry->group_id);
 }
 
-int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id)
+int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id,
+			    enum midr_session_reason reason)
 {
 	struct midr_node_entry *entry;
 	int count = 0;
@@ -1216,7 +1256,7 @@ int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id)
 			continue;
 		if (entry->group_id != group_id)
 			continue;
-		midr_ctrl_connect(bgp, entry);
+		midr_ctrl_connect(bgp, entry, reason);
 		/*
 		 * 标记为邻居——与发现路径 midr_nds_on_node_discovered 一致。少了这句，
 		 * connect_group 建的会话不带 is_adjacent，后续换组/离群时按 is_adjacent

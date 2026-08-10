@@ -14,6 +14,10 @@
 #include <stdbool.h>
 #include <netinet/in.h>
 
+/* enum midr_session_reason（会话台账原因）按值出现在 midr_ctrl_connect 的
+ * 签名里，必须见到定义；顺带让本头自洽（原先靠各 .c 先包含 nds.h 才编得过）。 */
+#include "bgpd/bgp_midr_nds.h"
+
 struct bgp;
 struct bgp_midr_nds;
 struct midr_node_entry;
@@ -121,9 +125,13 @@ extern void midr_ctrl_finish(struct bgp *bgp);
  * Called by bgp_midr_nds.c (NDS) to initiate a (multi-hop eBGP + BGP-LS) session to
  * a node, after NDS has decided to peer.  Dedups against an existing peer and
  * sends a reverse PEER_REQUEST so the far end peers back.
+ *
+ * reason = 调用方"为什么要这条边"，登进会话台账（结论 20）。每个调用点自报
+ * 来意，不在这里猜——拆会话/对账时凭它认出保底、群间、运维点名的合法边。
  */
 extern void midr_ctrl_connect(struct bgp *bgp,
-			      const struct midr_node_entry *entry);
+			      const struct midr_node_entry *entry,
+			      enum midr_session_reason reason);
 
 /*
  * 把一个刚建出的 peer 整形成 MIDR overlay 会话：multihop + update-source
@@ -152,9 +160,10 @@ extern void midr_ctrl_on_node_remove(struct bgp *bgp,
 /*
  * Initiate BGP sessions to every non-self node in the given group (used by
  * the new-node join orchestration after a JOIN decision).  Returns the
- * number of members a session was initiated to.
+ * number of members a session was initiated to.  reason 透传给台账。
  */
-extern int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id);
+extern int midr_ctrl_connect_group(struct bgp *bgp, uint32_t group_id,
+				   enum midr_session_reason reason);
 
 /*
  * Hierarchical-discovery requests (new node side), sent over the TCP short

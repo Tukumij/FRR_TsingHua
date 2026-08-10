@@ -134,6 +134,13 @@ DEFUN(midr_session,
 			/* 本路径命令【成功】，同样是运维显式意图 → 一并解除排除
 			 * （见下方 peer_remote_as 前那段注释）。 */
 			midr_nds_session_exclude_del(bgp, su.sin.sin_addr);
+			/* 台账家规②：运维点名 → 记 MANUAL（粘性，之后自动流程
+			 * 不改写它的原因）。会话已存在也照记——记账不看去重。 */
+			midr_nds_ledger_note(bgp, su.sin.sin_addr,
+					     MIDR_SESSION_MANUAL,
+					     midr_nds_rid_by_transport(
+						     bgp, su.sin.sin_addr),
+					     0);
 			vty_out(vty,
 				"MIDR session %s 已存在（MIDR overlay 会话），已确保形态一致\n",
 				argv[2]->arg);
@@ -178,6 +185,11 @@ DEFUN(midr_session,
 	peer = peer_lookup(bgp, &su);
 	if (peer)
 		midr_nds_ctrl_setup_overlay_peer(bgp, peer);
+
+	/* 台账家规②：运维点名建的边记 MANUAL（粘性）。本轮骨干互连也走这条
+	 * 命令（Q7 定：骨干纯手工），故引导之间的边同样落在 MANUAL 名下。 */
+	midr_nds_ledger_note(bgp, su.sin.sin_addr, MIDR_SESSION_MANUAL,
+			     midr_nds_rid_by_transport(bgp, su.sin.sin_addr), 0);
 
 	vty_out(vty, "MIDR session %s AS %u created\n", argv[2]->arg, asn);
 	return CMD_SUCCESS;
@@ -236,6 +248,11 @@ DEFUN(no_midr_session,
 	 */
 	if (!midr_nds_detach_by_locator(bgp, su.sin.sin_addr))
 		peer_delete(peer);
+
+	/* 拆口销账：detach 那条路已经过 midr_try_disconnect 销过账，这里补的是
+	 * 上面 peer_delete 退化分支（该地址不对应已知节点，detach 走不到）。
+	 * drop 幂等，重复调用无副作用。 */
+	midr_nds_ledger_drop(bgp, su.sin.sin_addr);
 
 	/*
 	 * 持久排除而非临时拔线——运维显式敲这条命令表达"不想再跟这个节点做
@@ -940,17 +957,20 @@ DEFUN(show_midr_neighbors,
 
 	nodes = &bgp->midr_nds_info->global_view->nodes;
 
-	vty_out(vty, "%-18s %-8s %-14s %-10s %s\n",
-		"Neighbor", "ASN", "State", "Group-ID", "Capabilities");
-	vty_out(vty, "%-18s %-8s %-14s %-10s %s\n",
+	vty_out(vty, "%-18s %-8s %-14s %-10s %-15s %s\n",
+		"Neighbor", "ASN", "State", "Group-ID", "Origin",
+		"Capabilities");
+	vty_out(vty, "%-18s %-8s %-14s %-10s %-15s %s\n",
 		"------------------", "--------", "--------------",
-		"----------", "------------");
+		"----------", "---------------", "------------");
 
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
 		struct midr_node_entry *ne = NULL;
+		const struct midr_session_ledger_entry *le = NULL;
 		const char *nbr_disp;
 		char taddr[INET_ADDRSTRLEN];
 		char state_buf[32];
+		char origin[20];
 
 		/* Only peers carrying the BGP-LS AF are MIDR sessions. */
 		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
@@ -998,15 +1018,33 @@ DEFUN(show_midr_neighbors,
 		    !midr_underlay_reachable(bgp, &peer->connection->su))
 			strlcat(state_buf, " (no route)", sizeof(state_buf));
 
+		/*
+		 * Origin = 会话台账里"这条边为什么存在"（轮 1 溢出条 1）。
+		 * 查账键是 transport：MIDR 自建会话的连接地址就是 transport；
+		 * 复用原生会话时连接地址是链路地址、对不上，故优先用节点表里的
+		 * transport 反查、再回落到连接地址。查不到账印 `-`（运维原生
+		 * 会话、或 MIDR 没记过需求的边，两者都属"不是 MIDR 要的边"）。
+		 */
+		if (ne && ne->has_transport_addr)
+			le = midr_nds_ledger_lookup(bgp, ne->transport_addr);
+		if (!le && sockunion_family(&peer->connection->su) == AF_INET)
+			le = midr_nds_ledger_lookup(
+				bgp, peer->connection->su.sin.sin_addr);
+		if (le)
+			snprintf(origin, sizeof(origin), "%s",
+				 midr_session_reason_str(le->reason));
+		else
+			snprintf(origin, sizeof(origin), "-");
+
 		vty_out(vty, "%-18s %-8u %-14s ", nbr_disp, peer->as,
 			state_buf);
 
 		if (ne)
-			vty_out(vty, "%-10u %s\n", ne->group_id,
+			vty_out(vty, "%-10u %-15s %s\n", ne->group_id, origin,
 				midr_caps_str(ne->capabilities, caps_buf,
 					      sizeof(caps_buf)));
 		else
-			vty_out(vty, "%-10s %s\n", "n/a", "n/a");
+			vty_out(vty, "%-10s %-15s %s\n", "n/a", origin, "n/a");
 	}
 
 	if (!any) {
