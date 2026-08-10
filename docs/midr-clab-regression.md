@@ -27,6 +27,11 @@ g2c            g1c—g1d—g1e         g3c
    的群 3。真 CL 按指标选群 1（≠首条）；若 CL 退化回老占位逻辑"取首条"会选群 3 →
    成员仅 3 台 → CREATE → 轮 A 直接 FAIL——"选中的不是排最前的"本身就是判据。
    顺带覆盖"手配条目无 rid、应答时刻反查回填"路径（`decisions/midr-rep-list-rid.md`）。
+   **⚠ 08-10 定案（轮 2 批 1.5 将执行）：`midr rep group` 手配命令整体删除**——本条判据
+   与 rid 双路径覆盖随之失效：目录改纯推导（序不可控），RECOMMEND 确定性只由上面第 2 条
+   netem 延迟差独立保证（真 CL 已合并、"取首条"占位逻辑早已不在主路径，退化风险由 cl-test
+   单测层覆盖）。批 1.5 执行时改写本节 + 双轮重跑；改写前本条描述的仍是当下 lab 现状。
+   定案出处 = `docs/群间保底连接/轮2/轮2执行计划.md` 答疑 92。
 
 地址速查：transport=loopback `10.99.0.<X>`、router-id `10.0.0.<X>`、ASN `650<X>`
 （X：g1a-e=11..15、g2a-c=21..23、g3a-c=31..33、newnode=99）。
@@ -59,6 +64,7 @@ sudo docker exec clab-midr-join-newnode ping -c3 10.99.0.31   # ≈45ms
 # ③ 骨干收敛（约 30-60s）：11 台互见
 sudo docker exec clab-midr-join-g1a vtysh -c "show midr nodes"   # 11 行（含 self）
 # ④ 目录次序：3 条手配、次序=群3、群2、群1、rid 列显 "-"（内存无 rid，wire 应答时刻回填）
+#    ⚠ 08-10 定：手配目录随轮 2 批 1.5 删除，届时本步换"show midr nodes 按 GroupRep 位数出 3 代表"（见 §1 部署要点第 3 条的定案注）
 sudo docker exec clab-midr-join-g1a vtysh -c "show midr reps"
 ```
 
