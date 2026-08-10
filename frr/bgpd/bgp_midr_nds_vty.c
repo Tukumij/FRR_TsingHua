@@ -404,125 +404,20 @@ DEFUN(no_midr_role_group_rep,
 }
 
 /* ------------------------------------------------------------------ */
-/* midr rep group <GID> transport <IP> remote-as <ASN>                 */
-/* (bootstrap-side static representative directory)                     */
+/* `midr rep group` 已于 2026-08-11（保底轮 2 批 1.5）删除。            */
+/*                                                                      */
+/* 删它是为了断掉影子条目的源头：手配目录条目没有 router-id，引导应答   */
+/* REP_LIST 时只能按 transport 反查节点表回填真名，反查不中就发 rid=0， */
+/* 收方于是拿 transport 冒充 node_id 建占位条目——同一台机器在节点表里  */
+/* 占两条键，无人合并，污染 CL 的群规模/好链路计数。目录改为只剩"按     */
+/* GROUP_REP 能力位从节点表推导"一个来源后，条目的 rid 取自节点表的真名 */
+/* 键、恒有真名，rid=0 这个中间态从产生源上消失。                       */
+/*                                                                      */
+/* 引导冷启动时目录为空不需要手配兜底：应答侧空目录本就沉默不回包，请求 */
+/* 侧 3s×5 死心后 failover 换下一台引导，等 BGP-LS 收敛后自愈。         */
+/* 救僵尸群改用 `midr role group-rep`（带"群里已有代表则拒"守卫）。     */
+/* 决策见 docs/群间保底连接/轮2/轮2执行计划.md 答疑 92 与批 1.5 段。    */
 /* ------------------------------------------------------------------ */
-
-DEFUN(midr_rep,
-      midr_rep_cmd,
-      "midr rep group (1-4294967295) transport A.B.C.D remote-as (1-4294967295) [router-id A.B.C.D]",
-      "MIDR configuration\n"
-      "Register a group representative (bootstrap directory)\n"
-      "Group\n"
-      "Group ID value\n"
-      "Representative transport address\n"
-      "Representative IPv4 address\n"
-      "Remote AS\n"
-      "AS number\n"
-      "Representative router-id (真名，可选)\n"
-      "Representative router-id value\n")
-{
-	VTY_DECLVAR_CONTEXT(bgp, bgp);
-	uint32_t gid = (uint32_t)atol(argv[3]->arg);
-	struct in_addr rep_transport;
-	struct in_addr rep_rid = { .s_addr = INADDR_ANY };
-	as_t asn = (as_t)atol(argv[7]->arg);
-	int idx = 0; /* argv_find 必须先初始化：本 fork 已因此踩过一次真 bug */
-
-	if (!bgp->midr_nds_info) {
-		vty_out(vty, "%% MIDR not initialized\n");
-		return CMD_WARNING;
-	}
-
-	/*
-	 * 守卫：只有引导节点能手配群代表目录。
-	 *
-	 * 这份目录（rep_dir）的用途是【引导节点应答新节点问路】——新节点发
-	 * REP_LIST_REQ，引导节点把它连同"节点表里带 GROUP_REP 位的推导候选"
-	 * 一起发回去。普通节点手里根本没有"要发给谁"的场景。
-	 *
-	 * 而普通节点想知道谁是代表，正确做法是看 `show midr reps` 上半段——
-	 * 那是按能力位从节点表过滤出来的全网视图，靠 BGP-LS NLRI 自动发现、
-	 * 会随对端上下线更新。手配目录是死的（无刷新无老化），拿它当"谁是
-	 * 代表"的依据只会读到陈旧信息。
-	 *
-	 * 所以这条命令是【引导节点专用、且属非常规手段】：正常情况下每个群
-	 * 都会自己长出代表并经 NLRI 泛洪出去，不需要手配；只有引导节点刚起
-	 * 来、节点表还空着，而新节点已经来问路这种特殊窗口才用得上。
-	 */
-	if (!(bgp->midr_nds_info->local_capabilities & MIDR_CAP_BOOTSTRAP)) {
-		vty_out(vty,
-			"%% 本节点不是引导节点（无 BOOTSTRAP 能力位），拒绝手配群代表目录\n");
-		vty_out(vty,
-			"%% 该目录只供引导节点应答新节点问路；普通节点看代表请用 `show midr reps` 上半段（节点表自动发现）\n");
-		vty_out(vty,
-			"%% 确需本节点当引导节点，请先配 `midr role bootstrap`\n");
-		zlog_warn("MIDR: 非引导节点上执行 `midr rep group %u transport %s`，已拒绝（rep_dir 仅供引导节点）",
-			  gid, argv[5]->arg);
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
-	if (inet_pton(AF_INET, argv[5]->arg, &rep_transport) != 1) {
-		vty_out(vty, "%% Invalid transport address: %s\n", argv[5]->arg);
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
-	/*
-	 * 可选 router-id（真名）。不给就填 0，沿用旧行为：应答 REP_LIST 时按
-	 * transport 去节点表现查回填进报文。给了则直接带真名——补的正是"引导
-	 * 节点刚起、节点表还空着、反查也查不到"那个窗口，那时收方只能退回
-	 * 拿 transport 冒充 node_id 的旧占位路径（dual-ctx 假失败的老路）。
-	 */
-	if (argv_find(argv, argc, "router-id", &idx)) {
-		if (inet_pton(AF_INET, argv[idx + 1]->arg, &rep_rid) != 1) {
-			vty_out(vty, "%% Invalid router-id: %s\n",
-				argv[idx + 1]->arg);
-			return CMD_WARNING_CONFIG_FAILED;
-		}
-	}
-
-	midr_rep_dir_add(bgp, gid, rep_transport, asn, rep_rid);
-	if (rep_rid.s_addr != INADDR_ANY)
-		vty_out(vty, "MIDR rep for group %u at %s AS %u (rid %pI4) added\n",
-			gid, argv[5]->arg, asn, &rep_rid);
-	else
-		vty_out(vty, "MIDR rep for group %u at %s AS %u added\n", gid,
-			argv[5]->arg, asn);
-	return CMD_SUCCESS;
-}
-
-DEFUN(no_midr_rep,
-      no_midr_rep_cmd,
-      "no midr rep group (1-4294967295) transport A.B.C.D",
-      NO_STR
-      "MIDR configuration\n"
-      "Register a group representative (bootstrap directory)\n"
-      "Group\n"
-      "Group ID value\n"
-      "Representative transport address\n"
-      "Representative IPv4 address\n")
-{
-	VTY_DECLVAR_CONTEXT(bgp, bgp);
-	uint32_t gid = (uint32_t)atol(argv[4]->arg);
-	struct in_addr rep_transport;
-
-	if (!bgp->midr_nds_info) {
-		vty_out(vty, "%% MIDR not initialized\n");
-		return CMD_WARNING;
-	}
-	if (inet_pton(AF_INET, argv[6]->arg, &rep_transport) != 1) {
-		vty_out(vty, "%% Invalid transport address: %s\n", argv[6]->arg);
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
-	if (!midr_rep_dir_del(bgp, gid, rep_transport)) {
-		vty_out(vty, "%% No such rep (group %u, %s)\n", gid,
-			argv[6]->arg);
-		return CMD_WARNING;
-	}
-	vty_out(vty, "MIDR rep for group %u at %s removed\n", gid, argv[6]->arg);
-	return CMD_SUCCESS;
-}
 
 /* ------------------------------------------------------------------ */
 /* midr bootstrap <IP> remote-as <ASN>  (command O, run on a new node) */
@@ -803,8 +698,6 @@ DEFUN(show_midr_reps,
       "Show group representatives (nodes with the GROUP_REP capability)\n")
 {
 	struct bgp *bgp = bgp_get_default();
-	struct listnode *node;
-	struct midr_rep_entry *r;
 
 	if (!bgp) {
 		vty_out(vty, "%% No BGP instance found\n");
@@ -816,41 +709,14 @@ DEFUN(show_midr_reps,
 		return CMD_WARNING;
 	}
 
-	midr_show_node_table(vty, bgp, MIDR_CAP_GROUP_REP);
-
 	/*
-	 * 普通节点到此为止，下半段只给引导节点看。
-	 *
-	 * 理由：rep_dir 对普通节点是 join 那一刻从引导节点收来的【死快照】——
-	 * 全代码没有任何定时器刷新或老化它（写点只有收 REP_LIST_RESP 时的
-	 * 全量替换、手配增删），代表换届/下线它一概不知。而上表是活的（按能
-	 * 力位从节点表过滤，随 NLRI 更新、会 expire）、更全、带 router-id，
-	 * 看代表本来就该看上表。
-	 *
-	 * 再者本段标题是"served first in REP_LIST"（我要发出去的目录），而
-	 * 普通节点既不允许手配（见 midr_rep 的守卫）、也没有应答问路的场景，
-	 * 把它显示出来只会被读成"这是我配的"。故整段隐藏，不留条数提示。
+	 * 只剩这一段"全网视图"（按 GROUP_REP 能力位从节点表过滤，随 NLRI 更新、
+	 * 会 expire、带 router-id）。原下半段 `Local rep directory` 已随
+	 * `midr rep group` 一并删除（2026-08-11 批 1.5）——手配来源没了之后，
+	 * 引导侧 rep_dir 恒空，加入方那份则是 join 那一刻收来的死快照（无刷新
+	 * 无老化），展示出来只会被读成"这是我配的"。看代表一律看本表。
 	 */
-	if (!(bgp->midr_nds_info->local_capabilities & MIDR_CAP_BOOTSTRAP))
-		return CMD_SUCCESS;
-
-	/* 本地 rep_dir (手配/学来, REP_LIST 应答排前的来源)——引导节点专属段，
-	 * 与上表"全网视图"(按位推导)区分; 手配/学来的区分标记是未来项 F
-	 * (from_config)。 */
-	vty_out(vty, "\nLocal rep directory (rep_dir, served first in REP_LIST):\n");
-	if (list_isempty(bgp->midr_nds_info->rep_dir))
-		vty_out(vty, "  (none)\n");
-	else
-		for (ALL_LIST_ELEMENTS_RO(bgp->midr_nds_info->rep_dir, node, r)) {
-			char rid_buf[INET_ADDRSTRLEN] = "-";
-
-			if (r->rep_rid.s_addr != INADDR_ANY)
-				inet_ntop(AF_INET, &r->rep_rid, rid_buf,
-					  sizeof(rid_buf));
-			vty_out(vty, "  group %u -> %pI4 (AS %u, rid %s)\n",
-				r->group_id, &r->rep_transport,
-				(unsigned int)r->rep_asn, rid_buf);
-		}
+	midr_show_node_table(vty, bgp, MIDR_CAP_GROUP_REP);
 
 	return CMD_SUCCESS;
 }
@@ -1268,14 +1134,6 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	vty_out(vty, "        将本节点设为群代表(group-rep)\n");
 	vty_out(vty, "    %sno midr role group-rep%s\n", C_CMD, C_RST);
 	vty_out(vty, "        取消本节点的群代表角色\n");
-	vty_out(vty,
-		"    %smidr rep group <GID> transport <IP> remote-as <ASN>%s\n",
-		C_CMD, C_RST);
-	vty_out(vty,
-		"        引导目录:登记某群的群代表(可达地址 + ASN),供新节点发现\n");
-	vty_out(vty, "    %sno midr rep group <GID> transport <IP>%s\n", C_CMD,
-		C_RST);
-	vty_out(vty, "        从引导目录删除指定群代表\n");
 	vty_out(vty, "    %smidr bootstrap <IP> remote-as <ASN>%s\n", C_CMD,
 		C_RST);
 	vty_out(vty,
@@ -1395,8 +1253,6 @@ void bgp_midr_nds_vty_init(void)
 	install_element(BGP_NODE, &no_midr_role_bootstrap_cmd);
 	install_element(BGP_NODE, &midr_role_group_rep_cmd);
 	install_element(BGP_NODE, &no_midr_role_group_rep_cmd);
-	install_element(BGP_NODE, &midr_rep_cmd);
-	install_element(BGP_NODE, &no_midr_rep_cmd);
 	install_element(BGP_NODE, &midr_bootstrap_cmd);
 	install_element(BGP_NODE, &no_midr_bootstrap_cmd);
 	install_element(BGP_NODE, &midr_transport_address_cmd);

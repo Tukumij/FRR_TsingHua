@@ -417,13 +417,12 @@ static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 		item.group_id = htonl(r->group_id);
 		item.rep_transport = r->rep_transport;
 		item.rep_asn = htonl((uint32_t)r->rep_asn);
-		/* v2 真名栏: 学来的条目自带 rid; 手配条目 (rid=0) 在应答时刻按
-		 * transport 反查节点表回填, 仍查不到就发 0 (收方走旧占位路径,
-		 * 行为与 v1 相同)。反查是每次应答现查现填, 视图收敛后自愈。 */
-		item.rep_rid = r->rep_rid.s_addr != INADDR_ANY
-				       ? r->rep_rid
-				       : midr_nds_rid_by_transport(
-						 bgp, r->rep_transport);
+		/* v2 真名栏: rep_dir 里的条目一律自带 rid——手配来源已随
+		 * `midr rep group` 删除 (2026-08-11 批 1.5), 剩下的唯一来源是
+		 * "收 REP_LIST_RESP 全量替换", 那些条目的 rid 由对端按节点表真名
+		 * 键填好。原先"手配条目 rid=0 → 应答时刻按 transport 反查回填"的
+		 * 那一步随之取消 (反查不中会发 0, 正是影子条目的源头)。 */
+		item.rep_rid = r->rep_rid;
 		stream_put(s, &item, sizeof(item));
 		count++;
 		n_dir++;

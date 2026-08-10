@@ -839,7 +839,8 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
  * 停止对 rep_dir 单条代表条目的评估期探测（I-2 + 删 link，不拆会话——只探不
  * 连的代表本就没有会话）。midr_group_reconverge 第 4 步与 ANCHOR 决策执行后
  * 的收尾共用，抽出来避免重复。键的取法必须与 midr_join_on_rep_list 起探时一
- * 致（有真名用真名、否则用 transport 建的占位条目），否则找不到条目、停不掉。
+ * 致——占位路删除后（2026-08-11 批 1.5）双方恒走真名：rid=0 的条目起探时就被
+ * 跳过、压根没起探，这里直接返回即可。
  */
 static void midr_stop_rep_probe_entry(struct bgp *bgp,
 				      const struct midr_rep_entry *r)
@@ -848,10 +849,10 @@ static void midr_stop_rep_probe_entry(struct bgp *bgp,
 	struct midr_node_entry key = {};
 	struct midr_node_entry *rep_entry;
 
-	if (r->rep_rid.s_addr != INADDR_ANY)
-		midr_prefix_from_in_addr(&key.node_id, r->rep_rid);
-	else
-		midr_prefix_from_in_addr(&key.node_id, r->rep_transport);
+	if (r->rep_rid.s_addr == INADDR_ANY)
+		return; /* 起探时已跳过（无真名不建条目），无探可停 */
+
+	midr_prefix_from_in_addr(&key.node_id, r->rep_rid);
 
 	rep_entry = midr_node_hash_find(&mi->global_view->nodes, &key);
 	/* is_self：本节点自兼群代表时不能把自己停了。is_adjacent：该代表若已是
@@ -2515,21 +2516,31 @@ void midr_join_on_rep_list(struct bgp *bgp)
 		 * 群代表此时尚未有 BGP-LS 会话（bootstrap 只是 UDP 通道），
 		 * global_view 里还没有它的条目，而 midr_pm_add_target() 要求
 		 * 探测目标已存在于 global_view 才会启动探测，故先灌一条条目。
-		 * 键的取法（dual-ctx 根治，协议 v2 起目录条目带真名）：
-		 *   - rep_rid 非 0 → 以真名（router-id）为键。稍后该代表的
-		 *     Node NLRI / MEMBER_LIST 正式条目同键命中同一条，一台机器
-		 *     不再占两条表项、两个探测 ctx 抢同一地址的回复；
-		 *   - rep_rid 为 0（旧引导节点 / 应答方反查不到）→ 沿用旧法：拿
-		 *     transport addr 冒充 node_id 建占位条目（CL 侧兼容双查会按
-		 *     transport 回落命中，行为与 v1 相同）。
-		 * 守卫：rid 是自己时不按真名建（会撞 self 条目），走旧路。
+		 * 键恒取真名（router-id）：稍后该代表的 Node NLRI / MEMBER_LIST
+		 * 正式条目同键命中同一条，一台机器不占两条表项、两个探测 ctx 不会
+		 * 抢同一地址的回复。
+		 *
+		 * rid=0 的旧占位路（拿 transport 冒充 node_id 建条目）已于
+		 * 2026-08-11（批 1.5）删除——它正是影子条目的成因：占位条目与真名
+		 * 条目两键并存、无人合并，污染 CL 的群规模/好链路计数，且"会不会
+		 * 自愈"取决于 pm_is_known_transport 遍历先命中谁（哈希桶顺序）。
+		 * 三个 rid=0 来源均已灭：旧 v1 引导被版本字节挡在门外、手配目录
+		 * 随 `midr rep group` 删除、引导未收敛由"空目录沉默 + 3s×5 死心 +
+		 * failover"盖住。故此处收到 rid=0 只可能是对端异常，**告警 + 跳过
+		 * 该条**（该候选群不参与本轮评估，宁少评不造影子）。
+		 *
+		 * 守卫：rid 是自己时跳过（会撞 self 条目——自己就是该群代表时，
+		 * self 条目启动即有，无需也不该在此重建/重探）。
 		 */
-		if (r->rep_rid.s_addr != INADDR_ANY &&
-		    !IPV4_ADDR_SAME(&r->rep_rid, &bgp->router_id))
-			midr_prefix_from_in_addr(&locator, r->rep_rid);
-		else
-			midr_prefix_from_in_addr(&locator, r->rep_transport);
+		if (r->rep_rid.s_addr == INADDR_ANY) {
+			zlog_warn("MIDR 加入：群 %u 代表 %pI4 的目录条目无 router-id（rid=0），跳过该条——不建占位条目",
+				  r->group_id, &r->rep_transport);
+			continue;
+		}
+		if (IPV4_ADDR_SAME(&r->rep_rid, &bgp->router_id))
+			continue;
 
+		midr_prefix_from_in_addr(&locator, r->rep_rid);
 		key.node_id = locator;
 		entry = midr_node_hash_find(&mi->global_view->nodes, &key);
 		if (!entry) {

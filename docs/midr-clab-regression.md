@@ -23,15 +23,14 @@ g2c            g1c—g1d—g1e         g3c
    5 台=JOIN 可达成；轮 B 再把两台停掉回到 3 台=CREATE，分界线双向验证。
 2. **netem 时延（yaml exec 挂载）**：g2a:eth1 +25ms、g3a:eth1 +45ms。不加则三个代表
    全是亚毫秒 veth，RECOMMEND 按实测 RTT 选谁全看噪声、run 间随机翻转，判据没法写死。
-3. **g1a 手配 rep 目录故意按 群3→群2→群1 排序**（手配排前，任务甲机制）：目录首条=最慢
-   的群 3。真 CL 按指标选群 1（≠首条）；若 CL 退化回老占位逻辑"取首条"会选群 3 →
-   成员仅 3 台 → CREATE → 轮 A 直接 FAIL——"选中的不是排最前的"本身就是判据。
-   顺带覆盖"手配条目无 rid、应答时刻反查回填"路径（`decisions/midr-rep-list-rid.md`）。
-   **⚠ 08-10 定案（轮 2 批 1.5 将执行）：`midr rep group` 手配命令整体删除**——本条判据
-   与 rid 双路径覆盖随之失效：目录改纯推导（序不可控），RECOMMEND 确定性只由上面第 2 条
-   netem 延迟差独立保证（真 CL 已合并、"取首条"占位逻辑早已不在主路径，退化风险由 cl-test
-   单测层覆盖）。批 1.5 执行时改写本节 + 双轮重跑；改写前本条描述的仍是当下 lab 现状。
-   定案出处 = `docs/群间保底连接/轮2/轮2执行计划.md` 答疑 92。
+3. **rep 目录纯推导，无手配条目**（2026-08-11 起）：g1a 按全网 GROUP_REP 能力位从节点表
+   推导出三个群代表，目录里的每条都自带 router-id（推导条目以真名为键，rid 现成）。
+   〔历史：原先 g1a conf 里有三行 `midr rep group` 手配条目，故意按"群3→群2→群1"排序，
+   拿"选中的不是排最前的"当"CL 没退化回取首条"的判据；该命令已随保底轮 2 批 1.5 删除
+   （它是影子条目的源头，见 `decisions/midr-rep-list-rid.md` §7）。推导序不可控，**这条
+   判据随之作废**——RECOMMEND 的确定性改由上面第 2 条 netem 延迟差**独立保证**，"取首条"
+   退化风险由 cl-test 单测层覆盖。⚠ 不要为了留住这条判据去给目录条目补 rid，那是被否掉的
+   治标路。定案出处 = `docs/群间保底连接/轮2/轮2执行计划.md` 答疑 92。〕
 
 地址速查：transport=loopback `10.99.0.<X>`、router-id `10.0.0.<X>`、ASN `650<X>`
 （X：g1a-e=11..15、g2a-c=21..23、g3a-c=31..33、newnode=99）。
@@ -63,8 +62,8 @@ sudo docker exec clab-midr-join-newnode ping -c3 10.99.0.21   # ≈25ms
 sudo docker exec clab-midr-join-newnode ping -c3 10.99.0.31   # ≈45ms
 # ③ 骨干收敛（约 30-60s）：11 台互见
 sudo docker exec clab-midr-join-g1a vtysh -c "show midr nodes"   # 11 行（含 self）
-# ④ 目录次序：3 条手配、次序=群3、群2、群1、rid 列显 "-"（内存无 rid，wire 应答时刻回填）
-#    ⚠ 08-10 定：手配目录随轮 2 批 1.5 删除，届时本步换"show midr nodes 按 GroupRep 位数出 3 代表"（见 §1 部署要点第 3 条的定案注）
+# ④ 代表推导：show midr reps 应列出 3 个带 GroupRep 位的代表（g1a/g2a/g3a），每条带 Router-ID
+#    （08-11 起纯推导，无手配条目、无下半段 Local rep directory；次序不可控也不再是判据）
 sudo docker exec clab-midr-join-g1a vtysh -c "show midr reps"
 ```
 
@@ -80,8 +79,8 @@ sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
 
 | 时刻 | 事件 | 判据 |
 |---|---|---|
-| t0+秒级 | 目录到手 | newnode 日志 `REP_LIST_RESP with 3 reps`；探测键=真名（`start probing 10.0.0.11/32 -> 10.99.0.11` 等三条）；**无** `st_loss=1.000` 假失败行 |
-| t0+60s | RECOMMEND | `RECOMMEND 群 1 代表 10.99.0.11`，**选中 ≠ 目录首条（群 3）**——按指标选择的直接证据；日志里 rtt 亚毫秒级 vs g2a≈25ms/g3a≈45ms |
+| t0+秒级 | 目录到手 | newnode 日志 `REP_LIST_RESP with 3 reps`；探测键=真名（`start probing 10.0.0.11/32 -> 10.99.0.11` 等三条）；**无** `st_loss=1.000` 假失败行；**无** `rid=0，跳过该条` 告警（08-11 起 rid=0 是异常值） |
+| t0+60s | RECOMMEND | `RECOMMEND 群 1 代表 10.99.0.11`——按指标选择的直接证据 = 日志里 g1a rtt 亚毫秒级 vs g2a≈25ms/g3a≈45ms，选了最快的那个（08-11 起不再有"≠目录首条"这条判据，目录纯推导、序不可控） |
 | t0+120s | JOIN | `JOIN 群 1（5 条好链路，达到 5 条阈值）`；`建连 5 个成员` |
 | 稳态 | 收尾 | newnode `show midr join`：`Local group-id : 1`；`show midr neighbors` 5 条 Established（g1a–g1e transport）；跨群节点只探不连 |
 
@@ -165,6 +164,9 @@ sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" 
    `awk '$1=="<日期>" && $2>"<t0>"'` 先切窗口。
 
 ## 6. 实测记录（2026-07-21，bgpd @ ec554dd，本手册首跑三轮全 PASS）
+
+> ⚠ 本节是历史留档，跑在**手配目录还在**的时代（2026-08-11 批 1.5 删除）。文中"本地目录
+> 3 条、次序=群3/2/1""非目录首条"等观察对当下已不适用，判据以 §1-3 与 §3 现文为准。
 
 **基线**：12 容器全起；netem 实测 `ping 10.99.0.21` ≈25.2ms、`10.99.0.31` ≈45.2ms（分毫不差）；
 骨干 11 台互见；g1a 本地目录 3 条、次序=群 3、群 2、群 1、`rid -`。
