@@ -1093,9 +1093,14 @@ DEFUN(show_midr_neighbors,
 	 * 本表列的是"激活了 BGP-LS 的 peer"，不区分建没建起来：拆过又被对端
 	 * 重连的、跨群 ANCHOR 探测留下的，都会以非 Established 状态长期挂在
 	 * 表内。数"有几条会话可用"必须看下面这个数，不能数行数。
+	 *
+	 * ⚠ 这句话里**刻意不出现 `Established` 字样**（改措辞时别把它加回来）：
+	 * 它一出现，本行就会被 `grep -c Established` 连带数进去——批 4 实测 4 条
+	 * 会话数成 5，且错在偏多的方向，"骨干应有 N 条"这类判据会在实际少一条时
+	 * 假 PASS。表体的 State 列用的是 FRR 标准状态名，是人习惯去 grep 的词。
 	 */
 	vty_out(vty,
-		"共 %u 条已建立会话（State 非 Established 的行也在表内，别按行数计）\n",
+		"共 %u 条会话处于已建立状态（State 列为其他状态的行也在表内，别按行数计）\n",
 		established);
 
 	/* 同 C-11 的道理：no-nlri 这一档不解释，看表的人会当成故障去查。 */
