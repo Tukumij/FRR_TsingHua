@@ -125,6 +125,8 @@ clab deploy -t containerlab/topo.clab.yaml
 - `midr-shutdown-semantics.md` —— **📋 已拍板、代码未落地（07-31）**：`midr shutdown` 由行政性暂停收敛为**退网**（退化成"只有静态配置、尚未入网"的新节点：撤通告+拆 overlay 会话+停探+清 JOIN 来的群号，手配群号保留、bgpd 与 underlay 不动）。理由=开关（不杀 bgpd 退 MIDR）必须留但不必绑暂停语义；暂停的"秒级回归"只惠及窄场景，"保留旧态"是 stale 群/#9 承载耦合的复杂度之源；与 midrd 独立 daemon 计划同向。实现要点：`config_group_id` 配置值/运行值分离（不中途读 frr.conf）、两个 join 入口守卫补齐（种子自举看运行值、手动 bootstrap 看配置值，并存拒绝不静默覆盖）、退网 ≠ I-7 LEAVE（不同层，机械件复用 detach/reconverge）。排期=对接第二组轮 3 后、轮 4 前独立小专题；配置写回后置。已知边界（配置复活退役群号）归 CL owner、只记不解。
 - `midr-connect-responsibility.md` —— **✅ 责任划分 + 保底形态均已定稿（07-31 划分 / 08-05 形态）**：MIDR 建连的**判定权**怎么划。拆三层（判定/派生/执行）：**结构保底**判定与执行均归我方（跨群指标死循环：没会话→没泛洪→没条目→PM 无处下探，按性能选造不出第一条连通）；**保底之上取舍**归 CL 经 I-7 下达集合级意图、我方翻译成会话（`should_peer` 口子不外移）。**保底形态 08-05 定稿 = 四层结构**（骨干引导两两互连 + 每代表挂 ≥2 台引导 + 代表网密度归 CL + 群内全互联），全案 19 条结论、防重走表与执行排期见 **`docs/群间保底连接/`**（方案定稿.md / 引导节点更新-对接稿.md / 执行总纲.md——独立多轮任务，分支 baseline-backbone）；决策文档 §8 有定稿补记。字条 `docs/交流材料-2026-08-05-群间连接.md`（通报 + 一确认 + 一认领对齐接口）待发。
 
+- `midr-8212-overlay-policy.md` —— **✅ 已实施（08-12，保底轮 2 批 4）**：RFC 8212 把 MIDR overlay 会话的 BGP-LS 双向拦死（overlay peer 是运行时 `peer_create` 的，不可能有 frr.conf 策略；老 lab 靠 `no bgp ebgp-requires-policy` 掩盖，而该开关**整实例生效**、写了 8212 永不触发）。**解法 = `bgp_route.c` 两个 `bgp_*bound_policy_exists()` 各加一句：peer 带 `PEER_FLAG_MIDR_OVERLAY` 即视同已有策略**（只载 LS、不喂转发面、不出管理域，本不在 8212 射程内）。**原方案②"程序化挂 permit route-map"被否**：`route_map_index_add()` 是 lib static 无对外 API，空 route-map = deny all（`lib/routemap.c:2600`），且造出的 route-map 进 running-config、运维一条 `no route-map` 就能无声断掉全网 LS。TLV 过滤挂钩点的取舍见文内 §4（不构成实际代价，C 与 route-map 不互斥）。⚠ 动了 `bgp_route.c`（清单外文件，进轮 C 交付说明）。
+
 ## ⛔ 提交红线
 
 TsingHua 是独立子仓库，**只能**用父仓库的专用命令提交：

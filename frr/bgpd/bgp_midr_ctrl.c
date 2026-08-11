@@ -1577,6 +1577,37 @@ static void midr_try_disconnect(struct bgp *bgp,
 	prefix2sockunion(&locator, &su);
 
 	/*
+	 * α（08-12 拍板，批 4 提前落地）：**自动清理一律不碰 MANUAL 账下的边**。
+	 *
+	 * 运维用 `midr session` 手配的边只有运维能拆（`no midr session`）。不加这道
+	 * 守卫时的实测事故：对端发过一次 join 请求（TCP 请求处理里 learn_requester
+	 * 顺手把它学进节点表）→ 请求停了 15s 条目过期 → 走到这里把手配的骨干边
+	 * 一并删掉，而 ⑦ 归属守卫**放行**（手配边同样带 OVERLAY 标记且只载 LS，
+	 * 双条件全中），台账 MANUAL 粘性只护"原因字段"、护不住会话本体。后果 =
+	 * 骨干网无声地缺一条边，且不自愈（本机进程没重启、conf 不会重灌）。
+	 *
+	 * 位置在**销账之前**：账与会话都不动——账在，`show midr neighbors` 才还能
+	 * 显示这条边的来历；边在，运维配的东西才没被自动流程动过。
+	 *
+	 * 与 B1 断连老化（批 5）的 MANUAL 豁免是**同一条规矩**，两处生效。
+	 * 放在 try_disconnect 而不是 expire 定时器里，是因为本函数是拆会话的唯一
+	 * 出口：上游挂着 expire / withdraw / 换组多个调用点，轮 4/5 删掉 expire、
+	 * 换成第二组的 withdraw 回调后，这道守卫照旧生效。
+	 *
+	 * warn 级、不带 debug 门控：本案的"静默拆边"正是两处日志都 debug 级害的。
+	 */
+	if (locator.family == AF_INET) {
+		const struct midr_session_ledger_entry *led =
+			midr_nds_ledger_lookup(bgp, locator.u.prefix4);
+
+		if (led && led->reason == MIDR_SESSION_MANUAL) {
+			zlog_warn("midr_ctrl: %pFX（%pI4）的会话是运维手配（台账 MANUAL），跳过自动拆除——要拆请用 no midr session",
+				  &entry->node_id, &locator.u.prefix4);
+			return;
+		}
+	}
+
+	/*
 	 * 拆口销账（结论 20）：走到这里 = MIDR 判定"这条边我不需要了"，需求没了
 	 * 账就销——放在最前面，三条退出路径（无 peer / ⑦ 拒拆 / 真拆）都覆盖到。
 	 * ⑦ 拒拆那条尤其要销：守卫护的是运维会话本体，台账记的是我方需求，
