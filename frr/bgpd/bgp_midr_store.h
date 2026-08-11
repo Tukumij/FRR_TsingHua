@@ -17,8 +17,11 @@
 #include <time.h>
 
 /* 种子读回回调：每条一次；transport 为点分 IPv4 字符串（借用 SQLite 列内存，
- * 仅在回调内有效——调用方需立即用掉/拷走，不得留存指针）。 */
-typedef void (*midr_seed_cb)(const char *transport, uint32_t asn, void *arg);
+ * 仅在回调内有效——调用方需立即用掉/拷走，不得留存指针）。
+ * last_seen = 落库时的**本机墙钟**（time(NULL)，纯本地语义、从不跨节点比较），
+ * 供 `show midr bootstrap-seeds` 印"距今"；自举读回那条回调用不上、忽略即可。 */
+typedef void (*midr_seed_cb)(const char *transport, uint32_t asn,
+			     time_t last_seen, void *arg);
 
 #ifdef HAVE_SQLITE3
 /* 建表（幂等）；返回 0 成功、-1 失败（失败时上层静默降级、种子功能不可用）。 */

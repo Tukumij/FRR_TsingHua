@@ -26,6 +26,7 @@
 #include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_pm.h"
 #include "bgpd/bgp_midr_nds_vty.h"
+#include "bgpd/bgp_midr_store.h" /* show midr bootstrap-seeds：现查现出种子表 */
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_nexthop.h"
 #include "bgpd/bgp_table.h"
@@ -816,6 +817,83 @@ DEFUN(show_midr_bootstraps,
 }
 
 /* ------------------------------------------------------------------ */
+/* show midr bootstrap-seeds （子稿 §4-2）                             */
+/*                                                                     */
+/* 与上面 `show midr bootstraps` 是**两回事**，别混：                  */
+/*   - bootstraps  = 节点表按 BOOTSTRAP 能力位过滤的**运行时视图**     */
+/*     （靠对方发 Node NLRI 才看得见；批 5 引导不再发 NLRI 后它会空掉，*/
+/*      删除已登记在对接轮清理批）；                                   */
+/*   - bootstrap-seeds = **持久化种子表**（bgpd.db）现查现出，是"我连过/ */
+/*     学到过哪些引导"的跨重启记忆，重启自举的第一跳清单就从它读回。   */
+/* ------------------------------------------------------------------ */
+
+struct midr_seed_show_ctx {
+	struct vty *vty;
+	unsigned int count;
+	time_t now;
+};
+
+/* 把"距今多久"印成人话（秒/分/时/天），比裸的 epoch 好读得多。 */
+static void midr_seed_age_str(time_t age, char *buf, size_t len)
+{
+	if (age < 0)
+		snprintf(buf, len, "(未来?)"); /* 钟被调过；只提示不猜 */
+	else if (age < 60)
+		snprintf(buf, len, "%llds", (long long)age);
+	else if (age < 3600)
+		snprintf(buf, len, "%lldm%llds", (long long)(age / 60),
+			 (long long)(age % 60));
+	else if (age < 86400)
+		snprintf(buf, len, "%lldh%lldm", (long long)(age / 3600),
+			 (long long)((age % 3600) / 60));
+	else
+		snprintf(buf, len, "%lldd%lldh", (long long)(age / 86400),
+			 (long long)((age % 86400) / 3600));
+}
+
+static void midr_seed_show_cb(const char *transport, uint32_t asn,
+			      time_t last_seen, void *arg)
+{
+	struct midr_seed_show_ctx *ctx = arg;
+	char age[32];
+
+	midr_seed_age_str(ctx->now - last_seen, age, sizeof(age));
+	vty_out(ctx->vty, "%-18s %-10u %s\n", transport, asn, age);
+	ctx->count++;
+}
+
+DEFUN(show_midr_bootstrap_seeds,
+      show_midr_bootstrap_seeds_cmd,
+      "show midr bootstrap-seeds",
+      SHOW_STR
+      "MIDR information\n"
+      "Show persisted bootstrap seeds (bgpd.db, used for self-boot after restart)\n")
+{
+	struct midr_seed_show_ctx ctx;
+
+	ctx.vty = vty;
+	ctx.count = 0;
+	/* 墙钟：种子表的 last_seen 就是本机墙钟（子稿 §4-5），两者必须同一把尺。
+	 * 不能用 monotime——那是节点表那个同名字段的时钟，混用会算出荒谬的距今。 */
+	ctx.now = time(NULL);
+
+	vty_out(vty, "%-18s %-10s %s\n", "Transport", "ASN", "Last-seen");
+	vty_out(vty, "%-18s %-10s %s\n", "------------------", "----------",
+		"------------");
+
+	midr_store_seed_load(midr_seed_show_cb, &ctx);
+
+	/* 无 sqlite 编译时 midr_store_seed_load 是空宏，输出与"库里没有种子"
+	 * 无法区分——两种情况都印这一行，措辞覆盖两者，不谎称"没有种子"。 */
+	if (!ctx.count)
+		vty_out(vty, "(种子表为空，或本 bgpd 未编译 SQLite 支持)\n");
+	else
+		vty_out(vty, "共 %u 条种子（按 last_seen 新→旧）\n", ctx.count);
+
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* show midr neighbors                                                 */
 /*                                                                     */
 /* Unlike `show midr nodes` (which lists every node learned from a     */
@@ -1230,6 +1308,9 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 		"        列全网群代表(按 GROUP_REP 能力位过滤节点表) + 本地 rep 目录\n");
 	vty_out(vty, "    %sshow midr bootstraps%s\n", C_CMD, C_RST);
 	vty_out(vty, "        列全网引导节点(按 BOOTSTRAP 能力位过滤节点表)\n");
+	vty_out(vty, "    %sshow midr bootstrap-seeds%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        列持久化种子表(bgpd.db,重启自举的第一跳清单;与上一条不同:那个是运行时视图,这个是跨重启记忆)\n");
 	vty_out(vty, "    %sshow midr neighbors%s\n", C_CMD, C_RST);
 	vty_out(vty, "        显示已建立的 MIDR(BGP-LS)直连会话\n");
 	vty_out(vty, "    %sshow midr join%s\n", C_CMD, C_RST);
@@ -1338,6 +1419,7 @@ void bgp_midr_nds_vty_init(void)
 	install_element(VIEW_NODE, &show_midr_nodes_cmd);
 	install_element(VIEW_NODE, &show_midr_reps_cmd);
 	install_element(VIEW_NODE, &show_midr_bootstraps_cmd);
+	install_element(VIEW_NODE, &show_midr_bootstrap_seeds_cmd);
 	install_element(VIEW_NODE, &show_midr_neighbors_cmd);
 	install_element(VIEW_NODE, &show_midr_join_cmd);
 }

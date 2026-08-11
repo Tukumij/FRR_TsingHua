@@ -47,6 +47,11 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_BOOTSTRAP_ENTRY, "MIDR bootstrap candidate");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_EXCLUDE, "MIDR excluded session");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_LEDGER, "MIDR session ledger entry");
 
+/* 前向声明：候选池插入（定义在本文件"§8.32 bootstrap 候选"一节，靠近
+ * failover 机械件）。种子落库时顺手补插候选池（子稿 §4-1）需要在此之前调它。 */
+static void midr_bootstrap_list_add(struct bgp_midr_nds *mi, struct in_addr addr,
+				    as_t asn, enum midr_bootstrap_source source);
+
 /* ===========================================================================
  * Hash helpers (node table is keyed by node_id prefix)
  * =========================================================================*/
@@ -99,8 +104,13 @@ void midr_node_get_locator(const struct midr_node_entry *e, struct prefix *out)
  * 把它的 transport 地址写入种子库（有则刷 last_seen、无则插入）。非引导节点、
  * self、字段不全者一律跳过。调用点：on_node_nlri 的变化分支（学到/变了才写，
  * 不是每 5s keepalive）、periodic_sync 定时器（每 30s 顺路刷活性）。
+ *
+ * ⚠ 这两个调用点都靠"引导节点自报 Node NLRI"供数——批 5 让引导不再发 NLRI 之后
+ * 它们自然断料。届时种子表的活水改由 BOOTSTRAP_LIST 收包侧那条新路提供
+ * （midr_nds_bootstrap_learn），本路留着不删（显式删除归对接轮清理批）。
  */
-static void midr_maybe_save_bootstrap_seed(const struct midr_node_entry *entry)
+static void midr_maybe_save_bootstrap_seed(struct bgp *bgp,
+					   const struct midr_node_entry *entry)
 {
 	char buf[INET_ADDRSTRLEN];
 
@@ -112,7 +122,21 @@ static void midr_maybe_save_bootstrap_seed(const struct midr_node_entry *entry)
 		return;
 
 	snprintfrr(buf, sizeof(buf), "%pI4", &entry->transport_addr);
-	midr_store_seed_save(buf, (uint32_t)entry->asn, monotime(NULL));
+	/*
+	 * ⚠ 代码里有**两个同名 last_seen**，时钟不同、绝不可互相赋值（本函数
+	 * 两个都摸得到）：节点表 entry->last_seen 是 monotime（内存态、配 legacy
+	 * expire、轮 4/5 随删）；种子表这一列是**墙钟** time(NULL)（持久化，跨
+	 * 重启要可比）。原先这里误用 monotime——开机秒数跨宿主重启归零，与持久
+	 * 化表矛盾：LRU 反向淘汰（旧库的大数值反成"最新"）、加载序颠倒、"距今"
+	 * 可为负。墙钟靠本机 RTC 即可，纯本地语义、从不跨节点比较（子稿 §4-5）。
+	 */
+	midr_store_seed_save(buf, (uint32_t)entry->asn, time(NULL));
+
+	/* 子稿 §4-1：落库的同时补进内存候选池，修"运行期新认识的引导进不了
+	 * bootstrap_list"的缺口——否则它只有等下次重启读种子才成为可试候选。
+	 * 去重键 = transport，已在池中则只刷 ASN（MANUAL 条目不会被降级）。 */
+	midr_bootstrap_list_add(bgp->midr_nds_info, entry->transport_addr,
+				entry->asn, MIDR_BOOTSTRAP_SEED);
 }
 
 /* ===========================================================================
@@ -602,7 +626,7 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 		/* §8.31：学到/变更了引导节点就记一笔种子（keepalive 刷新不触发，
 		 * 因为下面两分支只在 is_new/changed 进入）。 */
 		if (is_new || changed)
-			midr_maybe_save_bootstrap_seed(entry);
+			midr_maybe_save_bootstrap_seed(bgp, entry);
 
 		if (is_new) {
 			midr_nds_on_node_discovered(bgp, entry);
@@ -1130,7 +1154,7 @@ static void midr_periodic_sync_timer(struct event *t)
 	/* §8.31：顺路把当前视图里的引导节点刷一遍种子库 last_seen（"我最近还
 	 * 见过它"），再 prune 到上限防膨胀。下线/过期不删库——种子跨活性留底。 */
 	frr_each (midr_node_hash, &mi->global_view->nodes, entry)
-		midr_maybe_save_bootstrap_seed(entry);
+		midr_maybe_save_bootstrap_seed(bgp, entry);
 	midr_store_seed_prune(MIDR_STORE_SEED_KEEP);
 
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
@@ -2301,12 +2325,16 @@ static void midr_join_round_start(struct bgp *bgp)
 }
 
 /* §8.31 种子读回回调：把库里一条种子（transport 字符串 + asn）追加进候选清单，
- * 标 SEED 来源（排手配之后）。midr_store_seed_load 逐条调本函数。 */
+ * 标 SEED 来源（排手配之后）。midr_store_seed_load 逐条调本函数。
+ * last_seen 本路用不上（候选次序由 MANUAL/SEED 分组决定，不按时间排）——库里
+ * 的行本就按 last_seen 新→旧吐出，同组内自然新的在前。 */
 static void midr_bootstrap_seed_load_cb(const char *transport, uint32_t asn,
-					void *arg)
+					time_t last_seen, void *arg)
 {
 	struct bgp *bgp = arg;
 	union sockunion su;
+
+	(void)last_seen;
 
 	if (str2sockunion(transport, &su) < 0 || su.sa.sa_family != AF_INET)
 		return;
@@ -2455,6 +2483,10 @@ bool midr_bootstrap_list_del(struct bgp *bgp, struct in_addr addr)
 		mi->bootstrap_cur = listnextnode(node);
 		was_current = true;
 	}
+	/* ② 兜底遍历的独立游标同样不能悬空（下面就要 free 这个 listnode）。
+	 * 顺移即可：下一次死心回调会从新位置继续，不必在此重发。 */
+	if (mi->bootstrap_probe_cur == node)
+		mi->bootstrap_probe_cur = listnextnode(node);
 	list_delete_node(mi->bootstrap_list, node);
 	XFREE(MTYPE_MIDR_BOOTSTRAP_ENTRY, b);
 
@@ -2478,6 +2510,7 @@ void midr_bootstrap_clear(struct bgp *bgp)
 	mi = bgp->midr_nds_info;
 
 	mi->bootstrap_cur = NULL;
+	mi->bootstrap_probe_cur = NULL; /* ② 兜底遍历游标，同样不能留悬空 */
 	for (ALL_LIST_ELEMENTS(mi->bootstrap_list, node, nnode, b)) {
 		list_delete_node(mi->bootstrap_list, node);
 		XFREE(MTYPE_MIDR_BOOTSTRAP_ENTRY, b);
@@ -2492,6 +2525,169 @@ void midr_bootstrap_clear(struct bgp *bgp)
 		mi->join_group_id = 0;
 		MIDR_LOG("MIDR bootstrap：清空候选清单并作废在途加入意图");
 	}
+}
+
+/* ===========================================================================
+ * ② 按需拉取活引导名单（BOOTSTRAP_LIST）——子稿 §2②/§4-3
+ *
+ * 代表侧（要名单的一方）。引导侧（应答组装 = 手配名单 ∩ 骨干会话活性）在
+ * bgp_midr_ctrl.c 的 midr_ctrl_build_bootstrap_list()。
+ * 接口语义、两个钩子的落点、"本轮只写不接调用点"见 bgp_midr_nds.h 声明处。
+ * =========================================================================*/
+
+/* 到该 transport 的 BGP 会话是否已 Established（判活统一走会话状态，子稿 §1
+ * 前提二：会话 Down 即死，不引用 legacy last_seen/expire）。 */
+static bool midr_nds_transport_session_up(struct bgp *bgp,
+					  struct in_addr transport)
+{
+	struct prefix p;
+	union sockunion su;
+	struct peer *peer;
+
+	midr_prefix_from_in_addr(&p, transport);
+	prefix2sockunion(&p, &su);
+	peer = peer_lookup(bgp, &su);
+
+	return peer && peer->connection->status == Established;
+}
+
+void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
+			      as_t asn)
+{
+	struct bgp_midr_nds *mi;
+	char buf[INET_ADDRSTRLEN];
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	if (transport.s_addr == INADDR_ANY || asn == 0)
+		return;
+	mi = bgp->midr_nds_info;
+
+	/* 别把自己学成候选（应答里含应答方自己，见 build_bootstrap_list；本机
+	 * 也可能带 BOOTSTRAP 位、出现在别人的名单里）。 */
+	if (mi->transport_addr_set &&
+	    transport.s_addr == mi->local_transport_addr.s_addr)
+		return;
+
+	midr_bootstrap_list_add(mi, transport, asn, MIDR_BOOTSTRAP_SEED);
+
+	/* 种子库新路：名单来的引导逐条落库，墙钟记 last_seen（口径同
+	 * midr_maybe_save_bootstrap_seed，两个同名 last_seen 的坑见那里）。 */
+	snprintfrr(buf, sizeof(buf), "%pI4", &transport);
+	midr_store_seed_save(buf, (uint32_t)asn, time(NULL));
+}
+
+void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
+				unsigned int count)
+{
+	struct bgp_midr_nds *mi;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	/* 名单到手 = 兜底遍历的使命完成（不论它是从哪一级问到的）。 */
+	mi->bootstrap_probe_cur = NULL;
+
+	/* 条目已在 midr_nds_bootstrap_learn 里逐条吸收（候选池 + 种子库）；
+	 * 顺手 prune 到上限——批 5 后旧路断料，这里就是唯一还会长表的地方。 */
+	midr_store_seed_prune(MIDR_STORE_SEED_KEEP);
+
+	MIDR_FLOW_LOG("MIDR 引导名单：收到 %u 台活引导（来自 %pI4），候选池现 %u 条",
+		      count, &src, listcount(mi->bootstrap_list));
+
+	/* TODO（保底轮 2 批 5）：在此接"哈希顺次取 K 台挂靠"——活引导按 router-id
+	 * 排环、hash(本机 rid) % N 定起点、连续取 K（K = MIDR_ATTACH_K = 2，实挂
+	 * min(K, 活引导数)），逐台 midr_ctrl_connect(..., MIDR_SESSION_ATTACH)。
+	 * 本轮（批 3）只把名单拿到手并落库，不建任何会话。 */
+}
+
+/* 向兜底游标当前指向的候选发一次 BOOTSTRAP_LIST_REQ。 */
+static void midr_nds_bootstrap_probe_attempt(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct midr_bootstrap_entry *b;
+
+	if (!mi->bootstrap_probe_cur)
+		return;
+	b = listgetdata(mi->bootstrap_probe_cur);
+	midr_ctrl_send_bootstrap_list_request(bgp, b->transport);
+	MIDR_FLOW_LOG("MIDR 引导名单：向候选 %pI4 [%s] 要名单（第 %u/%u 个候选，兜底遍历）",
+		      &b->transport,
+		      b->source == MIDR_BOOTSTRAP_SEED ? "seed" : "manual",
+		      midr_bootstrap_index(mi, mi->bootstrap_probe_cur),
+		      listcount(mi->bootstrap_list));
+}
+
+void midr_nds_bootstrap_list_fetch(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+	struct listnode *node;
+	struct midr_session_ledger_entry *e;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	/* ① 先问活着的挂靠引导（台账认边：ATTACH 就是"我挂在它上面"那条）。 */
+	for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, e)) {
+		if (e->reason != MIDR_SESSION_ATTACH)
+			continue;
+		if (!midr_nds_transport_session_up(bgp, e->transport))
+			continue;
+		midr_ctrl_send_bootstrap_list_request(bgp, e->transport);
+		MIDR_FLOW_LOG("MIDR 引导名单：向挂靠中的引导 %pI4 要名单",
+			      &e->transport);
+		return;
+	}
+
+	/* ② 一台可问的都没有 → 兜底遍历（防代表孤岛的最后防线）。 */
+	if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list)) {
+		zlog_warn("MIDR 引导名单：无挂靠会话可问，且候选清单为空——无法拉取活引导名单（请配 midr bootstrap 或 midr session）");
+		return;
+	}
+	mi->bootstrap_probe_cur = listhead(mi->bootstrap_list);
+	MIDR_LOG("MIDR 引导名单：无挂靠会话可问，退候选清单挨个试（%u 个候选）",
+		 listcount(mi->bootstrap_list));
+	midr_nds_bootstrap_probe_attempt(bgp);
+}
+
+void midr_nds_bootstrap_list_failed(struct bgp *bgp, struct in_addr failed)
+{
+	struct bgp_midr_nds *mi;
+	struct midr_bootstrap_entry *b;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	/* 守卫（照 §8.32 failover 成例）：只认"当前正在试的那个候选"的死心。
+	 * 走①问挂靠引导那条路死心时 probe_cur 为 NULL——不是兜底遍历，不换台，
+	 * 由下一次钩子事件（另一条挂靠会话 Down）再来一轮。 */
+	if (!mi->bootstrap_probe_cur)
+		return;
+	b = listgetdata(mi->bootstrap_probe_cur);
+	if (b->transport.s_addr != failed.s_addr)
+		return;
+
+	mi->bootstrap_probe_cur = listnextnode(mi->bootstrap_probe_cur);
+	if (mi->bootstrap_probe_cur) {
+		struct midr_bootstrap_entry *next =
+			listgetdata(mi->bootstrap_probe_cur);
+
+		zlog_warn("MIDR 引导名单：%pI4 问不到，改试 %pI4（第 %u/%u 个候选）",
+			  &failed, &next->transport,
+			  midr_bootstrap_index(mi, mi->bootstrap_probe_cur),
+			  listcount(mi->bootstrap_list));
+		midr_nds_bootstrap_probe_attempt(bgp);
+		return;
+	}
+
+	/* 全部耗尽：脱骨干。响亮 warn 后停住，**不设重试定时器**（结论 9）——
+	 * 群内互联不受影响，断的只是跨群情报路径；恢复靠人工命令
+	 * （midr bootstrap / midr session）、或本机重启走种子自举。 */
+	zlog_warn("MIDR 引导名单：全部 %u 个候选都问不到，本节点已脱离骨干网（群内不受影响，跨群情报中断）——请检查引导节点存活与 underlay 路由，修好后在本机敲一条 midr bootstrap 即可拉回",
+		  listcount(mi->bootstrap_list));
 }
 
 void midr_join_on_rep_list(struct bgp *bgp)

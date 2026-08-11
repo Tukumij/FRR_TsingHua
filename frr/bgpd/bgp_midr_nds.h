@@ -415,6 +415,14 @@ struct bgp_midr_nds {
 					 * 手配在前、种子在后，次序即尝试优先级（§8.32） */
 	struct listnode *bootstrap_cur; /* 游标：当前正在尝试第一跳的候选；
 					 * NULL = 第一跳未在尝试（未开始或已完成） */
+	/*
+	 * ② 按需拉取名单（BOOTSTRAP_LIST）兜底遍历用的**独立游标**，与上面那个
+	 * join 第一跳游标严格分开：两者语义不同（那个绑 join_intent 状态机、失败
+	 * 走 join failover；这个只为"找一台引导问名单"，不接 join 线，子稿 §4-3），
+	 * 共用一个会互相踩掉对方的进度。NULL = 兜底遍历未在进行。
+	 * ⚠ 候选被删/清空时必须一并作废（否则悬空 listnode）。
+	 */
+	struct listnode *bootstrap_probe_cur;
 	bool join_in_progress;	      /* guard：join 进行中，等价于 join_phase != IDLE，
 				       * 保留给 show midr join，由 join_phase 同步维护 */
 	bool join_intent;	      /* 存在一个尚未落定的加入意图：配 bootstrap 置起，
@@ -599,6 +607,52 @@ extern bool midr_bootstrap_list_del(struct bgp *bgp, struct in_addr addr);
 /* `no midr bootstrap`（无参）：清空候选清单并作废在途加入意图（与手动换组
  * 同款中止语义，批注点 C 已拍板）。 */
 extern void midr_bootstrap_clear(struct bgp *bgp);
+
+/* ---------------------------------------------------------------------------
+ * ② 按需拉取活引导名单（BOOTSTRAP_LIST；子稿《引导节点更新-对接稿》§2②/§4-3）
+ *
+ * 三层机制的第②层：群代表**在需要时**向一台引导问"当下活着的引导有哪些"，
+ * 拿到就用、用完即弃（不进 global_view，不常驻定时器）。两个触发钩子：
+ *   (a) 本机 GROUP_REP 位翻真（刚当上代表）→ 拉名单 → 哈希挑 K 台挂靠；
+ *   (b) 已挂靠的引导会话 Down → 拉新名单 → 重挑一台补上。
+ * ⚠ 两个钩子的**调用点在保底轮 2 批 5**（挂在 midr_nds_set_capability setter 与
+ *   会话状态钩子里）——本轮（批 3）只落地机制本体：消息、应答、吸收、兜底遍历。
+ *   在此之前 fetch 无人触发，属预期；批 5 验收清单里有这两条。
+ * -------------------------------------------------------------------------*/
+
+/*
+ * 钩子 (a)(b) 共用的"去要一份名单"入口。选谁问，两级：
+ *   ① 优先问**已挂靠且会话活着**的引导（台账 ATTACH 且 peer Established）——
+ *      钩子 (b) 的常态：死了一台，问还活着的那台要新名单；
+ *   ② 一个都没有 → 落**兜底遍历**（子稿 §4-3 点名必做的"防代表孤岛最后防线"）：
+ *      从候选池头部起挨个试问，失败换下一个。刚当上代表（钩子 a，还没有任何挂靠）
+ *      走的也是这条。
+ * 不接 join 线：不碰 join_intent/join_phase/bootstrap_cur（节点已在群里）。
+ */
+extern void midr_nds_bootstrap_list_fetch(struct bgp *bgp);
+
+/*
+ * ctrl 层收到 BOOTSTRAP_LIST_RESP 的一条条目时回调：进候选池（SEED 来源）+ 落
+ * 种子库。这是种子库填充的**新路**——批 5 让引导不再发 Node NLRI 之后，
+ * 原来那条"periodic_sync 遍历全局表"的旧路自然断料（旧路本轮一行不动，两路
+ * 并行则批 3–5 之间种子表持续有源、§8.31 自举零空窗）。
+ */
+extern void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
+				     as_t asn);
+
+/* 一份名单收完后的汇总回调（src = 应答方，count = 条目数）。批 5 在此接
+ * "哈希顺次取 K 台挂靠"。 */
+extern void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
+				       unsigned int count);
+
+/*
+ * 兜底遍历的"死心"回调（唯一调用点 = midr_ctrl_retx_timer 放弃分支里
+ * BOOTSTRAP_LIST_REQ 那支）：当前候选问不到 → 换下一个；全部耗尽 → 响亮 warn、
+ * 停在"脱骨干"态，**不加低频重试定时器**（定稿结论 9 纯事件驱动，"实测发现漏
+ * 再加"；批 6 实验专门造一次全灭场景验证人工命令能拉回来）。
+ */
+extern void midr_nds_bootstrap_list_failed(struct bgp *bgp,
+					   struct in_addr failed);
 
 /*
  * Stage 1: the bootstrap's REP_LIST_RESP has been parsed into mi->rep_dir.

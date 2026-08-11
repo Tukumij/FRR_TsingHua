@@ -71,6 +71,17 @@ enum midr_ctrl_msg_type {
 	 * 发起方只需知道"被拒了"。要带原因码时再启用 reserved，届时另议。
 	 */
 	MIDR_CTRL_PEER_REJECT = 7,
+	/*
+	 * ② 按需拉取活引导名单（保底轮 2 批 3；子稿《引导节点更新-对接稿》§2②）：
+	 * 群代表问一台引导"当下活着的引导有哪些"，引导以"手配名单 ∩ 自己骨干会话
+	 * 活性"作答。走 **TCP 短连接**（与 REP_LIST/MEMBER_LIST 同族：列表交换一律
+	 * TCP，见决策 midr-preexchange-transport-udp-vs-tcp.md），复用 4B 长度前缀
+	 * 分帧与 ctrl_pending 重试。协议版本不动（新增类型不升版，同 PEER_REJECT）。
+	 *
+	 * REQ 用与 REP_LIST_REQ 同构的 20B 请求帧，target_group 无意义置 0。
+	 */
+	MIDR_CTRL_BOOTSTRAP_LIST_REQ = 8,
+	MIDR_CTRL_BOOTSTRAP_LIST_RESP = 9,
 };
 
 /*
@@ -108,6 +119,17 @@ struct midr_ctrl_rep_item {
 	struct in_addr rep_transport;
 	uint32_t rep_asn;
 	struct in_addr rep_rid;
+};
+
+/*
+ * BOOTSTRAP_LIST_RESP item, 8 bytes, network byte order.
+ * 只有 transport + asn 两栏，**没有 rid**：引导专职化后不发 Node NLRI（批 5），
+ * 谁都学不到它的 router-id；而这份名单的用途（挂靠建连、落种子库）也只需要
+ * 可达地址与 ASN。名单条目的来源是运维手配的 `midr bootstrap`，本就只有这两项。
+ */
+struct midr_ctrl_bootstrap_item {
+	struct in_addr transport;
+	uint32_t asn;
 };
 
 /* MEMBER_LIST_RESP item, 16 bytes, network byte order. */
@@ -195,6 +217,15 @@ extern void midr_ctrl_send_rep_request(struct bgp *bgp,
 extern void midr_ctrl_send_member_request(struct bgp *bgp,
 					  struct in_addr rep_transport,
 					  uint32_t group_id);
+
+/*
+ * 群代表 -> 引导：要一份"当下活着的引导名单"（BOOTSTRAP_LIST_REQ，同走 TCP 短
+ * 连接 + ctrl_pending 重试）。调用方 = NDS 的 midr_nds_bootstrap_list_fetch()。
+ * 重试耗尽（死心）时 retx 定时器回调 midr_nds_bootstrap_list_failed() 换下一个
+ * 候选——与 REP_LIST_REQ 的 join failover 是**两条独立的路**，各用各的游标。
+ */
+extern void midr_ctrl_send_bootstrap_list_request(struct bgp *bgp,
+						  struct in_addr dst);
 
 /*
  * New node -> an arbitrary candidate's transport address: one-way

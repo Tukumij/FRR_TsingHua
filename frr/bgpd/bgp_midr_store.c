@@ -71,7 +71,7 @@ void midr_store_seed_load(midr_seed_cb cb, void *arg)
 	if (!g_midr_store_initialized || !cb)
 		return;
 
-	ss = db_prepare("SELECT transport, asn FROM midr_bootstrap_seed"
+	ss = db_prepare("SELECT transport, asn, last_seen FROM midr_bootstrap_seed"
 			" ORDER BY last_seen DESC;");
 	if (!ss)
 		return;
@@ -79,11 +79,12 @@ void midr_store_seed_load(midr_seed_cb cb, void *arg)
 	while (db_run(ss) == SQLITE_ROW) {
 		const char *transport = NULL;
 		uint32_t asn = 0;
+		uint64_t last_seen = 0; /* %d 取 int64（db_loadf 的约定，非 printf） */
 
 		/* %s 借用 SQLite 列内存（到下次 db_run/finalize 失效），立即用掉。 */
-		db_loadf(ss, "%s%i", &transport, &asn);
+		db_loadf(ss, "%s%i%d", &transport, &asn, &last_seen);
 		if (transport)
-			cb(transport, asn, arg);
+			cb(transport, asn, (time_t)last_seen, arg);
 	}
 
 	db_finalize(&ss);

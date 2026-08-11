@@ -77,6 +77,20 @@ static void midr_su_from_in_addr(union sockunion *su, struct in_addr a)
 	prefix2sockunion(&p, su);
 }
 
+/* 到该 transport 的 BGP 会话是否已 Established（判活统一走会话状态：子稿 §1
+ * 前提二"会话 Down 即死"，不引用 legacy last_seen/expire）。 */
+static bool midr_ctrl_transport_session_up(struct bgp *bgp,
+					   struct in_addr transport)
+{
+	union sockunion su;
+	struct peer *peer;
+
+	midr_su_from_in_addr(&su, transport);
+	peer = peer_lookup(bgp, &su);
+
+	return peer && peer->connection->status == Established;
+}
+
 const char *midr_ctrl_msg_type_str(uint8_t type)
 {
 	switch (type) {
@@ -92,6 +106,10 @@ const char *midr_ctrl_msg_type_str(uint8_t type)
 		return "MEMBER_LIST_RESP";
 	case MIDR_CTRL_PEER_REJECT:
 		return "PEER_REJECT";
+	case MIDR_CTRL_BOOTSTRAP_LIST_REQ:
+		return "BOOTSTRAP_LIST_REQ";
+	case MIDR_CTRL_BOOTSTRAP_LIST_RESP:
+		return "BOOTSTRAP_LIST_RESP";
 	default:
 		return "UNKNOWN";
 	}
@@ -214,6 +232,15 @@ void midr_ctrl_send_member_request(struct bgp *bgp, struct in_addr rep_transport
 				  group_id);
 	MIDR_FLOW_LOG("midr_ctrl: sent MEMBER_LIST_REQ to %pI4 (group %u)",
 		  &rep_transport, group_id);
+}
+
+/* 群代表 -> 引导：要一份活引导名单（②按需拉取，子稿 §2②）。 */
+void midr_ctrl_send_bootstrap_list_request(struct bgp *bgp, struct in_addr dst)
+{
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	midr_ctrl_enqueue_request(bgp, dst, MIDR_CTRL_BOOTSTRAP_LIST_REQ, 0);
+	MIDR_FLOW_LOG("midr_ctrl: sent BOOTSTRAP_LIST_REQ to %pI4", &dst);
 }
 
 /*
@@ -360,6 +387,8 @@ static void midr_ctrl_retx_timer(struct event *t)
 	struct midr_ctrl_pending *p;
 	struct in_addr rep_failed = { 0 }; /* §8.32：本轮死心的 REP_LIST_REQ 目标 */
 	bool rep_gave_up = false;
+	struct in_addr blist_failed = { 0 }; /* 本轮死心的 BOOTSTRAP_LIST_REQ 目标 */
+	bool blist_gave_up = false;
 
 	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p)) {
 		if (p->type == MIDR_CTRL_PEER_REQUEST) {
@@ -392,6 +421,13 @@ static void midr_ctrl_retx_timer(struct event *t)
 			if (p->type == MIDR_CTRL_REP_LIST_REQ) {
 				rep_failed = p->target_transport;
 				rep_gave_up = true;
+			}
+			/* ② 拉名单问不到：换下一个候选（兜底遍历），与上面的
+			 * join failover 是两条独立的路——各自的游标、各自的守卫，
+			 * 互不影响（子稿 §4-3"不接 join 线"）。 */
+			if (p->type == MIDR_CTRL_BOOTSTRAP_LIST_REQ) {
+				blist_failed = p->target_transport;
+				blist_gave_up = true;
 			}
 			/*
 			 * 死心拆除（方案定稿结论 23，08-11 批 2）：PEER_REQUEST
@@ -429,6 +465,9 @@ static void midr_ctrl_retx_timer(struct event *t)
 	 * 的回调被安全忽略；放在重挂判断之前，新请求的重试定时器才能被武装。 */
 	if (rep_gave_up)
 		midr_join_bootstrap_failed(bgp, rep_failed);
+	/* 同理放循环外：回调会向下一个候选发请求、往 ctrl_pending 追加条目。 */
+	if (blist_gave_up)
+		midr_nds_bootstrap_list_failed(bgp, blist_failed);
 
 	if (!list_isempty(mi->ctrl_pending))
 		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
@@ -630,6 +669,120 @@ static struct stream *midr_ctrl_build_member_list(struct bgp *bgp,
 	MIDR_FLOW_LOG("midr_ctrl: sent MEMBER_LIST_RESP (%u members) for group %u to %pI4",
 		      count, group_id, &dst);
 	return s;
+}
+
+/*
+ * 引导侧：组装 BOOTSTRAP_LIST_RESP（hdr + 8B 条目），子稿 §2②。
+ *
+ * 内容 = **手配名单 ∩ 自己骨干会话活性** + **本机自己**：
+ *   - 手配名单 = 本机 bootstrap_list（`midr bootstrap` 逐条配的，引导之间互配）。
+ *     引导不发 Node NLRI（批 5）、也没人替它泛洪，"天下有哪些引导"从头到尾只有
+ *     运维登记这一个来源，不存在自动学来的部分。
+ *   - 活性过滤 = 到该地址的 BGP 会话是否 Established（判活统一走会话状态，子稿
+ *     §1 前提二）。运维 `no midr session` 拆掉的骨干边，会话一没就自然掉出名单，
+ *     不必另查排除名单（排除只管建连、不管发名单，答疑 69）。
+ *   - **含本机自己**：这一条是对子稿字面（"手配名单 ∩ 活性"）的有意扩展。不含
+ *     的话每台引导答出的环各缺自己 → 代表拿到的环因"问了谁"而不同，哈希"顺次
+ *     取 K"的确定可重放性（答疑 58）就没了，而且答话的这台永远挂不上任何代表。
+ *     自己活着是答得出这一包的前提，无需再判活。
+ *
+ * 0 条则返回 NULL 沉默（同 build_rep_list 的口径）：引导刚起、骨干还没收敛时
+ * 回空表会让对方误以为"天下无引导"，沉默则对方 3s×5 重试可等收敛。
+ */
+static struct stream *midr_ctrl_build_bootstrap_list(struct bgp *bgp,
+						     struct in_addr dst)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct stream *s;
+	struct listnode *node;
+	struct midr_bootstrap_entry *b;
+	struct midr_ctrl_bootstrap_item item;
+	uint32_t count = 0, n_skip = 0;
+	uint32_t maxn;
+	size_t count_pos;
+
+	/* 精确预分配（原因见 build_rep_list：raw stream_put 对可扩 stream 也不
+	 * 真扩容，FRR 已知 wart）。上界 = 自己 + 全部候选，过分配无害。 */
+	maxn = 1 + listcount(mi->bootstrap_list);
+	if (maxn > 65535)
+		maxn = 65535;
+	s = stream_new(sizeof(struct midr_ctrl_list_hdr) +
+		       (size_t)maxn * sizeof(struct midr_ctrl_bootstrap_item));
+
+	stream_putc(s, MIDR_CTRL_MSG_VERSION);
+	stream_putc(s, MIDR_CTRL_BOOTSTRAP_LIST_RESP);
+	count_pos = stream_get_endp(s);
+	stream_putw(s, 0); /* count 占位，末尾回填 */
+
+	if (mi->transport_addr_set) {
+		item.transport = mi->local_transport_addr;
+		item.asn = htonl(bgp->as);
+		stream_put(s, &item, sizeof(item));
+		count++;
+	}
+
+	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b)) {
+		if (count >= 65535) {
+			zlog_warn("midr_ctrl: bootstrap list exceeds 65535 — BOOTSTRAP_LIST_RESP truncated");
+			break;
+		}
+		/* 自己已在首条（手配名单理论上不含自己，防御性去重）。 */
+		if (mi->transport_addr_set &&
+		    b->transport.s_addr == mi->local_transport_addr.s_addr)
+			continue;
+		if (!midr_ctrl_transport_session_up(bgp, b->transport)) {
+			n_skip++;
+			continue;
+		}
+		item.transport = b->transport;
+		item.asn = htonl((uint32_t)b->asn);
+		stream_put(s, &item, sizeof(item));
+		count++;
+	}
+
+	if (count == 0) {
+		MIDR_LOG("midr_ctrl: 活引导名单为空（本机 transport 未配？骨干会话未起？）——不回答 %pI4",
+			 &dst);
+		stream_free(s);
+		return NULL;
+	}
+
+	stream_putw_at(s, count_pos, (uint16_t)count);
+	MIDR_FLOW_LOG("midr_ctrl: sent BOOTSTRAP_LIST_RESP (%u 台活引导，含本机；%u 个候选因会话未起被滤掉) to %pI4",
+		      count, n_skip, &dst);
+	return s;
+}
+
+/* 代表侧：收下一份活引导名单——逐条吸收（候选池 + 种子库），再交 NDS 汇总。 */
+static void midr_ctrl_recv_bootstrap_list(struct bgp *bgp, const uint8_t *buf,
+					  ssize_t n, struct in_addr src)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	const struct midr_ctrl_list_hdr *hdr =
+		(const struct midr_ctrl_list_hdr *)buf;
+	const struct midr_ctrl_bootstrap_item *items;
+	uint16_t count, i;
+
+	if (n < (ssize_t)sizeof(*hdr))
+		return;
+	count = ntohs(hdr->count);
+	/* 严格等长（同 REP_LIST_RESP）：不匹配 = 对端 bug / 损坏，丢弃。 */
+	if (n != (ssize_t)(sizeof(*hdr) + (size_t)count * sizeof(*items))) {
+		MIDR_LOG("midr_ctrl: BOOTSTRAP_LIST_RESP length %zd != expected for count %u — dropping",
+			 (ssize_t)n, count);
+		return;
+	}
+	items = (const struct midr_ctrl_bootstrap_item *)(buf + sizeof(*hdr));
+
+	midr_ctrl_drop_pending(mi, src, MIDR_CTRL_BOOTSTRAP_LIST_REQ);
+
+	/* 用完即弃语义：名单不落任何常驻表（不进 global_view，子稿 §5 已否决），
+	 * 只喂候选池与种子库——前者供 failover/挂靠挑选，后者供重启自举。 */
+	for (i = 0; i < count; i++)
+		midr_nds_bootstrap_learn(bgp, items[i].transport,
+					 (as_t)ntohl(items[i].asn));
+
+	midr_nds_on_bootstrap_list(bgp, src, count);
 }
 
 /* New node: store the bootstrap's rep directory, then run join stage 1. */
@@ -852,6 +1005,18 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 			      group, &msg.requester_transport);
 		return midr_ctrl_build_member_list(bgp, remote, group);
 	}
+	case MIDR_CTRL_BOOTSTRAP_LIST_REQ:
+		/* 只有引导节点答（闸门同 REP_LIST_REQ：BOOTSTRAP 位既是资格也是
+		 * 数据源）。不学请求方身份——这条路径之后没有 PM 探测要放行
+		 * （拿名单是为了建挂靠会话，不是为了探测）。 */
+		if (!(mi->local_capabilities & MIDR_CAP_BOOTSTRAP)) {
+			MIDR_LOG("midr_ctrl: ignoring BOOTSTRAP_LIST_REQ from %pI4 (caps 0x%x — not a bootstrap)",
+				 &remote, mi->local_capabilities);
+			return NULL;
+		}
+		MIDR_FLOW_LOG("midr_ctrl: BOOTSTRAP_LIST_REQ from %pI4 — replying with live bootstrap list",
+			      &msg.requester_transport);
+		return midr_ctrl_build_bootstrap_list(bgp, remote);
 	default:
 		MIDR_LOG("midr_ctrl: TCP unexpected request type %u from %pI4",
 			 msg.type, &remote);
@@ -895,6 +1060,14 @@ void midr_ctrl_on_tcp_response(struct bgp *bgp, uint8_t req_type,
 			return;
 		}
 		midr_ctrl_recv_member_list(bgp, payload, (ssize_t)len, src);
+		break;
+	case MIDR_CTRL_BOOTSTRAP_LIST_RESP:
+		if (req_type != MIDR_CTRL_BOOTSTRAP_LIST_REQ) {
+			MIDR_LOG("midr_ctrl: BOOTSTRAP_LIST_RESP but our request was type %u — dropping",
+				 req_type);
+			return;
+		}
+		midr_ctrl_recv_bootstrap_list(bgp, payload, (ssize_t)len, src);
 		break;
 	default:
 		MIDR_LOG("midr_ctrl: TCP unexpected response type %u", hdr->type);
