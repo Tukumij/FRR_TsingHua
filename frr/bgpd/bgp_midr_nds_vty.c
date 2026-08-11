@@ -958,6 +958,7 @@ DEFUN(show_midr_neighbors,
 	char caps_buf[64];
 	bool any = false;
 	unsigned int established = 0;
+	unsigned int no_nlri = 0;
 
 	if (!bgp) {
 		vty_out(vty, "%% No BGP instance found\n");
@@ -1053,12 +1054,33 @@ DEFUN(show_midr_neighbors,
 		vty_out(vty, "%-18s %-8u %-14s ", nbr_disp, peer->as,
 			state_buf);
 
-		if (ne)
+		if (ne) {
 			vty_out(vty, "%-10u %-15s %s\n", ne->group_id, origin,
 				midr_caps_str(ne->capabilities, caps_buf,
 					      sizeof(caps_buf)));
-		else
-			vty_out(vty, "%-10s %-15s %s\n", "n/a", origin, "n/a");
+		} else {
+			/*
+			 * 这两列的数据源都是节点表（对端的 MIDR 身份）。查不到时
+			 * 分两档印，别混成一个 n/a——两者要采取的动作完全不同：
+			 *
+			 *   -        会话还没建起来，压根没交换过身份（没收过 OPEN、
+			 *            remote_id 是 0，节点表无从查起）。正常等待，
+			 *            与 Origin 列的 `-` 同义：不适用。
+			 *   no-nlri  会话在，但没收到过它的 Node NLRI。
+			 *
+			 * no-nlri **不等于故障**：专职引导节点按设计就不发 Node NLRI
+			 * （保底轮 2 批 5 起），指向引导的边一律长这样；对端不是 MIDR
+			 * 节点、或刚建连尚未收敛，也都会落到这一档。要判它是不是问题，
+			 * 看同一行的 Origin（BACKBONE/ATTACH = 指向引导，属预期）。
+			 */
+			const char *why = peer->connection->status == Established
+						  ? "no-nlri"
+						  : "-";
+
+			if (peer->connection->status == Established)
+				no_nlri++;
+			vty_out(vty, "%-10s %-15s %s\n", why, origin, why);
+		}
 	}
 
 	if (!any) {
@@ -1075,6 +1097,12 @@ DEFUN(show_midr_neighbors,
 	vty_out(vty,
 		"共 %u 条已建立会话（State 非 Established 的行也在表内，别按行数计）\n",
 		established);
+
+	/* 同 C-11 的道理：no-nlri 这一档不解释，看表的人会当成故障去查。 */
+	if (no_nlri)
+		vty_out(vty,
+			"其中 %u 条会话已建立、但节点表里没有对端条目（两列印 no-nlri）：对端没发 Node NLRI（专职引导节点即如此）、不是 MIDR 节点、或尚未收敛——不一定是故障，对照 Origin 列判断\n",
+			no_nlri);
 
 	return CMD_SUCCESS;
 }
