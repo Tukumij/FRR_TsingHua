@@ -126,9 +126,21 @@ static struct in_addr midr_vty_rid_for_session_addr(struct bgp *bgp,
 						    struct in_addr addr,
 						    struct peer *peer)
 {
+	struct in_addr rid;
+
 	if (peer && peer->remote_id.s_addr != INADDR_ANY)
 		return peer->remote_id;
-	return midr_nds_rid_by_transport(bgp, addr);
+	rid = midr_nds_rid_by_transport(bgp, addr);
+	if (rid.s_addr != INADDR_ANY)
+		return rid;
+	/*
+	 * 第三本字典：bootstrap 候选池（批 5 R 系列）。
+	 * 前两本对**引导节点**都翻不到——引导不发 Node NLRI，节点表里永远没有它；
+	 * 而挂靠没建成的半边（对方死了/拒了、会话停在 Active）也没有 remote_id。
+	 * 于是"拆掉这条挂靠边顺便把这台引导拉黑"就落空（报"未能持久排除"）。
+	 * 候选池里每条都带运维手配的 rid，正好补上这一级。
+	 */
+	return midr_nds_bootstrap_rid_by_transport(bgp, addr);
 }
 
 DEFUN(midr_session,
@@ -491,21 +503,24 @@ DEFUN(no_midr_role_group_rep,
 /* ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ */
-/* midr bootstrap <IP> remote-as <ASN>  (command O, run on a new node) */
+/* midr bootstrap <IP> remote-as <ASN> router-id <RID>  (command O)     */
 /* ------------------------------------------------------------------ */
 
 DEFUN(midr_bootstrap,
       midr_bootstrap_cmd,
-      "midr bootstrap A.B.C.D remote-as (1-4294967295)",
+      "midr bootstrap A.B.C.D remote-as (1-4294967295) router-id A.B.C.D",
       "MIDR configuration\n"
       "Join the network via a bootstrap node\n"
       "Bootstrap node IP address\n"
       "Remote AS\n"
-      "AS number\n")
+      "AS number\n"
+      "Bootstrap node router-id (identity; required)\n"
+      "Router-id in dotted-quad form\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	union sockunion su;
 	as_t asn = (as_t)atol(argv[4]->arg);
+	struct in_addr rid;
 
 	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
@@ -518,6 +533,22 @@ DEFUN(midr_bootstrap,
 	}
 
 	/*
+	 * router-id 必选（批 5 R 系列）：引导节点不发 Node NLRI，谁也学不到它的
+	 * 真名，只能由运维在这里给。三处指着它——挂靠挑台按 rid 排环（确定可
+	 * 重放）、`no midr session <引导IP>` 按 rid 落排除名单、会话台账登记对端
+	 * 身份。做成必选而非可选，是为了保住"候选池内 rid 恒非 0"这条不变量：
+	 * 有一条无名条目，上面三处就都要加兜底。
+	 */
+	if (inet_pton(AF_INET, argv[6]->arg, &rid) != 1) {
+		vty_out(vty, "%% Invalid router-id: %s\n", argv[6]->arg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	if (rid.s_addr == INADDR_ANY) {
+		vty_out(vty, "%% router-id 不能为 0.0.0.0\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	/*
 	 * 回显只说"开始加入"，不提具体引导节点——这条命令的语义是【追加候选】
 	 * （§8.32），敲下去未必就是去连你刚填的这个：已有在途 join 时它只是入
 	 * 列排队，无在途时发第一跳的也是候选清单的【首条】（手配按加入顺序排、
@@ -525,7 +556,7 @@ DEFUN(midr_bootstrap,
 	 * midr_join_via_bootstrap() 里的两条 FLOW_LOG 记录。
 	 */
 	vty_out(vty, "MIDR: 开始加入\n");
-	midr_join_via_bootstrap(bgp, &su, asn);
+	midr_join_via_bootstrap(bgp, &su, asn, rid);
 	return CMD_SUCCESS;
 }
 
@@ -852,13 +883,14 @@ static void midr_seed_age_str(time_t age, char *buf, size_t len)
 }
 
 static void midr_seed_show_cb(const char *transport, uint32_t asn,
-			      time_t last_seen, void *arg)
+			      const char *rid, time_t last_seen, void *arg)
 {
 	struct midr_seed_show_ctx *ctx = arg;
 	char age[32];
 
 	midr_seed_age_str(ctx->now - last_seen, age, sizeof(age));
-	vty_out(ctx->vty, "%-18s %-10u %s\n", transport, asn, age);
+	vty_out(ctx->vty, "%-18s %-10u %-16s %s\n", transport, asn,
+		rid ? rid : "-", age);
 	ctx->count++;
 }
 
@@ -877,9 +909,10 @@ DEFUN(show_midr_bootstrap_seeds,
 	 * 不能用 monotime——那是节点表那个同名字段的时钟，混用会算出荒谬的距今。 */
 	ctx.now = time(NULL);
 
-	vty_out(vty, "%-18s %-10s %s\n", "Transport", "ASN", "Last-seen");
-	vty_out(vty, "%-18s %-10s %s\n", "------------------", "----------",
-		"------------");
+	vty_out(vty, "%-18s %-10s %-16s %s\n", "Transport", "ASN", "Router-ID",
+		"Last-seen");
+	vty_out(vty, "%-18s %-10s %-16s %s\n", "------------------",
+		"----------", "----------------", "------------");
 
 	midr_store_seed_load(midr_seed_show_cb, &ctx);
 
@@ -1161,8 +1194,10 @@ DEFUN(show_midr_join,
 		vty_out(vty, "Bootstrap candidates :\n");
 		for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, bn, be)) {
 			idx++;
-			vty_out(vty, "  %u. %-15pI4 AS %-10u [%s]%s%s\n", idx,
-				&be->transport, be->asn,
+			/* rid 列（批 5 R 系列）：挂靠挑台按它排环、拉黑按它认人，
+			 * 排查时得看得见。池内恒非 0，故不设"-"分支。 */
+			vty_out(vty, "  %u. %-15pI4 AS %-10u rid %-15pI4 [%s]%s%s\n",
+				idx, &be->transport, be->asn, &be->rid,
 				be->source == MIDR_BOOTSTRAP_SEED ? "seed"
 								  : "manual",
 				(mi->bootstrap_cur == bn) ? "  <- trying" : "",

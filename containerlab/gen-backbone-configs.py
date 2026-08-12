@@ -126,19 +126,22 @@ def gen_conf(name):
         for other in BOOTSTRAPS:
             if other == name:
                 continue
-            A(" midr bootstrap %s remote-as %d" %
-              (lo(NODES[other][0]), asn(NODES[other][0])))
+            A(" midr bootstrap %s remote-as %d router-id %s" %
+              (lo(NODES[other][0]), asn(NODES[other][0]),
+               rid(NODES[other][0])))
     elif role in ("rep", "member"):
         A(" midr group-id %d" % group)
         if role == "rep":
             A(" midr role group-rep")
         for b in BOOTSTRAPS:
-            A(" midr bootstrap %s remote-as %d" % (lo(NODES[b][0]), asn(NODES[b][0])))
+            A(" midr bootstrap %s remote-as %d router-id %s" %
+              (lo(NODES[b][0]), asn(NODES[b][0]), rid(NODES[b][0])))
     elif role == "zeroconf":
         A(" ! 零配置实验节点（批 4 旧败④ / 批 5 场景 B）：只配 transport + 引导候选，")
         A(" ! **不配群号**、不配角色。不属常驻拓扑。")
         for b in BOOTSTRAPS:
-            A(" midr bootstrap %s remote-as %d" % (lo(NODES[b][0]), asn(NODES[b][0])))
+            A(" midr bootstrap %s remote-as %d router-id %s" %
+              (lo(NODES[b][0]), asn(NODES[b][0]), rid(NODES[b][0])))
     A("!")
     return "\n".join(L) + "\n"
 

@@ -49,7 +49,7 @@ for ns in $(ip netns list | awk '/^ns-/{print $1}'); do ip netns del "$ns"; done
 
 - 时延加在 hub→节点出口；CL 好链路阈值 20ms 恰好卡在两群（3ms vs 50ms）中间。
 - **g1a**：群 1 代表 + bootstrap，配置里静态写了 2 条 rep 目录（群1→自己、群2→g2a）；它与 g1b–g1e、g2a 有 eBGP multihop + BGP-LS 会话——**靠这个学到群 1 成员的 transport，才答得出成员表**。
-- **newnode**：无静态邻居，配置里 `midr bootstrap 10.10.11.2 remote-as 65011` 开机即触发加入流程。
+- **newnode**：无静态邻居，配置里 `midr bootstrap 10.10.11.2 remote-as 65011 router-id 10.0.11.1` 开机即触发加入流程（`router-id` 自 2026-08-13 保底轮 2 批 5 起为必选参数）。
 - 配置文件在 `configs/bgpd-*.conf`（8 份，就是普通 bgpd 配置，不是 clab 拓扑）。
 
 ### 2.2 预期时序（判读时对照）

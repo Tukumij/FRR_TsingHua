@@ -45,7 +45,8 @@ static void midr_ctrl_send_req(struct bgp_midr_nds *mi, struct in_addr dst,
 static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 				      uint8_t type, uint32_t target_group);
 static void midr_ctrl_send_peer_request(struct bgp *bgp,
-					const struct midr_node_entry *entry);
+					const struct midr_node_entry *entry,
+					enum midr_session_reason reason);
 static void midr_ctrl_drop_pending(struct bgp_midr_nds *mi, struct in_addr dst,
 				   uint8_t type);
 
@@ -110,9 +111,24 @@ const char *midr_ctrl_msg_type_str(uint8_t type)
 		return "BOOTSTRAP_LIST_REQ";
 	case MIDR_CTRL_BOOTSTRAP_LIST_RESP:
 		return "BOOTSTRAP_LIST_RESP";
+	case MIDR_CTRL_ATTACH_REQUEST:
+		return "ATTACH_REQUEST";
 	default:
 		return "UNKNOWN";
 	}
+}
+
+/*
+ * "建连类"请求 = PEER_REQUEST 与 ATTACH_REQUEST（批 5 前置①）：同一个 20B 帧、
+ * 同走 UDP、同一套重传与死心语义，唯一差别是收方要不要过引导负面守卫。凡按
+ * 类型分流传输、判死心、清 pending 的地方一律用本判据，**别再逐处写
+ * `== MIDR_CTRL_PEER_REQUEST`** —— 散着写将来必漏一处（本批实测：⓪ 清单点名
+ * 5 处，全树复扫实为 12 处）。
+ */
+static bool midr_ctrl_is_peer_req_like(uint8_t type)
+{
+	return type == MIDR_CTRL_PEER_REQUEST ||
+	       type == MIDR_CTRL_ATTACH_REQUEST;
 }
 
 /* ------------------------------------------------------------------ */
@@ -162,14 +178,18 @@ static void midr_ctrl_send_req(struct bgp_midr_nds *mi, struct in_addr dst,
 
 /*
  * 发起一次请求 (首发或重试). 按类型分流传输:
- *   - PEER_REQUEST      : UDP (一次性 nudge, 反向会话 Established 为隐式 ack);
- *   - REP/MEMBER_LIST_REQ: TCP 短连接 (列表交换, 载荷随规模增长必须可靠)。
+ *   - PEER_REQUEST / ATTACH_REQUEST : UDP (一次性 nudge, 反向会话 Established
+ *     为隐式 ack);
+ *   - REP/MEMBER/BOOTSTRAP_LIST_REQ : TCP 短连接 (列表交换, 载荷随规模增长必须
+ *     可靠)。
  * 重试队列 (ctrl_pending) 对两者一致——只是"重发动作"落到不同传输。
+ * ⚠ 这里若漏认 ATTACH_REQUEST，挂靠请求会被当成列表交换发去 TCP，而对端根本
+ * 没有对应的 TCP 处理——静默失败，是本批最隐蔽的一处。
  */
 static void midr_ctrl_request_attempt(struct bgp *bgp, struct in_addr dst,
 				      uint8_t type, uint32_t target_group)
 {
-	if (type == MIDR_CTRL_PEER_REQUEST)
+	if (midr_ctrl_is_peer_req_like(type))
 		midr_ctrl_send_req(bgp->midr_nds_info, dst, type, target_group);
 	else
 		midr_ctrl_tcp_client_start(bgp, dst, type, target_group);
@@ -281,19 +301,24 @@ static void midr_ctrl_drop_pending(struct bgp_midr_nds *mi, struct in_addr dst,
 		}
 }
 
-/* 同款判据的只读版：本机此刻是否正朝 dst 发着某类请求。
- * B2 收 PEER_REJECT 时用它防伪——没在朝人家敲门，就没理由接受人家的拒绝。 */
-static bool midr_ctrl_has_pending(struct bgp_midr_nds *mi, struct in_addr dst,
-				  uint8_t type)
+/*
+ * 同款判据的只读版：本机此刻正朝 dst 发着的**建连类**请求是哪一种（没有则返回
+ * 0）。B2 收 PEER_REJECT 时用它防伪——没在朝人家敲门，就没理由接受人家的拒绝；
+ * 顺带告诉调用方该清哪一条 pending。
+ * 返回类型而非 bool（批 5 前置①）：挂靠被拒时在途的是 ATTACH_REQUEST，只认
+ * PEER_REQUEST 会把真拒绝包当成伪造丢掉，半边会话继续盲等 15s 才死心。
+ */
+static uint8_t midr_ctrl_pending_peer_req_type(struct bgp_midr_nds *mi,
+					       struct in_addr dst)
 {
 	struct listnode *node;
 	struct midr_ctrl_pending *p;
 
 	for (ALL_LIST_ELEMENTS_RO(mi->ctrl_pending, node, p))
-		if (p->type == type &&
+		if (midr_ctrl_is_peer_req_like(p->type) &&
 		    p->target_transport.s_addr == dst.s_addr)
-			return true;
-	return false;
+			return p->type;
+	return 0;
 }
 
 /*
@@ -301,19 +326,30 @@ static bool midr_ctrl_has_pending(struct bgp_midr_nds *mi, struct in_addr dst,
  * datagram does not leave the reverse session unconfigured.
  */
 static void midr_ctrl_send_peer_request(struct bgp *bgp,
-					const struct midr_node_entry *entry)
+					const struct midr_node_entry *entry,
+					enum midr_session_reason reason)
 {
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct prefix locator;
+	uint8_t type;
 
 	midr_node_get_locator(entry, &locator);
 	if (locator.family != AF_INET)
 		return;
 
-	midr_ctrl_enqueue_request(bgp, locator.u.prefix4,
-				  MIDR_CTRL_PEER_REQUEST, mi->local_group_id);
-	MIDR_FLOW_LOG("midr_ctrl: sent PEER_REQUEST to %pI4 (group %u)",
-		  &locator.u.prefix4, mi->local_group_id);
+	/*
+	 * 挂靠边发专用类型（批 5 前置①），其余照旧 PEER_REQUEST。reason 是调用方
+	 * 自报的来意（会话台账那套），这里直接复用、不另加参数——"为什么要这条边"
+	 * 与"用哪种请求去要"本就是同一件事的两面。
+	 */
+	type = (reason == MIDR_SESSION_ATTACH) ? MIDR_CTRL_ATTACH_REQUEST
+					       : MIDR_CTRL_PEER_REQUEST;
+
+	midr_ctrl_enqueue_request(bgp, locator.u.prefix4, type,
+				  mi->local_group_id);
+	MIDR_FLOW_LOG("midr_ctrl: sent %s to %pI4 (group %u)",
+		  midr_ctrl_msg_type_str(type), &locator.u.prefix4,
+		  mi->local_group_id);
 }
 
 /*
@@ -391,7 +427,7 @@ static void midr_ctrl_retx_timer(struct event *t)
 	bool blist_gave_up = false;
 
 	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p)) {
-		if (p->type == MIDR_CTRL_PEER_REQUEST) {
+		if (midr_ctrl_is_peer_req_like(p->type)) {
 			union sockunion su;
 			struct peer *peer;
 
@@ -405,7 +441,7 @@ static void midr_ctrl_retx_timer(struct event *t)
 		}
 		/* 列表类走 TCP: 若已有在途连接 (一次尝试最长 5s), 本轮跳过、不烧
 		 * 重试数——避免 retx 3s 节奏虚耗尝试次数。无在途才减数并再起一次。 */
-		if (p->type != MIDR_CTRL_PEER_REQUEST &&
+		if (!midr_ctrl_is_peer_req_like(p->type) &&
 		    midr_ctrl_tcp_client_inflight(mi, p->target_transport,
 						  p->type))
 			continue;
@@ -441,11 +477,15 @@ static void midr_ctrl_retx_timer(struct event *t)
 			 * 语义，PEER_REQUEST 没有"换一个试"这回事）、S5 那两道去重
 			 * 一行不改。
 			 */
-			if (p->type == MIDR_CTRL_PEER_REQUEST) {
+			if (midr_ctrl_is_peer_req_like(p->type)) {
 				char why[96];
 
+				/* 类型名取自帧本身：挂靠死心时要说 ATTACH_REQUEST，
+				 * 写死 "PEER_REQUEST" 就是日志说假话（同型错批 2
+				 * 踩过一次，`why` 入参正是那次加的）。 */
 				snprintf(why, sizeof(why),
-					 "PEER_REQUEST 重传 %d 次无回应，对端始终未回配",
+					 "%s 重传 %d 次无回应，对端始终未回配",
+					 midr_ctrl_msg_type_str(p->type),
 					 MIDR_CTRL_RETX_MAX);
 				midr_ctrl_drop_half_peer(bgp,
 							 p->target_transport,
@@ -717,6 +757,9 @@ static struct stream *midr_ctrl_build_bootstrap_list(struct bgp *bgp,
 	if (mi->transport_addr_set) {
 		item.transport = mi->local_transport_addr;
 		item.asn = htonl(bgp->as);
+		/* 自己这条的 rid 直接取本机 router-id——最权威的来源，不必绕候选池
+		 * （批 5 R 系列，协议 v3 条目三栏）。 */
+		item.rid = bgp->router_id;
 		stream_put(s, &item, sizeof(item));
 		count++;
 	}
@@ -736,6 +779,9 @@ static struct stream *midr_ctrl_build_bootstrap_list(struct bgp *bgp,
 		}
 		item.transport = b->transport;
 		item.asn = htonl((uint32_t)b->asn);
+		/* rid 来自候选池条目，而池内 rid 恒非 0（入口把关，见
+		 * midr_bootstrap_list_add）——运维手配 `midr bootstrap` 时必填。 */
+		item.rid = b->rid;
 		stream_put(s, &item, sizeof(item));
 		count++;
 	}
@@ -776,11 +822,16 @@ static void midr_ctrl_recv_bootstrap_list(struct bgp *bgp, const uint8_t *buf,
 
 	midr_ctrl_drop_pending(mi, src, MIDR_CTRL_BOOTSTRAP_LIST_REQ);
 
+	/* 翻代际：随后 learn 进来的条目被标成"当代"，挂靠挑台据此只在**这份名单
+	 * 报活着**的引导里选（候选池只增不减，不这么做会一直挑中已死的那台）。 */
+	midr_nds_bootstrap_list_begin(bgp);
+
 	/* 用完即弃语义：名单不落任何常驻表（不进 global_view，子稿 §5 已否决），
 	 * 只喂候选池与种子库——前者供 failover/挂靠挑选，后者供重启自举。 */
 	for (i = 0; i < count; i++)
 		midr_nds_bootstrap_learn(bgp, items[i].transport,
-					 (as_t)ntohl(items[i].asn));
+					 (as_t)ntohl(items[i].asn),
+					 items[i].rid);
 
 	midr_nds_on_bootstrap_list(bgp, src, count);
 }
@@ -976,13 +1027,28 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 				 &remote, mi->local_capabilities);
 			return NULL;
 		}
-		/* 请求方接下来会反过来对我们发 PM 探测, 而此刻它尚无 BGP-LS 会话,
-		 * 我们的 global_view 里没有它, pm_is_known_transport() 会把其探测包
-		 * 当未知来源丢弃。先学一条最小条目放行探测(队友在 UDP 列表 handler
-		 * 的原逻辑, 随列表交换迁 TCP 落位到此)。 */
-		midr_nds_learn_requester(bgp, msg.requester_rid,
-					 (as_t)ntohl(msg.requester_asn),
-					 msg.requester_transport);
+		/*
+		 * 这里【不】learn_requester（保底轮 2 批 5 前置②）——**别照
+		 * "放行 PM 探测"的旧理由加回来**。
+		 *
+		 * 那行原是 zhc 07-08 与 ANNOUNCE 同批写的过渡产物：当时 ANNOUNCE 只
+		 * 发给成员列表里的群成员，目录里的代表没有自我介绍的路，只能靠"谁收
+		 * 到我的请求谁记一条"，所以 REP_LIST_REQ 与 MEMBER_LIST_REQ 两处都
+		 * 记。后来补上了"给目录里每个代表都发 ANNOUNCE"的通用机制
+		 * （midr_join_on_rep_list 对每个 rep 先 send_announce 再
+		 * pm_add_target），这条 TCP 路就退化成**引导独有的冗余**——所有普通
+		 * 代表都只靠 ANNOUNCE 一条 UDP 路，唯独引导多一条；留着才是给引导开
+		 * 小灶，删掉才是一视同仁。
+		 *
+		 * 更要紧的是它有害：它建的条目只有 rid/transport/asn，caps 与
+		 * group_id 全 0（XCALLOC 清零），15s 内引导若收到该代表的挂靠请求，
+		 * 负面守卫查表看到"caps 空"就判成普通成员把它拒掉——设计原话"查不到
+		 * 放行"被这条幽灵条目变成了"查到了，是普通成员"。
+		 *
+		 * 安全性已核：pm_add_target 全树 4 个调用点无一以引导为目标；CL 侧无
+		 * 按 BOOTSTRAP 位取指标的逻辑；兼任引导仍被 ANNOUNCE 兜住；终态引导
+		 * 专职后压根不进 rep 目录（midr_rep_candidates 双重排除）。
+		 */
 		MIDR_FLOW_LOG("midr_ctrl: REP_LIST_REQ from %pI4 — replying with rep directory",
 			      &msg.requester_transport);
 		return midr_ctrl_build_rep_list(bgp, remote);
@@ -1100,9 +1166,15 @@ static void midr_ctrl_udp_recv(struct event *t)
 		return;
 
 	switch (buf[1]) {
-	case MIDR_CTRL_PEER_REQUEST: {
+	case MIDR_CTRL_PEER_REQUEST:
+	case MIDR_CTRL_ATTACH_REQUEST: {
 		uint32_t target_group;
 		struct midr_node_entry req = {};
+		/*
+		 * 批 5 前置①：挂靠走专用类型，两类共用本分支——帧结构与回配动作
+		 * 完全一致，**唯一差别是挂靠跳过引导负面守卫**（见下面 ③′）。
+		 */
+		bool is_attach = (buf[1] == MIDR_CTRL_ATTACH_REQUEST);
 
 		if (n < (ssize_t)sizeof(msg))
 			return;
@@ -1145,7 +1217,8 @@ static void midr_ctrl_udp_recv(struct event *t)
 		 * requester_rid。
 		 */
 		if (midr_nds_is_session_excluded(bgp, msg.requester_rid)) {
-			MIDR_LOG("midr_ctrl: 拒绝 PEER_REQUEST —— 发起方 rid %pI4 在会话排除名单中",
+			MIDR_LOG("midr_ctrl: 拒绝 %s —— 发起方 rid %pI4 在会话排除名单中",
+				 midr_ctrl_msg_type_str(buf[1]),
 				 &msg.requester_rid);
 			midr_ctrl_send_peer_reject(bgp,
 						   msg.requester_transport);
@@ -1169,8 +1242,13 @@ static void midr_ctrl_udp_recv(struct event *t)
 		 * 期间该窗口 = 节点表 expire 15s；轮 4 挂上第二组回调后，优雅下线是
 		 * 秒级、猝死则为 holdtime。窗口内被误拒的一方会重试（3s×5），通常
 		 * 下一轮就过。
+		 *
+		 * **挂靠请求（ATTACH_REQUEST）跳过本守卫**（批 5 前置①）：它自报
+		 * 来意 = "我是群代表，来挂靠"，而本守卫针对的正是"非挂靠的普通成员
+		 * 建连"。判据从"查表猜你是谁"换成"看你来干嘛"——身份会过时（幽灵
+		 * 条目让刚问过路的代表看起来像普通成员），意图不会。
 		 */
-		if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP) {
+		if (!is_attach && (mi->local_capabilities & MIDR_CAP_BOOTSTRAP)) {
 			struct midr_node_entry rkey = {};
 			struct midr_node_entry *rentry;
 
@@ -1201,9 +1279,10 @@ static void midr_ctrl_udp_recv(struct event *t)
 		req.transport_addr = msg.requester_transport;
 		req.has_transport_addr = true;
 
-		MIDR_FLOW_LOG("midr_ctrl: PEER_REQUEST from rid %pI4 transport %pI4 AS %u group %u — peering back",
-			  &msg.requester_rid, &msg.requester_transport,
-			  (unsigned int)req.asn, target_group);
+		MIDR_FLOW_LOG("midr_ctrl: %s from rid %pI4 transport %pI4 AS %u group %u — peering back",
+			  midr_ctrl_msg_type_str(buf[1]), &msg.requester_rid,
+			  &msg.requester_transport, (unsigned int)req.asn,
+			  target_group);
 
 		/*
 		 * 台账原因按"我这边为什么也需要这条边"记，不按"谁先动手"记。
@@ -1225,12 +1304,14 @@ static void midr_ctrl_udp_recv(struct event *t)
 		break;
 	}
 	case MIDR_CTRL_PEER_REJECT: {
+		uint8_t req_type;
+
 		/*
-		 * B2：对端明确拒绝了我的 PEER_REQUEST（答疑 93）。
+		 * B2：对端明确拒绝了我的建连请求（答疑 93）。
 		 *
 		 * **防伪判据**：5859 通道尚无鉴权，谁都能伪造一包 REJECT 让我拆
-		 * 会话。所以只认"我确实正朝这个地址发着 PEER_REQUEST"的——去
-		 * ctrl_pending 里按 (PEER_REQUEST, 发送者 transport) 查，查不到
+		 * 会话。所以只认"我确实正朝这个地址发着建连请求"的——去
+		 * ctrl_pending 里按 (建连类, 发送者 transport) 查，查不到
 		 * **直接丢**。伪造者得先知道我此刻正朝谁建连，窗口极小；何况伪造
 		 * PEER_REQUEST 的危害本来就更大，不因本特性变差。
 		 * 判据用帧里自报的 transport 而非 UDP 源地址：overlay 是多跳的，
@@ -1246,17 +1327,20 @@ static void midr_ctrl_udp_recv(struct event *t)
 			return;
 		memcpy(&msg, buf, sizeof(msg));
 
-		if (!midr_ctrl_has_pending(mi, msg.requester_transport,
-					   MIDR_CTRL_PEER_REQUEST)) {
-			MIDR_LOG("midr_ctrl: 丢弃 PEER_REJECT —— 本机并未朝 %pI4 发 PEER_REQUEST（防伪判据）",
+		/* 在途的可能是 PEER_REQUEST 也可能是 ATTACH_REQUEST（挂靠被拒），
+		 * 查出是哪一种：既作防伪判据，也用来清对应那条 pending。 */
+		req_type = midr_ctrl_pending_peer_req_type(
+			mi, msg.requester_transport);
+		if (!req_type) {
+			MIDR_LOG("midr_ctrl: 丢弃 PEER_REJECT —— 本机并未朝 %pI4 发建连请求（防伪判据）",
 				 &msg.requester_transport);
 			return;
 		}
 
-		zlog_warn("midr_ctrl: %pI4 拒绝了本机的 PEER_REQUEST（rid %pI4），提前死心：停止重传并拆除半边会话（拒绝原因见对端日志）",
-			  &msg.requester_transport, &msg.requester_rid);
-		midr_ctrl_drop_pending(mi, msg.requester_transport,
-				       MIDR_CTRL_PEER_REQUEST);
+		zlog_warn("midr_ctrl: %pI4 拒绝了本机的 %s（rid %pI4），提前死心：停止重传并拆除半边会话（拒绝原因见对端日志）",
+			  &msg.requester_transport,
+			  midr_ctrl_msg_type_str(req_type), &msg.requester_rid);
+		midr_ctrl_drop_pending(mi, msg.requester_transport, req_type);
 		midr_ctrl_drop_half_peer(bgp, msg.requester_transport,
 					 "对端明确回了 PEER_REJECT（提前死心）");
 		break;
@@ -1564,7 +1648,7 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 	 * (join orchestration or an incoming PEER_REQUEST) notifies the far
 	 * end uniformly; the dedup above keeps the handshake from looping.
 	 */
-	midr_ctrl_send_peer_request(bgp, entry);
+	midr_ctrl_send_peer_request(bgp, entry, reason);
 }
 
 static void midr_try_disconnect(struct bgp *bgp,
@@ -1644,6 +1728,33 @@ static void midr_try_disconnect(struct bgp *bgp,
 void midr_ctrl_on_node_remove(struct bgp *bgp, struct midr_node_entry *entry)
 {
 	midr_try_disconnect(bgp, entry);
+}
+
+/*
+ * 按 transport 拆一条 MIDR 边（批 5 挂靠钩子用）。
+ *
+ * 为什么需要这个入口：拆边的既有出口 midr_try_disconnect() 收的是**节点表条目**，
+ * 而挂靠的对端是引导节点——它不发 Node NLRI，节点表里永远没有它，拿不到条目。
+ * 这里按 connect 侧同款做法拼一个临时条目（信息自带、不查表），其余一概复用
+ * try_disconnect：MANUAL 豁免（α）、销账、⑦ 归属守卫，一个都不绕过。
+ *
+ * rid 用于日志可读（"拆的是谁"）；给 0 也能工作（locator 由 transport 决定）。
+ */
+void midr_ctrl_detach_transport(struct bgp *bgp, struct in_addr transport,
+				struct in_addr rid)
+{
+	struct midr_node_entry e = {};
+
+	if (!bgp || !bgp->midr_nds_info || transport.s_addr == INADDR_ANY)
+		return;
+
+	e.node_id.family = AF_INET;
+	e.node_id.prefixlen = IPV4_MAX_BITLEN;
+	e.node_id.u.prefix4 = rid.s_addr != INADDR_ANY ? rid : transport;
+	e.transport_addr = transport;
+	e.has_transport_addr = true;
+
+	midr_try_disconnect(bgp, &e);
 }
 
 void midr_mark_topology(struct bgp *bgp, const struct midr_node_entry *entry)

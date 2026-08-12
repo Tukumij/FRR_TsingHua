@@ -43,7 +43,14 @@ struct stream;
 
 #define MIDR_CTRL_UDP_PORT    5859 /* control channel only (distinct from PM) */
 #define MIDR_CTRL_TCP_PORT    MIDR_CTRL_UDP_PORT /* 列表交换 TCP，与 UDP 同号并存 */
-#define MIDR_CTRL_MSG_VERSION 2 /* v2: REP_LIST_RESP 条目加 rep_rid 栏 (12B→16B) */
+/*
+ * v2: REP_LIST_RESP 条目加 rep_rid 栏 (12B→16B)
+ * v3: BOOTSTRAP_LIST_RESP 条目加 rid 栏 (8B→12B，保底轮 2 批 5 R 系列)
+ *     —— 条目变长必须升版：不升的话旧 v2 收方会按 8B 错位解析出垃圾，升了则
+ *     整包直接丢弃、干净失败。新增**消息类型**不必升版（PEER_REJECT /
+ *     BOOTSTRAP_LIST / ATTACH_REQUEST 都没升），改**条目长度**才必须升。
+ */
+#define MIDR_CTRL_MSG_VERSION 3
 
 enum midr_ctrl_msg_type {
 	MIDR_CTRL_PEER_REQUEST = 1,	  /* "please peer back with me" */
@@ -82,6 +89,21 @@ enum midr_ctrl_msg_type {
 	 */
 	MIDR_CTRL_BOOTSTRAP_LIST_REQ = 8,
 	MIDR_CTRL_BOOTSTRAP_LIST_RESP = 9,
+	/*
+	 * 挂靠专用建连请求（保底轮 2 批 5 前置①）。语义 = "我是群代表，来挂靠"，
+	 * 帧结构与 PEER_REQUEST **完全一致**（同 20B、字段同义），只是 type 值不同。
+	 *
+	 * 为什么要单独一类：引导的负面守卫靠"查节点表猜发起方是谁"决定拒不拒，而
+	 * learn_requester 造出的幽灵条目（只有 rid/transport/asn、caps 与 group_id
+	 * 全 0）会让刚问过路的代表看起来像普通成员 —— 挂靠被自己人拒掉，且现象随
+	 * 时序与哈希漂。换成专用类型后判据从"猜你是谁"变成"看你来干嘛"：
+	 * **身份会过时，意图不会**。引导收到它 = 过排除名单 → 直接回配，跳过负面
+	 * 守卫；收到普通 PEER_REQUEST 仍然拒 + PEER_REJECT（定稿结论 15 措辞不动）。
+	 *
+	 * ⚠ 新旧不混跑：旧节点收到本类型走 default 丢弃 → 挂靠失败。落地时全网同批
+	 * 换二进制（先例：协议 v2）。
+	 */
+	MIDR_CTRL_ATTACH_REQUEST = 10,
 };
 
 /*
@@ -122,14 +144,22 @@ struct midr_ctrl_rep_item {
 };
 
 /*
- * BOOTSTRAP_LIST_RESP item, 8 bytes, network byte order.
- * 只有 transport + asn 两栏，**没有 rid**：引导专职化后不发 Node NLRI（批 5），
- * 谁都学不到它的 router-id；而这份名单的用途（挂靠建连、落种子库）也只需要
- * 可达地址与 ASN。名单条目的来源是运维手配的 `midr bootstrap`，本就只有这两项。
+ * BOOTSTRAP_LIST_RESP item, 12 bytes, network byte order.
+ *
+ * 三栏 = transport + asn + rid（保底轮 2 批 5 R 系列，协议 v3）。
+ * 〔旧注释说"没有 rid：引导专职化后不发 Node NLRI，谁都学不到它的 router-id"，
+ *  该理由已被推翻——引导的 rid 现在由**运维手配**：`midr bootstrap <IP>
+ *  remote-as <ASN> router-id <RID>` 三个参数全必选，rid 因此静态可得、不依赖
+ *  引导发不发 NLRI，也不依赖会话是否 Established。〕
+ *
+ * 为什么名单要带 rid：① 挂靠挑台按 rid 排环（确定可重放）；② 会话排除名单以
+ * router-id 为键，没有 rid 就没法把一台引导拉黑；③ 会话台账的"对端 rid"栏。
+ * 收侧规矩：rid 为 0 的条目**拒收**（见 midr_nds_bootstrap_learn）。
  */
 struct midr_ctrl_bootstrap_item {
 	struct in_addr transport;
 	uint32_t asn;
+	struct in_addr rid;
 };
 
 /* MEMBER_LIST_RESP item, 16 bytes, network byte order. */
@@ -195,6 +225,15 @@ extern bool midr_nds_peer_is_overlay(struct peer *peer);
  */
 extern void midr_ctrl_on_node_remove(struct bgp *bgp,
 				     struct midr_node_entry *entry);
+
+/*
+ * 按 transport 拆一条 MIDR 边（批 5 挂靠钩子：卸任清位 / 钩子 (b) 换台先拆旧）。
+ * 对端是引导节点时节点表里没有它的条目，故不走 on_node_remove 那条路；内部拼
+ * 临时条目后复用同一套拆除逻辑（MANUAL 豁免 + 销账 + ⑦ 归属守卫）。
+ * rid 只用于日志可读，可为 0。
+ */
+extern void midr_ctrl_detach_transport(struct bgp *bgp, struct in_addr transport,
+				       struct in_addr rid);
 
 /*
  * Initiate BGP sessions to every non-self node in the given group (used by

@@ -75,7 +75,7 @@ sudo docker exec clab-midr-join-g1a vtysh -c "show midr reps"
 sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
 ```
 
-触发：`sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011"`
+触发：`sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011 router-id 10.0.0.11"`
 
 | 时刻 | 事件 | 判据 |
 |---|---|---|
@@ -115,7 +115,7 @@ sudo docker exec clab-midr-join-g1a vtysh -c "show midr nodes" | grep -c 10.0.0.
 sudo docker exec -u root clab-midr-join-newnode /usr/lib/frr/frrinit.sh start
 sleep 8
 sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
-sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011"
+sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" -c "midr bootstrap 10.0.9.1 remote-as 65011 router-id 10.0.0.11"
 ```
 
 > 清了 bgpd.db 就没有种子自举，下面那段「自举抢跑」说明只在**不清库**时适用；清库后
