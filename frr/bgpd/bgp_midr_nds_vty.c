@@ -7,6 +7,7 @@
  *   midr session <IP> remote-as <ASN>   （旧名 midr neighbor，隐藏别名过渡）
  *   no midr session <IP>                （旧名 no midr neighbor，同上）
  *   midr help [plain]
+ *   show midr self    （本机自身状态，不经节点表）
  *   show midr nodes
  */
 
@@ -21,6 +22,7 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls.h"
+#include "bgpd/bgp_vty.h" /* bgp_config_inprocess()：引导角色收尾的时机判断 */
 #include "bgpd/bgp_midr_nds.h"
 #include "bgpd/bgp_midr_nds_facts.h" /* midr_nds_report_node（轮 1 node 上报线） */
 #include "bgpd/bgp_midr_ctrl.h"
@@ -69,6 +71,18 @@ DEFUN(midr_group_id,
 
 	uint32_t gid = (uint32_t)atol(argv[2]->arg);
 	uint32_t old_gid = bgp->midr_nds_info->local_group_id;
+
+	/*
+	 * 硬互斥（08-13）：引导节点群号恒 0、不参与任何群，本命令一律拒绝。
+	 * 一律拒（含 `midr group-id 0`）而不是只拒非 0：引导上出现这条命令本身
+	 * 就是配置错误，静默接受一个"恰好无害"的值只会让人以为它生效了。
+	 * 反向顺序（本命令在 `midr role bootstrap` 之前）由 config_end 兜底清理。
+	 */
+	if (bgp->midr_nds_info->local_capabilities & MIDR_CAP_BOOTSTRAP) {
+		vty_out(vty,
+			"%% 本节点是 MIDR 引导节点，群号恒为 0、不得配置群号——如需改角色，请下线后修改配置并重启\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
 
 	midr_nds_set_group_id(bgp, gid);
 
@@ -370,14 +384,40 @@ DEFUN(midr_role_bootstrap,
       "Act as a bootstrap node\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	struct bgp_midr_nds *mi;
 
 	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
+	mi = bgp->midr_nds_info;
 
-	midr_nds_set_capability(bgp, bgp->midr_nds_info->local_capabilities |
+	/*
+	 * 冲突配置的裁定口径 = **引导优先**：本命令**永不拒绝**。
+	 *
+	 * 为什么不像 group-rep/group-id 那样反向拒绝（08-13 实测踩过）：那样一来
+	 * conf 里三行的最终结果就由**行序**决定——`group-id`+`group-rep` 写在前面
+	 * 时，本命令被拒，节点反而成了群代表，与运维写 `midr role bootstrap` 的本意
+	 * 完全相反。运维写了这一行就是要它当引导，那就让它当，冲突项由收尾清掉。
+	 *
+	 * 清理时机分两种：配置期（frr.conf 加载中）交 bgp_config_end 统一收尾——
+	 * 此刻后面还可能有 `midr group-id` 等着执行，当场清了也会被重新配上；
+	 * 运行期则当场 enforce。两条路都汇到 midr_nds_bootstrap_enforce()。
+	 */
+	if (mi->local_capabilities & MIDR_CAP_GROUP_REP)
+		vty_out(vty,
+			"%% 本节点原有的群代表角色将被清除（引导专职化：二者不可兼任）\n");
+	if (mi->config_group_id != 0 || mi->local_group_id != 0)
+		vty_out(vty,
+			"%% 本节点原有的群号 %u 将被清除（引导节点群号恒为 0、不参与任何群）\n",
+			mi->config_group_id ? mi->config_group_id
+					    : mi->local_group_id);
+
+	midr_nds_set_capability(bgp, mi->local_capabilities |
 					     MIDR_CAP_BOOTSTRAP);
+	if (!bgp_config_inprocess())
+		midr_nds_bootstrap_enforce(bgp);
+
 	vty_out(vty, "MIDR role bootstrap set\n");
 	return CMD_SUCCESS;
 }
@@ -442,6 +482,22 @@ DEFUN(midr_role_group_rep,
 	 * 落地）之后，"手动指定第二个代表"才有正当场景（例如运维强制换届），
 	 * 届时应改成"告警但允许"，而不是继续拒绝。
 	 */
+	/*
+	 * 守卫⓪（08-13，硬互斥，优先级高于下面两道）：本机是引导节点 → 一律拒绝，
+	 * **与是不是运维执行无关**。
+	 * 引导专职化之后二者不可兼任：引导不通告自身，一旦兼任群代表，它就没法把
+	 * 自己算进群代表名录（名录从节点表推导，而它不在表里），本群从此在全网目录
+	 * 里消失——12 lab 的 g1a 实测正是这样让新节点找不到群 1 的。
+	 * 要改角色：下线 → 改 conf → 重启，不走命令热切。
+	 * 反向（引导写在本命令之后）由 bgp_config_end 兜底清理，见
+	 * midr_nds_bootstrap_after_cfg()——两头夹住，结果与 conf 行序无关。
+	 */
+	if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP) {
+		vty_out(vty,
+			"%% 本节点是 MIDR 引导节点，不得兼任群代表（引导专职化）——如需改角色，请下线后修改配置并重启\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
 	if (mi->local_group_id == 0) {
 		vty_out(vty,
 			"%% 本节点当前无群号（群 0 不得设代表）——先配 `midr group-id <N>`\n");
@@ -554,8 +610,15 @@ DEFUN(midr_bootstrap,
 	 * 列排队，无在途时发第一跳的也是候选清单的【首条】（手配按加入顺序排、
 	 * 种子排后），未必是刚敲的这条。具体走了哪条分支、实际在连谁，由
 	 * midr_join_via_bootstrap() 里的两条 FLOW_LOG 记录。
+	 *
+	 * 引导节点上另说一句（5b）：第四守卫会把加入挡在 midr_join_round_start
+	 * 入口，此时照旧回"开始加入"就是**回显说假话**——运维看着像发起了加入，
+	 * 实际只入了列。这里按 BOOTSTRAP 位分岔，让回显与实际行为一致。
 	 */
-	vty_out(vty, "MIDR: 开始加入\n");
+	if (bgp->midr_nds_info->local_capabilities & MIDR_CAP_BOOTSTRAP)
+		vty_out(vty, "MIDR: 候选已入列（本机是引导节点，不发起加入）\n");
+	else
+		vty_out(vty, "MIDR: 开始加入\n");
 	midr_join_via_bootstrap(bgp, &su, asn, rid);
 	return CMD_SUCCESS;
 }
@@ -1162,6 +1225,67 @@ static const char *midr_join_phase_str(enum midr_join_phase phase)
 	return "unknown";
 }
 
+/*
+ * 本机自身的 MIDR 状态。
+ *
+ * 为什么单开一条命令、而不是从 `show midr nodes` 里看自己（08-13 立）：节点表里
+ * 那条"自身条目"是 origination 的**副产品**——只在 bgp_ls_originate_bgp_node()
+ * 成功之后才刷新。引导专职化之后引导不导出本地拓扑（见 midr_nds_bootstrap_
+ * stop_distribute），自身条目从此不再更新，于是"我是谁"这件最基本的事反而在
+ * 表里查不到。本命令直接读运行态实例（bgp->midr_nds_info），与"发不发得出去"
+ * 彻底解耦：不管通告链路是通是断、是不是引导，都能答得出。
+ */
+DEFUN(show_midr_self,
+      show_midr_self_cmd,
+      "show midr self",
+      SHOW_STR
+      "MIDR information\n"
+      "Show this node's own MIDR state\n")
+{
+	struct bgp *bgp = bgp_get_default();
+	struct bgp_midr_nds *mi;
+	char caps_buf[64];
+
+	if (!bgp || !bgp->midr_nds_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+	mi = bgp->midr_nds_info;
+
+	vty_out(vty, "Router-ID         : %pI4\n", &bgp->router_id);
+	if (mi->transport_addr_set)
+		vty_out(vty, "Transport-Addr    : %pI4\n",
+			&mi->local_transport_addr);
+	else
+		vty_out(vty, "Transport-Addr    : - （未配 midr transport-address）\n");
+	vty_out(vty, "ASN               : %u\n", bgp->as);
+	vty_out(vty, "Group-ID          : %u\n", mi->local_group_id);
+	/* 配置值与运行值分离，口径同 `show midr join`：未配印 "-"，免得与群 0
+	 * （引导的合法群号）混淆。 */
+	if (mi->config_group_id)
+		vty_out(vty, "Configured gid    : %u\n", mi->config_group_id);
+	else
+		vty_out(vty, "Configured gid    : -\n");
+	vty_out(vty, "Capabilities      : %s\n",
+		midr_caps_str(mi->local_capabilities, caps_buf,
+			      sizeof(caps_buf)));
+	vty_out(vty, "Shutdown          : %s\n", mi->shutdown ? "yes" : "no");
+
+	/*
+	 * BGP-LS 本地拓扑导出开关。放在这里是因为它直接决定"本机发不发得出去
+	 * Node/Link/Prefix NLRI"——引导上它由 MIDR 自动关闭，排查"别人为什么看不到
+	 * 我"时第一眼就该看它。
+	 */
+	if (bgp->ls_info && bgp->ls_info->enable_distribution)
+		vty_out(vty, "BGP-LS distribute : enabled（本机 NLRI 正常通告）\n");
+	else if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP)
+		vty_out(vty, "BGP-LS distribute : disabled（引导专职化：本机不通告自身，转发他人不受影响）\n");
+	else
+		vty_out(vty, "BGP-LS distribute : disabled（⚠ 本机不是引导却未开启，MIDR 身份无法通告——检查 distribute bgp-fabric-link-state）\n");
+
+	return CMD_SUCCESS;
+}
+
 DEFUN(show_midr_join,
       show_midr_join_cmd,
       "show midr join",
@@ -1368,9 +1492,12 @@ static void bgp_midr_print_help(struct vty *vty, bool color)
 	/* 查看 / 帮助命令组:vtysh 顶层(enable/view)直接可用 */
 	vty_out(vty, "\n%s查看 / 帮助命令(vtysh 顶层直接可用,无需进配置态):%s\n",
 		C_SEC, C_RST);
+	vty_out(vty, "    %sshow midr self%s\n", C_CMD, C_RST);
+	vty_out(vty,
+		"        显示本机自身的 MIDR 状态(身份/群号/能力位/导出开关;直接读运行态,不经节点表)\n");
 	vty_out(vty, "    %sshow midr nodes%s\n", C_CMD, C_RST);
 	vty_out(vty,
-		"        显示 MIDR 节点表(由 BGP-LS Node NLRI 学到的所有节点)\n");
+		"        显示 MIDR 节点表(由 BGP-LS Node NLRI 学到的**其它**节点;本机自己看上一条)\n");
 	vty_out(vty, "    %sshow midr reps%s\n", C_CMD, C_RST);
 	vty_out(vty,
 		"        列全网群代表(按 GROUP_REP 能力位过滤节点表) + 本地 rep 目录\n");
@@ -1484,6 +1611,7 @@ void bgp_midr_nds_vty_init(void)
 	 * 会自动连带装进 ENABLE_NODE；再显式装一次会触发启动期
 	 * "duplicate install_element call?" 告警。 */
 	install_element(VIEW_NODE, &midr_help_cmd);
+	install_element(VIEW_NODE, &show_midr_self_cmd);
 	install_element(VIEW_NODE, &show_midr_nodes_cmd);
 	install_element(VIEW_NODE, &show_midr_reps_cmd);
 	install_element(VIEW_NODE, &show_midr_bootstraps_cmd);

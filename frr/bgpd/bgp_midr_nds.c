@@ -870,10 +870,97 @@ void midr_nds_local_node_update(struct bgp *bgp)
 	entry->is_self = true;
 }
 
+bool midr_nds_is_bootstrap(struct bgp *bgp)
+{
+	return bgp && bgp->midr_nds_info &&
+	       !!(bgp->midr_nds_info->local_capabilities & MIDR_CAP_BOOTSTRAP);
+}
+
+/*
+ * 引导专职化（5b）：把 BGP-LS 的本地拓扑导出开关关掉。
+ *
+ * **为什么必须主动关，而不是指望运维在 conf 里别写**（08-13 实测的一串后果）：
+ * 引导一旦 distribute，`bgp_ls_export_bgp_topology()` 会在 router-id 设置那一刻
+ * 把本机 Node/Link/Prefix NLRI 导出进本地 BGP-LS RIB；挂靠会话一建，BGP 按常规
+ * 把整个 RIB 同步给群代表；代表于是把引导当普通节点学进节点表，而**此后再没有
+ * 任何刷新源**（MIDR keepalive 不替引导通告自身），15s 后条目老化，expire 顺手
+ * 把该节点名下的**挂靠会话一并拆掉**——挂靠边活不过 20 秒，代表永远挂不上。
+ *
+ * 三步照抄 `no distribute bgp-fabric-link-state` 的实现（bgp_vty.c 同名 DEFPY）：
+ * 关开关 + 清 instance-id + 撤回已经 originate 出去的那些。
+ * ⚠ 只影响**本机生成自己的** LS NLRI；**转发他人 NLRI 不受影响**（那靠地址族激活
+ * 与 BGP 标准传播，与本开关无关），所以引导照旧是跨群情报的中转站。
+ */
+static void midr_nds_bootstrap_stop_distribute(struct bgp *bgp)
+{
+	if (!bgp || !bgp->ls_info)
+		return;
+	if (!bgp->ls_info->enable_distribution)
+		return; /* 幂等：已经关着就什么都不做 */
+
+	bgp->ls_info->enable_distribution = false;
+	bgp->ls_info->instance_id = 0;
+	bgp_ls_withdraw_all(bgp);
+
+	zlog_info("MIDR：本机是引导节点，已关闭 BGP-LS 本地拓扑导出（distribute bgp-fabric-link-state）——引导不进普通节点视野；转发他人 NLRI 不受影响");
+}
+
+/*
+ * 把引导节点该有的样子**一次性坐实**（幂等；非引导直接返回）。
+ *
+ * 治的是 conf 行序——frr.conf 逐行执行，命令层的守卫只挡得住"`midr role
+ * bootstrap` 写在前面"那半边（后面的 `midr group-id` / `midr role group-rep`
+ * 会被各自的守卫拒掉）；它写在**后面**时，前面那几行早已生效，没人拦得住。
+ * 所以配置读完再统一收一次尾，两头夹住，**不管几行怎么排，最终一定是纯引导**。
+ *
+ * 冲突配置的裁定口径 = **引导优先**（运维写了 `midr role bootstrap` 就是要它当
+ * 引导），被清掉的那几项各打一条 warn——静默清理会让运维以为自己配的群号生效了。
+ *
+ * 两个调用点：`bgp_config_end` 钩子（配置期收尾）与 vty 的 `midr role bootstrap`
+ * （运行期敲命令时当场生效，那时不在配置态、没有后续行会把它改回去）。
+ */
+void midr_nds_bootstrap_enforce(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+	if (!(mi->local_capabilities & MIDR_CAP_BOOTSTRAP))
+		return;
+
+	/* ① 群代表位：引导不参群，更不能当代表（理由见 vty 守卫⓪）。 */
+	if (mi->local_capabilities & MIDR_CAP_GROUP_REP) {
+		zlog_warn("MIDR：本机配置为引导节点，同时配的群代表角色已被忽略并清除（引导专职化：二者不可兼任）");
+		midr_nds_set_capability(bgp, mi->local_capabilities &
+						     ~MIDR_CAP_GROUP_REP);
+	}
+
+	/* ② 群号：引导恒 0。config_group_id 一并清，否则重启后又被它带回来。 */
+	if (mi->config_group_id != 0 || mi->local_group_id != 0) {
+		zlog_warn("MIDR：本机配置为引导节点，同时配的群号 %u 已被忽略并清除（引导群号恒为 0、不参与任何群）",
+			  mi->config_group_id ? mi->config_group_id
+					      : mi->local_group_id);
+		mi->config_group_id = 0;
+		midr_nds_set_group_id(bgp, 0);
+	}
+
+	/* ③ BGP-LS 本地拓扑导出（见 midr_nds_bootstrap_stop_distribute 头注释）。 */
+	midr_nds_bootstrap_stop_distribute(bgp);
+}
+
+/* bgp_config_end 钩子的适配壳（hook 要求 int 返回值）。 */
+static int midr_nds_bootstrap_after_cfg(struct bgp *bgp)
+{
+	midr_nds_bootstrap_enforce(bgp);
+	return 0;
+}
+
 void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 {
 	struct bgp_midr_nds *mi;
 	bool was_rep, is_rep;
+	bool was_boot, is_boot;
 
 	if (!bgp || !bgp->midr_nds_info)
 		return;
@@ -881,6 +968,18 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 	mi = bgp->midr_nds_info;
 	was_rep = !!(mi->local_capabilities & MIDR_CAP_GROUP_REP);
 	is_rep = !!(new_caps & MIDR_CAP_GROUP_REP);
+	was_boot = !!(mi->local_capabilities & MIDR_CAP_BOOTSTRAP);
+	is_boot = !!(new_caps & MIDR_CAP_BOOTSTRAP);
+
+	/*
+	 * 留证（08-13，只报不拦）：引导与群代表硬互斥，人工路径由三条 vty 命令的
+	 * 守卫堵死、自动路径（I-7 REP_ELECT / CREATE 自任）在引导上被第四守卫短路，
+	 * 配置期的冲突写法由 bgp_config_end 兜底清理。真出现两位并存，说明还有一条
+	 * 没数到的路径——报出来，别让它静默存在（本函数是所有置位路径的必经之地）。
+	 */
+	if (is_boot && (new_caps & MIDR_CAP_GROUP_REP))
+		zlog_err("MIDR：能力位出现 Bootstrap + GroupRep 并存（caps 0x%x）——二者互斥，请检查是哪条路径置的位",
+			 new_caps);
 
 	mi->local_capabilities = new_caps;
 	midr_nds_report_node(bgp, MIDR_ORIGIN_CAP_UPDATE);
@@ -917,6 +1016,21 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 	} else if (!is_rep && was_rep) {
 		MIDR_FLOW_LOG("MIDR 挂靠：本机卸任群代表，拆除挂靠会话");
 		midr_nds_attach_detach_all(bgp);
+	}
+
+	/*
+	 * 引导专职化（5b）：成为引导 → 关掉 BGP-LS 本地拓扑导出。
+	 * 与挂靠钩子同款的两件套：配置期只置位（否则 conf 里 `distribute` 排在
+	 * `midr role bootstrap` 之后就会把刚关的又打开），真正动手交给
+	 * midr_nds_bootstrap_after_cfg；运行期敲命令则当场关。
+	 * 不处理翻假（引导卸角色走"下线 → 改 conf → 重启"，`midr role bootstrap`
+	 * 的取消是既定红线之外的动作）。
+	 */
+	if (is_boot && !was_boot) {
+		if (bgp_config_inprocess())
+			zlog_info("MIDR：本机成为引导节点，配置仍在加载中——关闭 BGP-LS 本地拓扑导出推迟到配置读完");
+		else
+			midr_nds_bootstrap_stop_distribute(bgp);
 	}
 }
 
@@ -1173,6 +1287,15 @@ void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 					   midr_origin_reason_str(reason));
 			return;
 		}
+		/*
+		 * 引导专职化（5b）的守卫**不在这里**：曾在此加过一道 BOOTSTRAP 判据，
+		 * 08-13 实测发现它只堵住了 MIDR 这条自通告路，BGP-LS 原生的
+		 * bgp_ls_export_bgp_topology() 那条照发（引导仍进别人视野、15s 后老化
+		 * 连坐拆掉挂靠边）。现改为在源头统一处置：引导一成为引导就关掉
+		 * enable_distribution（midr_nds_bootstrap_stop_distribute），
+		 * bgp_ls_originate_bgp_node() 恢复 BGP 原生判据后自己就把两条路都拦住了。
+		 * 全案见 docs/群间保底连接/轮2/批次记录/5b-引导仍在发NLRI定位档.md。
+		 */
 		bgp_ls_originate_bgp_node(bgp);
 	}
 
@@ -1630,6 +1753,18 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		return;
 
 	mi = bgp->midr_nds_info;
+
+	/*
+	 * ⑧=A 第四守卫的另一刀（5b）：CL 决策到引导上**一律忽略**。
+	 * 引导不参群，本不该收到任何决策（它群号恒 0，CL 的稳态分支自带"无群跳过"）；
+	 * 这道是兜底——防 CL 将来某条路径指挥引导去连普通节点，把骨干节点拖成群成员。
+	 * JOIN / CREATE / RECOMMEND / REP_ELECT 一概不接。
+	 */
+	if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP) {
+		zlog_info("MIDR I-7：本机是引导节点，忽略 CL 决策 type=%d（引导不参群）",
+			  decision->decision_type);
+		return;
+	}
 
 	switch (decision->decision_type) {
 	case MIDR_DECISION_RECOMMEND: {
@@ -2455,6 +2590,19 @@ static void midr_join_round_start(struct bgp *bgp)
 	struct listnode *node;
 	struct midr_bootstrap_entry *b;
 
+	/*
+	 * ⑧=A 第四守卫（5b）：引导节点不入群、不 join。
+	 * 落在本函数入口，是因为它是**唯一的 round 起点**——手动 `midr bootstrap`、
+	 * §8.31 种子自举、退网专题落地后的 `no midr shutdown` 三条路都到这儿汇合，
+	 * 而 §8.32 failover 的换台重试全在一个 round 之内；round 开不了就没有下游，
+	 * 一刀全堵，不必去各入口分别设防。
+	 * 效果 = 引导上敲 `midr bootstrap` 只把候选入列（骨干名单要用），不触发加入。
+	 */
+	if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP) {
+		zlog_info("MIDR JOIN：本机是引导节点，不发起加入（引导专职化：只当引导、不入群）");
+		return;
+	}
+
 	/* 表达一个尚未落定的加入意图：REP_LIST_RESP 到达时凭此放行进入 join。
 	 * 手动换组会作废它，届时迟到的响应被丢弃（见 midr_nds_set_group_id）。 */
 	mi->join_intent = true;
@@ -2512,6 +2660,13 @@ static void midr_bootstrap_self_boot_cb(struct event *t)
 		return;
 	if (mi->join_intent)
 		return;
+	/* 引导不自举。真正的闸在 midr_join_round_start（第四守卫主刀），这条提前
+	 * return 只为让日志说清"被挡的是自举这一路"——否则运维只看到 round_start
+	 * 那句，分不出是谁触发的。 */
+	if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP) {
+		MIDR_FLOW_LOG("MIDR bootstrap：本机是引导节点，跳过种子自举");
+		return;
+	}
 
 	MIDR_FLOW_LOG("MIDR bootstrap：种子自举——重启后无人工命令，用 %u 个种子候选发起加入",
 		      listcount(mi->bootstrap_list));
@@ -3317,12 +3472,14 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT)
 		return;
 
-	/* 两个 hook 都是**进程级**的（不随实例），只注册一次：
+	/* 这几个 hook 都是**进程级**的（不随实例），只注册一次：
 	 *   peer_status_changed → 钩子 (b) 挂靠会话掉线；
-	 *   bgp_config_end      → D1 配置读完后的挂靠补拉。 */
+	 *   bgp_config_end      → D1 配置读完后的挂靠补拉；
+	 *                       → 5b 配置读完后关掉引导的 BGP-LS 导出。 */
 	if (!hooks_registered) {
 		hook_register(peer_status_changed, midr_nds_peer_status_hook);
 		hook_register(bgp_config_end, midr_nds_attach_after_cfg);
+		hook_register(bgp_config_end, midr_nds_bootstrap_after_cfg);
 		hooks_registered = true;
 	}
 

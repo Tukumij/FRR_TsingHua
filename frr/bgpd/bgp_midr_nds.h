@@ -695,6 +695,21 @@ extern void midr_nds_attach_pick(struct bgp *bgp);
 extern void midr_nds_attach_mark_failed(struct bgp *bgp,
 					struct in_addr transport);
 
+/*
+ * 本机是否为 MIDR 引导节点（带 BOOTSTRAP 能力位）。
+ * 给 MIDR 之外的模块用（如 bgp_vty.c 的 distribute 命令提示），免得它们去摸
+ * 实例结构体内部；MIDR 内部自己判位即可，不必绕这个函数。
+ */
+extern bool midr_nds_is_bootstrap(struct bgp *bgp);
+
+/*
+ * 把"引导节点该有的样子"坐实（幂等；非引导直接返回）：清群代表位、清群号、
+ * 关掉 BGP-LS 本地拓扑导出。冲突配置一律**引导优先**，被清的项各打一条 warn。
+ * 调用点两个：`bgp_config_end` 钩子（配置期收尾，治 conf 行序）与 vty 的
+ * `midr role bootstrap`（运行期当场生效）。
+ */
+extern void midr_nds_bootstrap_enforce(struct bgp *bgp);
+
 /* 拆掉全部挂靠边（卸任清位时调用）。只认台账 reason == ATTACH 的条目，
  * 同群/骨干/锚点/手配边一概不碰。 */
 extern void midr_nds_attach_detach_all(struct bgp *bgp);
