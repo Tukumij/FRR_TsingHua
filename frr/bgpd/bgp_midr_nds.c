@@ -24,6 +24,7 @@
 #include "jhash.h" /* 挂靠挑台的起点哈希（裸取模会让等间隔 rid 撞车） */
 
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_vty.h" /* bgp_config_inprocess()：挂靠钩子的配置期抑制（D1） */
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_ls_nlri.h"
 #include "bgpd/bgp_midr_nds.h"
@@ -47,6 +48,7 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_REP_ENTRY, "MIDR rep directory entry");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_BOOTSTRAP_ENTRY, "MIDR bootstrap candidate");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_EXCLUDE, "MIDR excluded session");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_LEDGER, "MIDR session ledger entry");
+DEFINE_MTYPE_STATIC(BGPD, MIDR_ATTACH_DOWN, "MIDR attach down-pending");
 
 /* 前向声明：候选池插入（定义在本文件"§8.32 bootstrap 候选"一节，靠近
  * failover 机械件）。种子落库时顺手补插候选池（子稿 §4-1）需要在此之前调它。 */
@@ -894,9 +896,24 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 	 *                     CL 锚点边、运维手配边一概不碰（凭台账认边，⑦ 核对第二条）。
 	 */
 	if (is_rep && !was_rep) {
-		MIDR_FLOW_LOG("MIDR 挂靠：本机成为群代表（群 %u），拉取活引导名单",
-			      mi->local_group_id);
-		midr_nds_bootstrap_list_fetch(bgp);
+		/*
+		 * 配置期只置状态、不动作（D1）：frr.conf 里 `midr role group-rep`
+		 * 完全可能排在 `midr bootstrap` **之前**（生成的 r1 conf 正是如此），
+		 * 那一刻候选池还空、拉名单必然落空，而此后再无触发源——代表就永远
+		 * 挂不上（08-13 实测 P1）。改由 bgp_config_end 钩子在配置读完后统一
+		 * 补拉（见 midr_nds_attach_after_cfg），与 BGP 原生治顺序的两件套
+		 * 同款：peer_create 时置 shut_during_cfg 压住不连，config_end 时由
+		 * peer_unshut_after_cfg 统一放行。
+		 * 能力位照置、Node NLRI 照发，推迟的只有"去拉名单"这个动作。
+		 */
+		if (bgp_config_inprocess()) {
+			zlog_info("MIDR 挂靠：本机成为群代表（群 %u），但配置仍在加载中——挂靠推迟到配置读完",
+				  mi->local_group_id);
+		} else {
+			zlog_info("MIDR 挂靠：本机成为群代表（群 %u），拉取活引导名单",
+				  mi->local_group_id);
+			midr_nds_bootstrap_list_fetch(bgp);
+		}
 	} else if (!is_rep && was_rep) {
 		MIDR_FLOW_LOG("MIDR 挂靠：本机卸任群代表，拆除挂靠会话");
 		midr_nds_attach_detach_all(bgp);
@@ -2684,18 +2701,9 @@ static bool midr_nds_transport_session_up(struct bgp *bgp,
 	return peer && peer->connection->status == Established;
 }
 
-void midr_nds_bootstrap_list_begin(struct bgp *bgp)
-{
-	if (!bgp || !bgp->midr_nds_info)
-		return;
-	/* 从 1 起（条目 seen_gen 默认 0 = 从没在名单里出现过，天然不当代）。 */
-	bgp->midr_nds_info->blist_gen++;
-}
-
 void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
 			      as_t asn, struct in_addr rid)
 {
-	struct midr_bootstrap_entry *b;
 	struct bgp_midr_nds *mi;
 	char buf[INET_ADDRSTRLEN];
 	char ridbuf[INET_ADDRSTRLEN];
@@ -2721,11 +2729,6 @@ void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
 		return;
 
 	midr_bootstrap_list_add(mi, transport, asn, rid, MIDR_BOOTSTRAP_SEED);
-
-	/* 标成"本轮名单里出现过"——挂靠挑台只在当代条目里选（见 seen_gen 注释）。 */
-	b = midr_bootstrap_find(mi, transport, NULL);
-	if (b)
-		b->seen_gen = mi->blist_gen;
 
 	/* 种子库新路：名单来的引导逐条落库，墙钟记 last_seen（口径同
 	 * midr_maybe_save_bootstrap_seed，两个同名 last_seen 的坑见那里）。 */
@@ -2864,9 +2867,13 @@ void midr_nds_attach_pick(struct bgp *bgp)
 
 		if (cand->transport.s_addr == INADDR_ANY || cand->asn == 0)
 			continue;
-		/* 只挑**当代**——即最近这份名单里报过"活着"的。候选池只增不减，
-		 * 不看代际就会一直挑中刚死的那台（08-13 实测）。 */
-		if (cand->seen_gen != mi->blist_gen)
+		/*
+		 * 本轮已试过且挂不上的跳过（D2 failover），这才谈得上"绕环一圈"。
+		 * ⚠ 与被否掉的"名单代际"方案的差别：死掉的引导**第一次仍会被挑中**
+		 * ——撞上去、15s 死心、盖章，下一次才绕开它。慢一轮，换来不必给名单
+		 * 记代际（正确性无损；嫌慢再把代际请回来，记档清单第 16 条）。
+		 */
+		if (cand->attach_failed)
 			continue;
 		/* 已挂过（账在）就跳——包含钩子 (b) 场景里还活着的那条。 */
 		if (midr_nds_attach_noted(bgp, cand->transport))
@@ -2897,6 +2904,34 @@ void midr_nds_attach_pick(struct bgp *bgp)
 }
 
 /*
+ * 挂靠 failover 的"盖章"半边（D2）。两条路进来：ATTACH_REQUEST 重传耗尽死心、
+ * 对端回 PEER_REJECT。盖上章之后挑台绕开它，下一轮拉名单时统一清章。
+ *
+ * 为什么挂靠需要 failover 而 PEER_REQUEST 不需要（结论 23 写"没有换一个试"）：
+ * PEER_REQUEST 的三个场景全是"指名连这一个"（同群某成员、CL 点名的锚点、运维
+ * 手配），没有替补概念；挂靠是全代码第一个**有替补池**的建连场景——名单里五台
+ * 引导挂哪两台都行，那一台挂不上就该换一台。
+ *
+ * 只置状态不动作：重挑（midr_nds_attach_pick）会 connect、往 ctrl_pending 追加
+ * 条目，调用方得挑个不在遍历那张表的地方调。
+ */
+void midr_nds_attach_mark_failed(struct bgp *bgp, struct in_addr transport)
+{
+	struct midr_bootstrap_entry *b;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+
+	b = midr_bootstrap_find(bgp->midr_nds_info, transport, NULL);
+	if (!b || b->attach_failed)
+		return;
+
+	b->attach_failed = true;
+	zlog_info("MIDR 挂靠：引导 %pI4（rid %pI4）挂不上，本轮不再选它——改挑下一台",
+		  &b->transport, &b->rid);
+}
+
+/*
  * 钩子 (b)：一条挂靠会话掉线（答疑 93 定案）。
  *
  * **先拆旧边再挑新台**——次序有讲究：不先拆的话，死引导的半边 peer 会一直挂在
@@ -2915,7 +2950,16 @@ void midr_nds_attach_on_session_down(struct bgp *bgp, struct in_addr transport)
 		return;
 	mi = bgp->midr_nds_info;
 
-	/* 只管挂靠边：别的边掉线各有各的处理（同群边归发现链/清理反应等）。 */
+	/*
+	 * 下面两道判据同时担着两个职责：
+	 *   ① 只管挂靠边——别的边掉线各有各的处理（同群边归发现链/清理反应等）；
+	 *   ② **幂等**（D4 事件化之后新加的职责）：钩子只记名、本函数下一拍才动手，
+	 *      这一拍之间世界可能已经变了——运维敲了 `no midr session` 把边拆了、
+	 *      卸任 detach_all 先跑掉了、同一条边短时间抖两次被记了两笔。查不到账
+	 *      （if①）或账已不是挂靠（if②）就空手而归，做第二遍与做一遍等价。
+	 * 反例说明为什么非查不可：旧边拆掉后运维**立刻手配了同地址的 MANUAL 会话**，
+	 * 而我们那笔旧记名还排在队里——不查账就动手 = 把运维刚建的边当死挂靠拆掉。
+	 */
 	e = midr_nds_ledger_lookup(bgp, transport);
 	if (!e || e->reason != MIDR_SESSION_ATTACH)
 		return;
@@ -2953,10 +2997,19 @@ void midr_nds_bootstrap_list_fetch(struct bgp *bgp)
 	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_session_ledger_entry *e;
+	struct midr_bootstrap_entry *b;
 
 	if (!bgp || !bgp->midr_nds_info)
 		return;
 	mi = bgp->midr_nds_info;
+
+	/*
+	 * 开新一轮：清掉上一轮的挂靠失败章（D2）。清在"开一轮"处而不是"收到名单"
+	 * 处，照 §8.32 join failover 的成例——拉名单这一步本身也可能失败，若等收到
+	 * 名单才清，一轮拉不到名单就会把上一轮的章一直背着。
+	 */
+	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
+		b->attach_failed = false;
 
 	/* ① 先问活着的挂靠引导（台账认边：ATTACH 就是"我挂在它上面"那条）。 */
 	for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, e)) {
@@ -3137,33 +3190,97 @@ void midr_join_on_rep_list(struct bgp *bgp)
  * =========================================================================*/
 
 /*
+ * 配置读完后的挂靠补拉（D1，挂 FRR 的 bgp_config_end 钩子，bgpd.h 声明处）。
+ * 治的是"顺序病"：conf 里 `midr role group-rep` 排在 `midr bootstrap` 之前时，
+ * setter 那一刻候选池是空的，动作被推迟到这里统一补。
+ * 只在两条都成立时补拉：本机是群代表 ∧ ATTACH 账不足 K。其余情况静默——普通
+ * 节点、非代表、已挂够的，本回调什么也不做。
+ *
+ * 〔前身 = 5a 的 30s 一次性补检定时器，08-13 审查否掉（"猜一个秒数太看运气，
+ *   真实网络的收敛时长没人担保"）。它当时一人兼治两病，拆开后：顺序病归本
+ *   回调，启动期的就绪病归两层重试窗（拉名单逐台 15s×5 + D2 的 ATTACH
+ *   failover），谁也不靠猜秒数。〕
+ */
+static int midr_nds_attach_after_cfg(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return 0;
+	mi = bgp->midr_nds_info;
+
+	if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP))
+		return 0;
+	if (midr_nds_attach_count(bgp) >= MIDR_ATTACH_K)
+		return 0;
+
+	zlog_info("MIDR 挂靠：配置读完（bgp_config_end）——本机是群代表但挂靠不足 %d 台，补拉活引导名单",
+		  MIDR_ATTACH_K);
+	midr_nds_bootstrap_list_fetch(bgp);
+	return 0;
+}
+
+/*
+ * 钩子 (b) 的下一拍（D4）：把钩子记下的掉线地址逐条取出来处理。
+ *
+ * 为什么要隔这一拍——见 attach_down_pending 的字段注释（FSM 喊完还要回来摸这条
+ * 会话，钩子上下文里 peer_delete 是重入雷区）。真正的判据留在
+ * midr_nds_attach_on_session_down() 里再查一遍（那两个 if 就是幂等闸）。
+ */
+static void midr_attach_reap_cb(struct event *t)
+{
+	struct bgp *bgp = EVENT_ARG(t);
+	struct bgp_midr_nds *mi;
+	struct listnode *node, *nnode;
+	struct in_addr *tr;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	/* 先摘节点再处理：on_session_down 会拆会话、拉名单，途中不该再看见这条。 */
+	for (ALL_LIST_ELEMENTS(mi->attach_down_pending, node, nnode, tr)) {
+		struct in_addr transport = *tr;
+
+		list_delete_node(mi->attach_down_pending, node);
+		XFREE(MTYPE_MIDR_ATTACH_DOWN, tr);
+		midr_nds_attach_on_session_down(bgp, transport);
+	}
+}
+
+/*
+ * 钩子 (b) 在钩子上下文里做的全部事情：只读地筛一道（这地址上是不是我的挂靠
+ * 边），是就把地址记进小本本、排一个零延时事件，**什么也不拆**。
+ * 预筛只为省掉无关会话的记名开销，不作数——作数的判据在下一拍再查一遍。
+ */
+static void midr_nds_attach_note_down(struct bgp *bgp, struct in_addr transport)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	const struct midr_session_ledger_entry *e;
+	struct in_addr *slot;
+
+	e = midr_nds_ledger_lookup(bgp, transport);
+	if (!e || e->reason != MIDR_SESSION_ATTACH)
+		return;
+
+	slot = XCALLOC(MTYPE_MIDR_ATTACH_DOWN, sizeof(*slot));
+	*slot = transport;
+	listnode_add(mi->attach_down_pending, slot);
+
+	event_add_event(bm->master, midr_attach_reap_cb, bgp, 0,
+			&mi->t_attach_reap);
+}
+
+/*
  * 钩子 (b) 的触发源：FRR 自带的 peer 状态变化钩子（bgp_fsm.c 的
  * DEFINE_HOOK(peer_status_changed)，bmp/dump/snmp 三处先例）。
- * 只关心"掉出 Established"这一个沿：此刻若该 peer 是我的挂靠边，就先拆后补。
+ * 只关心"掉出 Established"这一个沿：此刻若该 peer 是我的挂靠边，就记下来交给
+ * 下一拍去拆、去补（D4：官方那三个消费者也都只碰自己模块的东西，没有一个动
+ * peer 的生死，我们照同款姿势）。
  *
  * hook 是**进程级**的（不是 per-bgp-instance），所以注册一次即可——用 static
  * 守卫挡住多实例重复注册（重复注册会让回调被调多次）。
  */
-/*
- * 一次性挂靠补检（08-13 实测新增，理由见 MIDR_ATTACH_BOOT_SECS 头注释）。
- * 只在两条都成立时补拉名单：本机是群代表 ∧ 活挂靠边不足 K。都不成立就静默——
- * 普通节点、非代表、已挂够的，本回调什么也不做。
- */
-static void midr_attach_boot_cb(struct event *t)
-{
-	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr_nds *mi = bgp->midr_nds_info;
-
-	if (!mi || !(mi->local_capabilities & MIDR_CAP_GROUP_REP))
-		return;
-	if (midr_nds_attach_count(bgp) >= MIDR_ATTACH_K)
-		return;
-
-	MIDR_FLOW_LOG("MIDR 挂靠：启动补检——本机是群代表但挂靠不足 %d 台，拉取活引导名单",
-		      MIDR_ATTACH_K);
-	midr_nds_bootstrap_list_fetch(bgp);
-}
-
 static int midr_nds_peer_status_hook(struct peer *peer)
 {
 	union sockunion *su;
@@ -3188,21 +3305,25 @@ static int midr_nds_peer_status_hook(struct peer *peer)
 	if (su->sa.sa_family != AF_INET)
 		return 0;
 
-	midr_nds_attach_on_session_down(peer->bgp, su->sin.sin_addr);
+	midr_nds_attach_note_down(peer->bgp, su->sin.sin_addr);
 	return 0;
 }
 
 void bgp_midr_nds_init(struct bgp *bgp)
 {
 	struct bgp_midr_nds *mi;
-	static bool status_hook_registered;
+	static bool hooks_registered;
 
 	if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT)
 		return;
 
-	if (!status_hook_registered) {
+	/* 两个 hook 都是**进程级**的（不随实例），只注册一次：
+	 *   peer_status_changed → 钩子 (b) 挂靠会话掉线；
+	 *   bgp_config_end      → D1 配置读完后的挂靠补拉。 */
+	if (!hooks_registered) {
 		hook_register(peer_status_changed, midr_nds_peer_status_hook);
-		status_hook_registered = true;
+		hook_register(bgp_config_end, midr_nds_attach_after_cfg);
+		hooks_registered = true;
 	}
 
 	mi = XCALLOC(MTYPE_BGP_MIDR, sizeof(*mi));
@@ -3215,6 +3336,7 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	mi->bootstrap_list = list_new(); /* §8.32 候选引导节点清单 */
 	mi->session_blacklist = list_new(); /* 会话排除名单 */
 	mi->session_ledger = list_new();    /* 会话台账（结论 20） */
+	mi->attach_down_pending = list_new(); /* 钩子 (b) 待处理掉线（D4） */
 	mi->perf_seqno = 0;
 	mi->cap_seqno = 0;
 
@@ -3251,11 +3373,6 @@ void bgp_midr_nds_init(struct bgp *bgp)
 				&mi->t_bootstrap_boot);
 	}
 
-	/* 批 5：一次性挂靠补检（理由见 MIDR_ATTACH_BOOT_SECS 头注释——配置里
-	 * `midr role group-rep` 可能排在 `midr bootstrap` 之前，钩子那一刻池是空的）。 */
-	event_add_timer(bm->master, midr_attach_boot_cb, bgp,
-			MIDR_ATTACH_BOOT_SECS, &mi->t_attach_boot);
-
 	MIDR_LOG("MIDR: module initialized for instance %s",
 		  bgp->name_pretty);
 }
@@ -3277,7 +3394,7 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 	event_cancel(&mi->t_member_probe_done);
 	event_cancel(&mi->t_anchor_probe_done);
 	event_cancel(&mi->t_bootstrap_boot);
-	event_cancel(&mi->t_attach_boot);
+	event_cancel(&mi->t_attach_reap);
 
 	/* Stop PM periodic probe timer */
 	midr_pm_finish(bgp);
@@ -3317,6 +3434,14 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 		for (ALL_LIST_ELEMENTS(mi->session_ledger, node, nnode, e))
 			XFREE(MTYPE_MIDR_SESSION_LEDGER, e);
 		list_delete(&mi->session_ledger);
+	}
+	if (mi->attach_down_pending) { /* 钩子 (b) 待处理掉线（D4） */
+		struct listnode *node, *nnode;
+		struct in_addr *a;
+
+		for (ALL_LIST_ELEMENTS(mi->attach_down_pending, node, nnode, a))
+			XFREE(MTYPE_MIDR_ATTACH_DOWN, a);
+		list_delete(&mi->attach_down_pending);
 	}
 
 	XFREE(MTYPE_BGP_MIDR, mi);

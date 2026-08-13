@@ -92,23 +92,6 @@
  * ------------------------------------------------------------------------- */
 #define MIDR_ATTACH_K 2
 
-/*
- * 启动后延迟这么久，再补一次"该挂靠却还没挂上"的检查（一次性，不是重试定时器）。
- * 为什么需要它（08-13 首跑实测抓到）：钩子挂在能力位 setter 上，而 frr.conf 里
- * `midr role group-rep` 完全可能排在 `midr bootstrap` **之前**——钩子触发那一刻
- * 候选池还是空的，fetch 只能报"候选清单为空"，此后再无触发源，代表就永远挂不上。
- * 顺带兜住第二件事：配置刚读完时 underlay/BGP 会话尚未就绪，那时去拉名单也是白拉。
- * 与结论 9"不加低频重试定时器"不冲突——这是**启动期一次**，不是常驻兜底。
- *
- * 取 30s 而不是 10s（08-13 首跑实测定）：10s 时本节点自己的 underlay 还没收敛，
- * 名单虽然拉得到（TCP 短连接较宽容），但随后的 overlay 多跳会话在 ATTACH_REQUEST
- * 的 3s×5=15s 死心窗口内建不起来，半边被拆、账被销，等于白挂一轮。
- * ⚠ 已知边界：本补检只发一次，若那一刻仍未收敛就没有下一次触发源了（挂靠只由
- * "能力位翻真"和"挂靠会话掉线"两个事件驱动，都不会再发生）。这与结论 9 记档的
- * "挂靠全灭后不自动恢复"是同一个洞的两端，批 6 的挂靠实验一并评估要不要加重试。
- */
-#define MIDR_ATTACH_BOOT_SECS 30
-
 /* Forward declarations */
 struct bgp;
 struct peer;
@@ -263,13 +246,14 @@ struct midr_bootstrap_entry {
 	enum midr_bootstrap_source source;
 	bool failed; /* 本轮第一跳已尝试失败（show 展示用；开新一轮时清零） */
 	/*
-	 * 最近一次在 BOOTSTRAP_LIST 应答里出现时的代际号（0 = 从没出现过）。
-	 * 挂靠挑台只认**当代**的条目，理由（08-13 实测踩到）：候选池是累积的、
-	 * 只增不减，而"当下哪些引导活着"只有名单知道（引导侧应答 = 手配名单 ∩
-	 * 骨干会话活性）。不看代际就会反复挑中刚死的那台——建连、死心、销账、
-	 * 下一轮再挑它，备台永远补不上。
+	 * 挂靠专用的失败标记（D2）。与上面那个 join 线的 failed **严格分开**：
+	 * 两条线各有各的轮次节奏，共用一个字段会串轮（join 开新一轮会把挂靠的
+	 * 记忆抹掉，反之亦然）。
+	 * 置：ATTACH 建连死心（重传耗尽）或收到 PEER_REJECT；
+	 * 清：下一次"开新一轮"——钩子 (a)/(b) 调 bootstrap_list_fetch 时统一清。
+	 * 挑台跳过带此标记的候选，于是"绕环一圈"能真的绕过去。
 	 */
-	uint32_t seen_gen;
+	bool attach_failed;
 };
 
 /* §2.5 I-3 trigger event types */
@@ -451,8 +435,15 @@ struct bgp_midr_nds {
 	struct event *t_member_probe_done; /* deferred MEMBER_PROBE_DONE after EWMA warm-up */
 	struct event *t_anchor_probe_done; /* deferred ANCHOR_PROBE_DONE，见 anchor_group_id */
 	struct event *t_bootstrap_boot;	  /* §8.31 一次性种子自举定时器 */
-	struct event *t_attach_boot;	  /* 批 5 一次性挂靠补检（见 MIDR_ATTACH_BOOT_SECS） */
-	uint32_t blist_gen;		  /* 收到的第几份引导名单（配 seen_gen 认"当代"） */
+	struct event *t_attach_reap;	  /* 钩子 (b) 掉线的"下一拍"处理（D4） */
+	/*
+	 * 钩子 (b) 记下的待处理掉线 transport（struct in_addr *；同时掉线最多 K 条）。
+	 * 为什么不在钩子里当场拆：FSM 喊完 peer_status_changed 之后还要回来摸这条
+	 * 会话（收尾、打日志），当场 peer_delete 是重入雷区。官方三个消费者
+	 * （bmp/dump/snmp）无一动 peer 生命周期，我们照同款姿势——钩子只记名，
+	 * 下一拍事件里再动手（微秒级延迟，行为不变）。
+	 */
+	struct list *attach_down_pending;
 
 	/* === New-node join (bootstrap, UDP hierarchical discovery) === */
 	struct list *bootstrap_list;	/* 候选引导节点（struct midr_bootstrap_entry），
@@ -684,10 +675,6 @@ extern void midr_nds_bootstrap_list_fetch(struct bgp *bgp);
 extern void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
 				     as_t asn, struct in_addr rid);
 
-/* 一份 BOOTSTRAP_LIST 应答开始逐条吸收之前调一次：翻代际号，好让随后 learn 进来
- * 的条目被标成"当代"，挂靠挑台据此只在当下活着的引导里选（见 seen_gen）。 */
-extern void midr_nds_bootstrap_list_begin(struct bgp *bgp);
-
 /* 一份名单收完后的汇总回调（src = 应答方，count = 条目数）。批 5 在此接
  * "哈希顺次取 K 台挂靠"。 */
 extern void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
@@ -698,6 +685,15 @@ extern void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
  * 补到 min(K, 活引导数) 为止。名单到手时调用；本机非群代表则直接返回。
  */
 extern void midr_nds_attach_pick(struct bgp *bgp);
+
+/*
+ * 一条挂靠建连失败（ATTACH_REQUEST 重传耗尽，或对端回了 PEER_REJECT）：给该候选
+ * 盖 attach_failed 章，挑台从此绕开它，直到下一轮拉名单时清章（D2 failover）。
+ * **只置状态、不动作**——重挑由调用方在安全点自行调 midr_nds_attach_pick()：
+ * pick 会 connect、往 ctrl_pending 追加条目，在遍历那张表的循环里调必崩。
+ */
+extern void midr_nds_attach_mark_failed(struct bgp *bgp,
+					struct in_addr transport);
 
 /* 拆掉全部挂靠边（卸任清位时调用）。只认台账 reason == ATTACH 的条目，
  * 同群/骨干/锚点/手配边一概不碰。 */

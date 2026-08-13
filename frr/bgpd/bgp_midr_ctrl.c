@@ -425,6 +425,7 @@ static void midr_ctrl_retx_timer(struct event *t)
 	bool rep_gave_up = false;
 	struct in_addr blist_failed = { 0 }; /* 本轮死心的 BOOTSTRAP_LIST_REQ 目标 */
 	bool blist_gave_up = false;
+	bool attach_gave_up = false; /* 本轮有挂靠死心 → 循环外重挑（D2） */
 
 	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p)) {
 		if (midr_ctrl_is_peer_req_like(p->type)) {
@@ -473,9 +474,15 @@ static void midr_ctrl_retx_timer(struct event *t)
 			 * 无主的账（批 0 实测：死心后 5 分钟仍在，零重传零回收）。
 			 *
 			 * 只做三件事，**到此为止**：过 ⑦ 守卫认人 → 拆半边 → 销账。
-			 * 不回调、不给候选标 failed（那是 REP_LIST_REQ 的 failover
-			 * 语义，PEER_REQUEST 没有"换一个试"这回事）、S5 那两道去重
-			 * 一行不改。
+			 * 不回调、S5 那两道去重一行不改。
+			 *
+			 * ⚠ 两种建连请求在"换不换一个试"上不同（D2 之后）：
+			 *   - PEER_REQUEST **没有** failover——它的三个场景全是"指名连
+			 *     这一个"（同群某成员 / CL 点名的锚点 / 运维手配），没有替补
+			 *     池，换谁都不对（结论 23 那句"没有换一个试"说的是它）；
+			 *   - ATTACH_REQUEST **有** failover——挂靠是全代码第一个有替补池
+			 *     的建连场景（名单里几台引导挂哪两台都行），故死心后给候选盖
+			 *     attach_failed 章并改挑下一台。
 			 */
 			if (midr_ctrl_is_peer_req_like(p->type)) {
 				char why[96];
@@ -490,6 +497,14 @@ static void midr_ctrl_retx_timer(struct event *t)
 				midr_ctrl_drop_half_peer(bgp,
 							 p->target_transport,
 							 why);
+				/* 盖章是纯状态改动（只碰候选池），循环内安全；
+				 * 重挑放循环外——attach_pick 会 connect、往
+				 * ctrl_pending 追加条目，边遍历边改必崩。 */
+				if (p->type == MIDR_CTRL_ATTACH_REQUEST) {
+					midr_nds_attach_mark_failed(
+						bgp, p->target_transport);
+					attach_gave_up = true;
+				}
 			}
 			list_delete_node(mi->ctrl_pending, node);
 			XFREE(MTYPE_MIDR_CTRL_PENDING, p);
@@ -508,6 +523,11 @@ static void midr_ctrl_retx_timer(struct event *t)
 	/* 同理放循环外：回调会向下一个候选发请求、往 ctrl_pending 追加条目。 */
 	if (blist_gave_up)
 		midr_nds_bootstrap_list_failed(bgp, blist_failed);
+	/* 挂靠死心的换台（D2）。同样放循环外，且必须排在下面重挂重试定时器**之前**
+	 * ——新发出的 ATTACH_REQUEST 才能被这一轮的定时器武装上重传。
+	 * 判据（是代表 ∧ ATTACH 账不足 K ∧ 还有没盖章的候选）全在 pick 内部。 */
+	if (attach_gave_up)
+		midr_nds_attach_pick(bgp);
 
 	if (!list_isempty(mi->ctrl_pending))
 		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
@@ -821,10 +841,6 @@ static void midr_ctrl_recv_bootstrap_list(struct bgp *bgp, const uint8_t *buf,
 	items = (const struct midr_ctrl_bootstrap_item *)(buf + sizeof(*hdr));
 
 	midr_ctrl_drop_pending(mi, src, MIDR_CTRL_BOOTSTRAP_LIST_REQ);
-
-	/* 翻代际：随后 learn 进来的条目被标成"当代"，挂靠挑台据此只在**这份名单
-	 * 报活着**的引导里选（候选池只增不减，不这么做会一直挑中已死的那台）。 */
-	midr_nds_bootstrap_list_begin(bgp);
 
 	/* 用完即弃语义：名单不落任何常驻表（不进 global_view，子稿 §5 已否决），
 	 * 只喂候选池与种子库——前者供 failover/挂靠挑选，后者供重启自举。 */
@@ -1319,9 +1335,11 @@ static void midr_ctrl_udp_recv(struct event *t)
 		 * pending 的键）。
 		 *
 		 * 处理 = **提前死心**，与 3s×5 超时死心完全同款语义（结论 23）：
-		 * 停重传 + 拆自己预配的半边 + warn 到此为止，**不回调、不给候选标
-		 * failed**（那是 REP_LIST_REQ 的 failover 语义，PEER_REQUEST 没有
-		 * "换一个试"这回事）。区别只是快——秒级，而不是盲等 15s。
+		 * 停重传 + 拆自己预配的半边 + warn 到此为止。区别只是快——秒级，
+		 * 而不是盲等 15s。
+		 * 换不换一台试的口径也与超时死心一致（见 retx_timer 里那段）：
+		 * PEER_REQUEST 不换（指名连这一个，无替补池）；ATTACH_REQUEST 换
+		 * （D2 failover：盖 attach_failed 章 + 立即重挑下一台引导）。
 		 */
 		if (n < (ssize_t)sizeof(msg))
 			return;
@@ -1343,6 +1361,13 @@ static void midr_ctrl_udp_recv(struct event *t)
 		midr_ctrl_drop_pending(mi, msg.requester_transport, req_type);
 		midr_ctrl_drop_half_peer(bgp, msg.requester_transport,
 					 "对端明确回了 PEER_REJECT（提前死心）");
+		/* 挂靠被拒 → 换一台（D2）。此处不在遍历 ctrl_pending，盖章后
+		 * 直接重挑是安全的。 */
+		if (req_type == MIDR_CTRL_ATTACH_REQUEST) {
+			midr_nds_attach_mark_failed(bgp,
+						    msg.requester_transport);
+			midr_nds_attach_pick(bgp);
+		}
 		break;
 	}
 	case MIDR_CTRL_REP_LIST_REQ:
