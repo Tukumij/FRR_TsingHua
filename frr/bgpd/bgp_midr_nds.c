@@ -1263,6 +1263,16 @@ const char *midr_origin_reason_str(enum midr_origin_reason reason)
  * (2026-07-10 全树盘点确认无旁路; 详见 docs/decisions/
  * midr-propagation-plane-and-gossip.md)。
  *
+ * ⚠ **这三个单点说的是「MIDR 层」, 不覆盖 BGP-LS 自己的通告出口**——
+ * bgp_ls_export_bgp_topology() (`distribute bgp-fabric-link-state`, 由 router-id
+ * 设置触发) 同样会调 bgp_ls_originate_bgp_node()/_link()/_prefix()。2026-08-13
+ * 批 5b 正是栽在这个盲区: "引导不发 Node NLRI" 的守卫只加在本函数里, 结果引导
+ * 经 export 那条路照发一次、之后再不刷新, 对端 15s 后 expire 连坐拆光挂靠边。
+ * 所以凡是"本机不该发某类 NLRI"的规矩, 别只在本函数上把关——要么落到
+ * originate 族的入口, 要么关掉 enable_distribution (5b 采用后者, 见
+ * midr_nds_bootstrap_stop_distribute)。全案 docs/群间保底连接/轮2/批次记录/
+ * 5b-引导仍在发NLRI定位档.md。
+ *
  * ⚠ 轮 1（对接第二组）改动了「谁调本函数」：身份变化点（set_capability /
  * originate_group_update / transport 设置清除 / midr shutdown / rejoin）已全部
  * 改走 midr_nds_report_node() —— 事实表 + midr_topology_node_upsert/_withdraw。
