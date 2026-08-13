@@ -107,6 +107,7 @@
 
 1. **⑧=A 第四守卫**：`midr_join_round_start()` 入口单点（一刀堵两个口：种子自举定时器 + `midr bootstrap` 命令发起段；failover 重试全在下游）+ **I-7 入口 CL 短路**（点验"CL 决策到引导上一律忽略"）；自举回调里另放提前 return 只为打专属日志。效果 = 引导上敲 `midr bootstrap` 只入列不 join。
 2. **引导不发 Node NLRI**：originate/keepalive 路径按 BOOTSTRAP 位短路（对齐第二组"群号 0 上传的信息被忽略"，我方本地把住）。
+   〔⚠ **这句照做不够**——`bgp_ls_originate_bgp_node()` 还有第二个调用者（BGP-LS 原生 `distribute`），只短路 MIDR 那条路，引导仍会发一次、之后再不刷新，15s 后 expire 连坐拆光挂靠边。实做改成"恢复 BGP 原生判据 + 引导自动关 `distribute`"，`propagate_self` 里那道守卫已撤。**全案写在 `批5开工计划.md` §四.2 的实做注与 `5b-引导仍在发NLRI定位档.md`**，此处只留指针。〕
 3. **验收 D 组**：D10 引导重启不再 join、敲 `midr bootstrap` 只入列；D11 普通节点表里引导条目消失；D12 群 1 成员 NLRI 经骨干中转出现在 r2 节点表。
 4. **清态提醒**：5b 换二进制后**重启引导清 CREATE 自建群残态**再验收（本会话第二步的重建已清过一轮，但 5b 落地又换一次二进制，重启引导即顺带清态）。
 5. 一笔 `SYNLS -thu` + 批次记录。
