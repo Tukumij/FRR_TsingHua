@@ -220,6 +220,7 @@ if (bgp->midr_nds_info &&
 
 1. **"自身条目丢失"不修**。`midr_nds_local_node_update()` 只在 originate 成功后才调（唯一调用点 `bgp_ls.c:1026`），引导关掉 distribute 后本机从自己的节点表里消失。**定案：丢就丢了**——要看自身数据用新加的 `show midr self`，不必让节点表承担这个职责。
 2. **不适配 12 lab 的一人三角**。g1a 兼任引导+群 1 代表+成员，自身条目一丢就无法把自己算进 rep 目录，于是 newnode 拿到的目录里没有群 1 → RECOMMEND 群 2 → 成员不够 → CREATE 群 4。**定案：不为旧拓扑改终态设计**（同批 2 那条已知失真的处置）。轮 A 判据改按不变量判，不写死"必须 JOIN 群 1"。
+   〔⚠ **08-13 复测厘清：上面这段机理只对 5b 初版成立**。方案丙落地后（`propagate_self` 那道守卫已撤），`midr role group-rep` 执行时 `distribute` 尚未被 `config_end` 关掉，originate 成功并把完整 caps 写进自身条目——目录里**有**群 1，newnode 又能 JOIN 群 1 了（实测）。**最终版真正让它进不去的是随后加的角色硬互斥**（`role group-rep` 直接被拒、g1a 真的不是代表）。结论不变、成因换了一个，全案见 `交接给5c.md` §三-1。〕
 3. **总纲「已知边界」那句要更正**：原写"同时带 BOOTSTRAP 和 GROUP_REP 两个能力位**现在就支持**（引导自兼群代表）"——5b 之后不成立，改为"引导专职化后不再支持自兼群代表"。
 
 **另记档一条（新发现，非本轮引入）**：`midr_tier1_vty.c:988` 那条 `show midr tier1 <IP> observed-as-path (0-4294967295)... [json]` **命令定义非法**（FRR 语法不允许 `...` 后再跟 `[json]`），编 vtysh 时报 `cmd_yyerror: FATAL parse error`，该命令进不了 vtysh 命令表。属 wlk ASN 工具箱的既有缺陷，**本轮不修**（清单外 + 队友模块），知会 wlk。
