@@ -376,10 +376,10 @@ static void midr_ctrl_send_peer_reject(struct bgp *bgp, struct in_addr dst)
  * 死心拆除（结论 23）：PEER_REQUEST 重传耗尽后，把本机当初为它预配的那半边
  * peer 拆掉。对端从没回配过，这条会话永远到不了 Established。
  *
- * 拆之前**必过 ⑦ 归属守卫** `midr_nds_peer_is_overlay`（双条件 = 打了
- * PEER_FLAG_MIDR_OVERLAY 标记 ∧ 除 BGP-LS 外无激活地址族）：万一这个 transport
- * 地址恰好撞上运维用 loopback 手配的静态邻居，不认人就会把原生会话拆了——那是
- * 事故（07-22 真踩过 locator 误命中）。运维优先，认不出就只销账、不动会话本体。
+ * 拆之前**必过 ⑦ 归属守卫** `midr_nds_peer_is_overlay`（判据 = 带
+ * PEER_FLAG_MIDR_OVERLAY 标记）：万一这个 transport 地址恰好撞上运维用 loopback
+ * 手配的静态邻居，不认人就会把原生会话拆了——那是事故（07-22 真踩过 locator
+ * 误命中）。运维优先，认不出就只销账、不动会话本体。
  *
  * 台账照销：账记的是"MIDR 需要这条边"，需求已经宣告失败，账就该没（家规③的
  * 行为语义）。会话本体的去留由 ⑦ 决定，两件事分开。
@@ -1516,37 +1516,26 @@ void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
 /*
  * 会话归属判据（⑦，四处守卫共用）：这条 peer 是不是 MIDR 自己建的 overlay 会话？
  *
- * 双条件——两条都过才算自己人：
- *   1. 出身：带 PEER_FLAG_MIDR_OVERLAY 标记（只有上面的整形 helper 会设，
- *      运维经 peer_remote_as 建的会话没有它）；
- *   2. 长相（签名）：除 BGP-LS 外未激活任何地址族。⑥ 之后 MIDR 会话 = 只载
- *      BGP-LS 是不变量；若运维事后手动给它开了 IPv4 等转发面地址族，签名不过、
- *      保守当外人（宁可拒删也不误碰喂转发面的会话）。
+ * 判据只有一条 = 带 PEER_FLAG_MIDR_OVERLAY 标记（出身）。标记只由上面的整形
+ * helper 盖，而运维经 peer_remote_as 建的原生会话从来没有它——挡住运维会话靠的
+ * 就是这一条。运维用 `midr session` 手配的 MIDR 会话有标记，归台账 MANUAL 豁免
+ * （α）管，也轮不到别的判据。
  *
- * 判错方向刻意保守：把自己人误判成运维的 → 至多拒删（有原生 no neighbor 兜底）；
- * 反过来误删运维会话不可接受（会砸转发面）。
+ * 〔批 5c（08-15）删掉了原来的第二条"长相（签名）：除 BGP-LS 外无激活地址族"。
+ * 签名判据的前提是"MIDR 会复用运维的原生会话"——复用了别人的会话，"这条到底是
+ * 谁的"才含糊，才需要看长相；合并第二组、LS 迁族后一律自建不复用，前提消失，
+ * 那时签名不但没用，还会因地址族变了而认不出自己人。留着它反倒制造真问题：
+ * 运维给一条 MIDR 会话开了 IPv4，这条边就再也拆不掉（no midr session 拒删、
+ * try_disconnect 拒拆），洞只是被挪了个位置。全树其余归属判据（8212 豁免
+ * bgp_route.c、peer 状态钩子）本来就只认标记，删签名是把 2:1 分裂统一掉。
+ * 全案见 docs/群间保底连接/轮2/批次记录/5c-三处定案讨论.md 第二处。〕
  */
 bool midr_nds_peer_is_overlay(struct peer *peer)
 {
-	afi_t afi;
-	safi_t safi;
-
 	if (!peer)
 		return false;
 
-	/* 出身。 */
-	if (!CHECK_FLAG(peer->flags, PEER_FLAG_MIDR_OVERLAY))
-		return false;
-
-	/* 长相：任何非 BGP-LS 的已激活地址族都说明它在喂转发面，判外人。 */
-	FOREACH_AFI_SAFI (afi, safi) {
-		if (afi == AFI_BGP_LS && safi == SAFI_BGP_LS)
-			continue;
-		if (peer->afc[afi][safi])
-			return false;
-	}
-
-	return true;
+	return CHECK_FLAG(peer->flags, PEER_FLAG_MIDR_OVERLAY);
 }
 
 void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
@@ -1691,8 +1680,8 @@ static void midr_try_disconnect(struct bgp *bgp,
 	 * 运维用 `midr session` 手配的边只有运维能拆（`no midr session`）。不加这道
 	 * 守卫时的实测事故：对端发过一次 join 请求（TCP 请求处理里 learn_requester
 	 * 顺手把它学进节点表）→ 请求停了 15s 条目过期 → 走到这里把手配的骨干边
-	 * 一并删掉，而 ⑦ 归属守卫**放行**（手配边同样带 OVERLAY 标记且只载 LS，
-	 * 双条件全中），台账 MANUAL 粘性只护"原因字段"、护不住会话本体。后果 =
+	 * 一并删掉，而 ⑦ 归属守卫**放行**（手配边同样带 OVERLAY 标记，判据全中），
+	 * 台账 MANUAL 粘性只护"原因字段"、护不住会话本体。后果 =
 	 * 骨干网无声地缺一条边，且不自愈（本机进程没重启、conf 不会重灌）。
 	 *
 	 * 位置在**销账之前**：账与会话都不动——账在，`show midr neighbors` 才还能
@@ -1733,7 +1722,7 @@ static void midr_try_disconnect(struct bgp *bgp,
 	 * S4 归属守卫（⑦）：只拆 MIDR 自建的 overlay 会话。键空间隔离（静态邻居按
 	 * 链路地址注册、这里按 locator 查）在 lab 下成立，但运维用 loopback（= 本
 	 * 节点 locator 键）配静态邻居是 iBGP 标准实践、完全合法，此时 peer_lookup
-	 * 会命中它——无守卫则误删运维会话、砸转发面。判据 = 标记 ∧ 只载 BGP-LS。
+	 * 会命中它——无守卫则误删运维会话、砸转发面。判据 = OVERLAY 标记。
 	 * 旧 PEER_FLAG_CONFIG_NODE 守卫不可用：peer_remote_as 对谁都置它、区分不了。
 	 */
 	if (!midr_nds_peer_is_overlay(peer)) {

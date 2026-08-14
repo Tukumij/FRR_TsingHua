@@ -92,6 +92,18 @@
  * ------------------------------------------------------------------------- */
 #define MIDR_ATTACH_K 2
 
+/* -------------------------------------------------------------------------
+ * B1 断连老化调参，保底轮 2 批 5c。
+ * 收的是"节点还在、这条边却断了"那一族残留（对端单侧排除我之后我这边的半边、
+ * 群代表卸任后引导侧的回配半边、引导死后代表侧的半边）——节点表 expire 判的是
+ * "节点还在不在"，这些一条都够不着。
+ * ⚠ 计时起点 = BGP 判死那一刻，不是物理断开：明确死（进程退出 / no neighbor，
+ * TCP 有 FIN·RST）秒级判死，静默死（断电、黑洞）要等 holdtime（默认 180s），
+ * 故最坏清理延迟 ≈ holdtime + 本值。
+ * ------------------------------------------------------------------------- */
+#define MIDR_SESSION_DOWN_AGE 300 /* 断连满这么多秒即拆边销账（5min） */
+#define MIDR_AGE_SCAN_MAX     16  /* 一拍最多拆几条，其余留下一拍 */
+
 /* Forward declarations */
 struct bgp;
 struct peer;
@@ -364,6 +376,13 @@ struct midr_session_ledger_entry {
 	enum midr_session_reason reason;
 	struct in_addr remote_rid; /* 值：认人（show / 对账"这条边对面是谁"） */
 	uint32_t remote_group;	   /* 值：对端群号 */
+	/*
+	 * B1 断连老化（批 5c）：会话掉出 Established 的时刻（monotime），
+	 * 0 = 连着 / 从未连上。字段寄生在本条目上、不是独立定时器——条目被销
+	 * （拆边、实例销毁）字段随之消失，计时自然终止，无需写取消逻辑。
+	 * MANUAL 账永不计时（掉线只 warn，拆边归运维）。
+	 */
+	time_t down_since;
 };
 
 /* §2.7 MIDR instance state, hung off bgp->midr_nds_info */
@@ -815,7 +834,8 @@ extern bool midr_discovery_should_peer(struct bgp *bgp,
  *      （midr_try_disconnect 开头）无条件销账实现，不需要账里存标记
  *      〔08-10 定案：原 `reused` 字段已删。复用会话根本不打 OVERLAY 标
  *      （两道去重直接 return，整形 helper 只在新建路径上调），⑦ 认人靠
- *      peer flag ∧ LS 签名、不靠账；该字段功能性为零，且分家删复用分支后必死〕。
+ *      peer flag、不靠账（08-15 批 5c 起判据只剩这一条，签名那半已删）；
+ *      该字段功能性为零，且分家删复用分支后必死〕。
  * note() 为幂等 upsert；drop() 对不存在的键是空操作。
  */
 extern void midr_nds_ledger_note(struct bgp *bgp, struct in_addr transport,

@@ -312,7 +312,7 @@ DEFUN(no_midr_session,
 
 	/*
 	 * S2 归属守卫：只拆 MIDR 自建的 overlay 会话，绝不误删运维 underlay 会话
-	 * （删了会砸转发面）。判据 = 标记 ∧ 只载 BGP-LS 签名。
+	 * （删了会砸转发面）。判据 = OVERLAY 标记（运维原生会话永远没有它）。
 	 */
 	if (!midr_nds_peer_is_overlay(peer)) {
 		vty_out(vty,
@@ -1105,7 +1105,15 @@ DEFUN(show_midr_neighbors,
 		char state_buf[32];
 		char origin[20];
 
-		/* Only peers carrying the BGP-LS AF are MIDR sessions. */
+		/*
+		 * 这道过滤按**承载**判、不按**归属**判：列的是"哪些会话在跑 MIDR
+		 * 拓扑情报"，所以复用运维原生会话的那种（没有 OVERLAY 标记但确实
+		 * 载着 LS）也该出现在表里。别拿它当归属判据用——认"这条边是不是
+		 * MIDR 建的"一律走 midr_nds_peer_is_overlay()。
+		 * 〔迁族批待办：过滤改用 OVERLAY 标记、"载不载 MIDR-LS"改成表里一
+		 * 列——一条 MIDR 会话没激活 LS 恰恰是异常、最该被看见，写进过滤条件
+		 * 等于把坏会话藏起来（今天就有这毛病）。〕
+		 */
 		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
 			continue;
 

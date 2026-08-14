@@ -588,7 +588,7 @@ static void midr_cl_on_global_view(struct bgp *bgp,
 				 mi->join_phase);
 			break;
 		}
-		if (!mi->rep_dir || list_isempty(mi->rep_dir)) {
+		if (!mi->rep_dir) {
 			MIDR_LOG("MIDR CL: REP_PROBE_DONE 但群代表目录为空");
 			break;
 		}

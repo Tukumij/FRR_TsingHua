@@ -425,6 +425,108 @@ void midr_nds_ledger_drop(struct bgp *bgp, struct in_addr transport)
 	}
 }
 
+/*
+ * B1 断连老化（批 5c）——起表 / 停表 / 超龄扫描三件。
+ *
+ * 补的是节点表 expire 够不着的那一族："节点还在、只是这条边断了"（对端单侧排
+ * 除我之后我这边的残留半边、群代表卸任后引导侧的回配半边），以及"对端压根不在
+ * 节点表里"（引导——5b 后不发 Node NLRI，无从过期）。expire 按"节点"判，这里
+ * 按"边"判，两条路互补。
+ *
+ * MANUAL 豁免（批 4 的 α 同一条规矩、两个生效点）：手配的边不计时、不进扫描，
+ * 只在掉线那一刻 warn 一句——5b 后引导不进节点表，没有任何机制会来拆骨干边，
+ * 不吭这一声就是全网静默，运维只能自己去翻 show midr neighbors 才发现。
+ */
+static void midr_ledger_note_down(struct bgp *bgp, struct in_addr transport)
+{
+	struct midr_session_ledger_entry *e;
+
+	if (!bgp->midr_nds_info || !bgp->midr_nds_info->session_ledger)
+		return;
+	e = midr_ledger_find(bgp->midr_nds_info, transport);
+	if (!e)
+		return; /* 无账的会话不归 MIDR 管 */
+
+	if (e->reason == MIDR_SESSION_MANUAL) {
+		zlog_warn("MIDR 台账：手配会话 %pI4 断开，不做自动老化；要拆请用 no midr session %pI4",
+			  &transport, &transport);
+		return;
+	}
+
+	if (e->down_since)
+		return; /* 已在计时，重复的掉线沿不刷新起点 */
+
+	e->down_since = monotime(NULL);
+	MIDR_LOG("MIDR 台账：%pI4（原因=%s）掉出 Established，起断连计时",
+		 &transport, midr_session_reason_str(e->reason));
+}
+
+static void midr_ledger_note_up(struct bgp *bgp, struct in_addr transport)
+{
+	struct midr_session_ledger_entry *e;
+
+	if (!bgp->midr_nds_info || !bgp->midr_nds_info->session_ledger)
+		return;
+	e = midr_ledger_find(bgp->midr_nds_info, transport);
+	if (!e || !e->down_since)
+		return;
+
+	e->down_since = 0;
+	MIDR_LOG("MIDR 台账：%pI4 恢复 Established，断连计时清零", &transport);
+}
+
+/*
+ * 超龄扫描，挂在 periodic_sync（30s 一拍）。
+ *
+ * ⚠ 不能边遍历边拆：midr_ctrl_detach_transport() 内部要销账，销的正是脚下这张
+ * 链表的当前节点——节点内存已还给系统，遍历指针再读它的 next 就是读已释放内存
+ * （轻则乱跳、重则 bgpd 崩）。故遍历只把地址记进栈上定长小数组，遍历完再逐条
+ * 拆；一拍最多 MIDR_AGE_SCAN_MAX 条，多的下一拍（要撞上限得有 17 条会话在同一
+ * 个 5 分钟窗口里全断且都没恢复）。
+ */
+static void midr_nds_ledger_age_scan(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct listnode *node;
+	struct midr_session_ledger_entry *e;
+	struct {
+		struct in_addr transport;
+		struct in_addr rid;
+		enum midr_session_reason reason;
+	} aged[MIDR_AGE_SCAN_MAX];
+	time_t now = monotime(NULL);
+	int n = 0, i;
+
+	if (!mi || !mi->session_ledger)
+		return;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, e)) {
+		if (!e->down_since)
+			continue;
+		if (now - e->down_since < MIDR_SESSION_DOWN_AGE)
+			continue;
+
+		aged[n].transport = e->transport;
+		aged[n].rid = e->remote_rid;
+		aged[n].reason = e->reason;
+		if (++n == MIDR_AGE_SCAN_MAX)
+			break;
+	}
+
+	for (i = 0; i < n; i++) {
+		zlog_warn("MIDR 台账：%pI4（原因=%s）断连已超 %d 秒，拆除残留半边并销账",
+			  &aged[i].transport,
+			  midr_session_reason_str(aged[i].reason),
+			  MIDR_SESSION_DOWN_AGE);
+		midr_ctrl_detach_transport(bgp, aged[i].transport,
+					   aged[i].rid);
+	}
+
+	if (n == MIDR_AGE_SCAN_MAX)
+		MIDR_LOG("MIDR 台账：本拍超龄条目已达上限 %d，其余留下一拍",
+			 MIDR_AGE_SCAN_MAX);
+}
+
 /* ===========================================================================
  * NDS node table
  * =========================================================================*/
@@ -1395,6 +1497,9 @@ static void midr_periodic_sync_timer(struct event *t)
 		midr_maybe_save_bootstrap_seed(bgp, entry);
 	midr_store_seed_prune(MIDR_STORE_SEED_KEEP);
 
+	/* B1：顺带收拾"断了很久还挂着"的半边（批 5c）。 */
+	midr_nds_ledger_age_scan(bgp);
+
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
 			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
 }
@@ -1719,9 +1824,21 @@ void midr_originate_group_update(struct bgp *bgp, uint32_t new_group_id,
 static void midr_join_settle_group(struct bgp *bgp, uint32_t gid)
 {
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
-	struct list *members = list_new();
+	struct list *members;
 	bool alone;
 
+	/*
+	 * 自身守卫（批 5c）：群号 0 = 未分群。落定 0 等于对外宣称"我是 0 号群的
+	 * 代表"，会污染引导目录、把后来者引进一个不存在的群。
+	 * 三个上游今天都保证 gid ≥ 1（配置群号块 / CL 的 create_gid / 批 5c 新增的
+	 * 耗尽→CREATE），这道守卫是给将来第四条路留的——链条重核只保证今天对。
+	 */
+	if (gid == 0) {
+		zlog_warn("MIDR 加入落定：群号为 0，拒绝落定（未分群，不该走到这里）");
+		return;
+	}
+
+	members = list_new();
 	midr_group_members(bgp, gid, members);
 	alone = list_isempty(members);
 	list_delete(&members);
@@ -2774,6 +2891,24 @@ void midr_join_bootstrap_failed(struct bgp *bgp, struct in_addr failed)
 	} else {
 		zlog_warn("MIDR bootstrap failover：全部 %u 个候选耗尽，放弃本轮加入（意图保留，迟到响应仍可自愈；可补候选后重敲 midr bootstrap）",
 			  listcount(mi->bootstrap_list));
+
+		/*
+		 * 机制Ⅰ（场景 B，批 5c）：候选耗尽 = 挨个问遍也没问出任何群代表。
+		 * 全网还没有群时目录必空、每台引导都按"空目录沉默"不应答，照样会
+		 * 走到这里——这正是冷启动死锁（第一个节点永远入不了网）。
+		 *
+		 * 既然一个代表都没探到，就没有热身可等：直接以空目录触发
+		 * REP_PROBE_DONE，复用 CL 现成的"无可用代表 → CREATE 自建群"分支
+		 * （CL 侧那道 rep_dir 空即返回的守卫由本批一并删掉）。
+		 * join_intent 不在此清——settle 落定时自然清。
+		 *
+		 * 引导自己走不到这里：第四守卫（5b）让带 BOOTSTRAP 位的节点根本开
+		 * 不了 join round，所以"引导耗尽后自建群"不会发生。
+		 */
+		mi->join_in_progress = true;
+		mi->join_phase = MIDR_JOIN_PROBING_REPS;
+		zlog_info("MIDR 加入：候选耗尽且未探到任何群代表，直接以空目录触发 REP_PROBE_DONE，交 CL 判自建群");
+		midr_nds_notify_cl(bgp, MIDR_TRIGGER_REP_PROBE_DONE);
 	}
 }
 
@@ -3437,11 +3572,15 @@ static void midr_nds_attach_note_down(struct bgp *bgp, struct in_addr transport)
 }
 
 /*
- * 钩子 (b) 的触发源：FRR 自带的 peer 状态变化钩子（bgp_fsm.c 的
- * DEFINE_HOOK(peer_status_changed)，bmp/dump/snmp 三处先例）。
- * 只关心"掉出 Established"这一个沿：此刻若该 peer 是我的挂靠边，就记下来交给
- * 下一拍去拆、去补（D4：官方那三个消费者也都只碰自己模块的东西，没有一个动
- * peer 的生死，我们照同款姿势）。
+ * 钩子 (b) 与 B1 断连老化共用的触发源：FRR 自带的 peer 状态变化钩子
+ * （bgp_fsm.c 的 DEFINE_HOOK(peer_status_changed)，bmp/dump/snmp 三处先例）。
+ * 结构 = 先认人（是不是 MIDR 建的会话）后分流（连上了 / 断了），两个消费者：
+ *   · 回到 Established → B1 停表；
+ *   · 掉出 Established → B1 起表 + 钩子 (b) 记名（下一拍去拆、去补挂靠；D4：
+ *     官方那三个消费者也都不在钩子上下文里动 peer 的生死，我们照同款姿势）。
+ *
+ * 认人只看 PEER_FLAG_MIDR_OVERLAY 标记（批 5c 起全树统一，⑦ 判据的签名那半已
+ * 删）：运维原生会话永远没有这个标记，标记这一条就挡住了。
  *
  * hook 是**进程级**的（不是 per-bgp-instance），所以注册一次即可——用 static
  * 守卫挡住多实例重复注册（重复注册会让回调被调多次）。
@@ -3452,24 +3591,31 @@ static int midr_nds_peer_status_hook(struct peer *peer)
 
 	if (!peer || !peer->bgp || !peer->bgp->midr_nds_info || !peer->connection)
 		return 0;
-	/*
-	 * 只认**掉出 Established 的那个沿**：ostatus == Established ∧ 现在不是。
-	 *
-	 * ⚠ 少了 ostatus 这一半会自己跟自己打架（08-13 实测踩到）：新建的挂靠 peer
-	 * 一路 Idle→Connect→Active 每步都触发本钩子，而它此刻已经有 ATTACH 账，于是
-	 * 被当成"挂靠掉线" → 拆账 → 重拉名单 → 重挑 → 再建 peer → 再触发……一秒内
-	 * 循环好几轮，会话永远建不成。"没连上"和"连上后又断了"是两回事。
-	 */
-	if (peer->connection->ostatus != Established ||
-	    peer->connection->status == Established)
-		return 0;
 	if (!CHECK_FLAG(peer->flags, PEER_FLAG_MIDR_OVERLAY))
-		return 0; /* 非 MIDR 建的会话，与挂靠无关 */
+		return 0; /* 非 MIDR 建的会话，与挂靠、台账都无关 */
 
 	su = &peer->connection->su;
 	if (su->sa.sa_family != AF_INET)
 		return 0;
 
+	if (peer->connection->status == Established) {
+		midr_ledger_note_up(peer->bgp, su->sin.sin_addr);
+		return 0;
+	}
+
+	/*
+	 * 往下只认**掉出 Established 的那个沿**：ostatus == Established ∧ 现在不是。
+	 *
+	 * ⚠ 少了 ostatus 这一半会自己跟自己打架（08-13 实测踩到）：新建的挂靠 peer
+	 * 一路 Idle→Connect→Active 每步都触发本钩子，而它此刻已经有 ATTACH 账，于是
+	 * 被当成"挂靠掉线" → 拆账 → 重拉名单 → 重挑 → 再建 peer → 再触发……一秒内
+	 * 循环好几轮，会话永远建不成。"没连上"和"连上后又断了"是两回事。
+	 * B1 的计时同理挂在这个沿上——起点是 BGP 判死那一刻，不是物理断开那一刻。
+	 */
+	if (peer->connection->ostatus != Established)
+		return 0;
+
+	midr_ledger_note_down(peer->bgp, su->sin.sin_addr);
 	midr_nds_attach_note_down(peer->bgp, su->sin.sin_addr);
 	return 0;
 }

@@ -135,11 +135,12 @@ DEFUN 命令函数除外（跟 FRR `xxx_cmd` 惯例）；旧函数不批量改�
    查（`midr_node_established_peer` 只验 Established+rid，注释"已激活 BGP-LS"是假设）——
    运维会话没开 LS 时邻接静默坏。
 
-**统一判据 `midr_nds_peer_is_overlay()`（bgp_midr_ctrl.c，四处共用）**：双条件 =
-**标记（出身）∧ 签名（长相）**。
-- 标记：`PEER_FLAG_MIDR_OVERLAY`（bgpd.h bit 37），只由整形 helper
+**统一判据 `midr_nds_peer_is_overlay()`（bgp_midr_ctrl.c，四处共用）**：〔07-22 定为
+双条件 = 标记 ∧ 签名；**08-15 保底轮 2 批 5c 删掉签名那半，现只剩标记一条**，见本节末
+「⊕ 08-15 单条件化」〕
+- 标记：`PEER_FLAG_MIDR_OVERLAY`（bgpd.h bit 51，见下方 ⚠ 撞位踩坑），只由整形 helper
   `midr_nds_ctrl_setup_overlay_peer` 设置（自动/手动建连唯一必经点）；
-- 签名：除 BGP-LS 外无激活地址族（`FOREACH_AFI_SAFI` 遍历 `afc`）。
+- ~~签名：除 BGP-LS 外无激活地址族（`FOREACH_AFI_SAFI` 遍历 `afc`）~~ **已删（08-15）**。
 - **弃登记表**（评审第 2 轮曾选，后弃）：须时刻同步、易漏销。**弃 `is_adjacent` 当标记**：
   它是节点级"关系"、守卫要会话级"出身"，借用运维会话时二者分叉；且拆连先清它再拆
   会话、轮到守卫时恒 false；它还是 PM/CL 输入。**标记随 peer 生灭、`peer_delete` 自动消、
@@ -176,6 +177,23 @@ DEFUN 命令函数除外（跟 FRR `xxx_cmd` 惯例）；旧函数不批量改�
 | 回归轮 A | — | JOIN 群 1（RECOMMEND≠目录首条、5 好链路），group-id=1、5 会话 |
 | 回归轮 B | — | 群 1 仅 3/5 → CREATE 群 4，group-id=4 |
 
+**⊕ 08-15 单条件化（保底轮 2 批 5c，用户当轮授权破例改 ⑦ 判据）**：判据删掉签名那半，
+只留 `PEER_FLAG_MIDR_OVERLAY` 标记。三条理由：
+1. **签名的前提是"会复用"**——今天 MIDR 见到对端已有载 LS 的会话就复用、不另建，"这条
+   到底是谁的"才含糊，才需要看长相。合并第二组、LS 迁族后一律自建不复用，前提消失；
+   那时签名不但没用，**还会失效**（地址族换了就认不出自己人）。
+2. **两类运维产物各有各的守卫，都轮不到签名**：运维**原生会话**没有标记，标记这一条就
+   挡住了；运维用 `midr session` 手配的 MIDR 会话有标记、台账记 MANUAL，归 α 豁免管。
+3. **留着反而制造真问题**：运维给一条 MIDR 会话开了 IPv4，这条边就再也拆不掉
+   （`no midr session` 拒删、`try_disconnect` 拒拆），洞只是被挪了位置。
+**全树核查**：三处"归属"判据里，`bgp_route.c:8012/:8030`（8212 豁免）与
+`bgp_midr_nds.c` 的 peer 状态钩子**本来就只认标记**，⑦ 是唯一的双条件——2:1 分裂，
+删签名之后三处才统一。第四处 `show midr neighbors` 的 `afc[AFI_BGP_LS]` 过滤问的是
+**承载**（哪些会话在跑 MIDR 拓扑，含复用的运维会话），不是归属，本轮不动、只改注释
+写清；另三处 `afc[AFI_BGP_LS]`（`ctrl.c:1620/:1644`、`nds_vty.c:213`）判的是可用性，保留。
+**复验（J 组，backbone 实测）**：见 `docs/群间保底连接/轮2/批次记录/5c执行清单.md` §三 J 组。
+全案与讨论留痕见 `docs/群间保底连接/轮2/批次记录/5c-三处定案讨论.md` 第二处。
+
 **⚠ 根因踩坑（07-22，E3b 实抓）——peer->flags 与 af_flags 双 flag 块撞位**：
 `PEER_FLAG_MIDR_OVERLAY` 初版误定义在 bgpd.h 的 **af_flags 块** bit 37（`af_flags[][]` 声明后
 那批 SEND_COMMUNITY/BGP_LS_* 是 per-地址族 flag），却在 **`peer->flags`**（会话级字段）上
@@ -189,8 +207,9 @@ LS_REMOTE_LINK_ID 之后）。**教训**：bgpd.h 里 PEER_FLAG_ 有两套独立
 ## 7. 已知语义边界（记录在案，无行动项）
 
 - ⑦ 守卫的放行边缘（07-22 已由标记位消除）：运维手配"只激活 link-state 的静态
-  邻居"签名虽像自己人，但无 `PEER_FLAG_MIDR_OVERLAY` 标记 → 双条件判为运维的、拒删。
-  纯签名方案会误删它，标记位补上了这道；
+  邻居"长相虽像自己人，但无 `PEER_FLAG_MIDR_OVERLAY` 标记 → 判为运维的、拒删。
+  纯签名方案会误删它，标记位补上了这道——**08-15 判据单条件化后，挡住它的正是标记
+  这一条**（签名已删，见 §6 末「⊕ 08-15 单条件化」）；
 - `midr neighbor` / `no midr neighbor` 这对命令都**只操作会话（车），不碰节点表
   逻辑账**（is_adjacent/探测/link）。逻辑账从来由自动机制记；正面命令只能造车
   还有硬原因——节点表里不存在的节点，账没地方挂，先建会话让 BGP-LS 流通、节点
