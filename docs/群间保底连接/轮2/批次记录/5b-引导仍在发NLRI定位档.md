@@ -223,6 +223,10 @@ if (bgp->midr_nds_info &&
    〔⚠ **08-13 复测厘清：上面这段机理只对 5b 初版成立**。方案丙落地后（`propagate_self` 那道守卫已撤），`midr role group-rep` 执行时 `distribute` 尚未被 `config_end` 关掉，originate 成功并把完整 caps 写进自身条目——目录里**有**群 1，newnode 又能 JOIN 群 1 了（实测）。**最终版真正让它进不去的是随后加的角色硬互斥**（`role group-rep` 直接被拒、g1a 真的不是代表）。结论不变、成因换了一个，全案见 `交接给5c.md` §三-1。〕
 3. **总纲「已知边界」那句要更正**：原写"同时带 BOOTSTRAP 和 GROUP_REP 两个能力位**现在就支持**（引导自兼群代表）"——5b 之后不成立，改为"引导专职化后不再支持自兼群代表"。
 
+**⊕ 08-13 补做一件（卸引导角色的不对称，用户选方案 a）**：`no midr role bootstrap` 只清能力位、**不恢复 `enable_distribution`**——进（成为引导）是自动关，出不是自动开，于是节点会留在"**已经不是引导了、却仍不通告自身 NLRI**"的坏状态，别人看不到它、它自己也不声张。
+**不自动恢复是有意的**（"恢复成什么"没有正确答案：原 conf 里可能压根没配过 `distribute`，替运维猜更糟），所以**只提示不代劳**：卸角色时打一条 `vty_out` + 一条 `zlog_warn`，判据两条防误报——**本来是引导 ∧ 导出确实关着**。
+实测：`no midr role bootstrap` → 三行提示 + `zlog_warn` 留痕；`show midr self` 的导出行同时从"引导专职化"切到"⚠ 本机不是引导却未开启"。〔另两个被否的选项：**b 自动恢复** = 得替运维假设一个原始状态；**c 不修** = 留一个会静默隐身的坑，而红线里"卸角色走下线→改 conf→重启"挡不住运维真敲这条命令。〕
+
 **另记档一条（新发现，非本轮引入）**：`midr_tier1_vty.c:988` 那条 `show midr tier1 <IP> observed-as-path (0-4294967295)... [json]` **命令定义非法**（FRR 语法不允许 `...` 后再跟 `[json]`），编 vtysh 时报 `cmd_yyerror: FATAL parse error`，该命令进不了 vtysh 命令表。属 wlk ASN 工具箱的既有缺陷，**本轮不修**（清单外 + 队友模块），知会 wlk。
 
 ---

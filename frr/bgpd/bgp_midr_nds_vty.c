@@ -431,15 +431,37 @@ DEFUN(no_midr_role_bootstrap,
       "Act as a bootstrap node\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	bool was_boot;
 
 	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
+	was_boot = midr_nds_is_bootstrap(bgp);
 
 	midr_nds_set_capability(bgp, bgp->midr_nds_info->local_capabilities &
 					     ~MIDR_CAP_BOOTSTRAP);
 	vty_out(vty, "MIDR role bootstrap cleared\n");
+
+	/*
+	 * 卸引导**不自动恢复** BGP-LS 本地拓扑导出（5b：成为引导时自动关掉，见
+	 * midr_nds_bootstrap_enforce）。不自动恢复是有意的——"恢复成什么"没有正确
+	 * 答案：这台机器原来的 conf 里可能压根没配过 `distribute`，替运维猜一个反而
+	 * 更糟。
+	 * 但由此会留下一个**不对称**：进（成为引导）是自动的，出不是——节点变成
+	 * "已经不是引导了，却仍然不通告自身 NLRI"，别人看不到它、它自己也不声张。
+	 * 所以这里必须说一声（08-13 定案：方案 a = 只提示不代劳）。
+	 * 判据两条，避免对"本来就没开过 distribute 的普通节点"误报：**本来是引导**
+	 * ∧ **导出确实关着**。
+	 */
+	if (was_boot && bgp->ls_info && !bgp->ls_info->enable_distribution) {
+		vty_out(vty,
+			"%% 注意：本机的 BGP-LS 本地拓扑导出仍处于关闭状态（成为引导时自动关的），\n"
+			"%%       现在已不是引导、却仍不通告自身 NLRI，别人看不到本机——\n"
+			"%%       如需恢复请敲 distribute bgp-fabric-link-state\n");
+		zlog_warn("MIDR：已卸下引导角色，但 BGP-LS 本地拓扑导出仍关闭——本机不通告自身 NLRI，如需恢复请配 distribute bgp-fabric-link-state");
+	}
+
 	return CMD_SUCCESS;
 }
 
