@@ -216,6 +216,7 @@ static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 		    p->type == type) {
 			p->target_group = target_group;
 			p->retries_left = MIDR_CTRL_RETX_MAX;
+			p->retries_total = MIDR_CTRL_RETX_MAX;
 			return;
 		}
 
@@ -224,11 +225,42 @@ static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 	p->type = type;
 	p->target_group = target_group;
 	p->retries_left = MIDR_CTRL_RETX_MAX;
+	p->retries_total = MIDR_CTRL_RETX_MAX;
 	listnode_add(mi->ctrl_pending, p);
 
 	if (!mi->t_ctrl_retx)
 		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
 				MIDR_CTRL_RETX_INTERVAL, &mi->t_ctrl_retx);
+}
+
+void midr_ctrl_set_retx_budget(struct bgp *bgp, struct in_addr dst,
+			       uint8_t type, int retries)
+{
+	struct bgp_midr_nds *mi;
+	struct listnode *node;
+	struct midr_ctrl_pending *p;
+
+	if (!bgp || !bgp->midr_nds_info || retries <= 0)
+		return;
+	mi = bgp->midr_nds_info;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->ctrl_pending, node, p))
+		if (p->target_transport.s_addr == dst.s_addr &&
+		    p->type == type) {
+			/*
+			 * 只压不抬：入队时已按默认预算发过第一次，这里改的是"还能再
+			 * 试几次"。往大了改没有正当用途（真要更执着，改的该是默认值）。
+			 */
+			if (p->retries_left > retries) {
+				p->retries_left = retries;
+				p->retries_total = retries;
+			}
+			MIDR_FLOW_LOG("midr_ctrl: %s 到 %pI4 的重传预算压到 %d 次（约 %d 秒死心）",
+				      midr_ctrl_msg_type_str(type), &dst,
+				      p->retries_left,
+				      p->retries_left * MIDR_CTRL_RETX_INTERVAL);
+			return;
+		}
 }
 
 /* New node -> bootstrap: request the representative directory. */
@@ -426,6 +458,10 @@ static void midr_ctrl_retx_timer(struct event *t)
 	struct in_addr blist_failed = { 0 }; /* 本轮死心的 BOOTSTRAP_LIST_REQ 目标 */
 	bool blist_gave_up = false;
 	bool attach_gave_up = false; /* 本轮有挂靠死心 → 循环外重挑（D2） */
+	/* 死者所在批次，决定重挑从哪一批继续（批 6 的 A-3）。一拍里多条挂靠同时
+	 * 死心时以最后一条为准：重挑一次补齐所有缺口，而 SECOND 只在第一批已试尽
+	 * 时才会出现，取谁都不会跳过还没试的第一批候选。 */
+	enum midr_attach_batch attach_batch = MIDR_ATTACH_BATCH_FIRST;
 
 	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p)) {
 		if (midr_ctrl_is_peer_req_like(p->type)) {
@@ -451,9 +487,11 @@ static void midr_ctrl_retx_timer(struct event *t)
 			/* 常开 warn（不进 debug 频道）：反复无响应多半是 underlay
 			 * 路由缺失，静默放弃会让故障极难定位。传输中立措辞（UDP 无
 			 * 响应 / TCP 连接失败皆适用）。 */
+			/* 次数取 retries_total 而非 MIDR_CTRL_RETX_MAX：挂靠第二批
+			 * 候选的预算被压到 2 次，报 5 次就是日志说假话（批 6 实测抓到）。 */
 			zlog_warn("midr_ctrl: %s 尝试 %d 次无响应，放弃（目标 %pI4）——请检查本端到 %pI4 的 underlay 路由（transport 互通前提）",
 				  midr_ctrl_msg_type_str(p->type),
-				  MIDR_CTRL_RETX_MAX, &p->target_transport,
+				  p->retries_total, &p->target_transport,
 				  &p->target_transport);
 			if (p->type == MIDR_CTRL_REP_LIST_REQ) {
 				rep_failed = p->target_transport;
@@ -493,7 +531,7 @@ static void midr_ctrl_retx_timer(struct event *t)
 				snprintf(why, sizeof(why),
 					 "%s 重传 %d 次无回应，对端始终未回配",
 					 midr_ctrl_msg_type_str(p->type),
-					 MIDR_CTRL_RETX_MAX);
+					 p->retries_total);
 				midr_ctrl_drop_half_peer(bgp,
 							 p->target_transport,
 							 why);
@@ -501,7 +539,9 @@ static void midr_ctrl_retx_timer(struct event *t)
 				 * 重挑放循环外——attach_pick 会 connect、往
 				 * ctrl_pending 追加条目，边遍历边改必崩。 */
 				if (p->type == MIDR_CTRL_ATTACH_REQUEST) {
-					midr_nds_attach_mark_failed(
+					/* 记下死者属哪一批：重挑从那一批接着走
+					 * （批 6 的 A-3），别空扫已试尽的第一批。 */
+					attach_batch = midr_nds_attach_mark_failed(
 						bgp, p->target_transport);
 					attach_gave_up = true;
 				}
@@ -527,7 +567,7 @@ static void midr_ctrl_retx_timer(struct event *t)
 	 * ——新发出的 ATTACH_REQUEST 才能被这一轮的定时器武装上重传。
 	 * 判据（是代表 ∧ ATTACH 账不足 K ∧ 还有没盖章的候选）全在 pick 内部。 */
 	if (attach_gave_up)
-		midr_nds_attach_pick(bgp);
+		midr_nds_attach_pick_from(bgp, attach_batch);
 
 	if (!list_isempty(mi->ctrl_pending))
 		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
@@ -841,6 +881,10 @@ static void midr_ctrl_recv_bootstrap_list(struct bgp *bgp, const uint8_t *buf,
 	items = (const struct midr_ctrl_bootstrap_item *)(buf + sizeof(*hdr));
 
 	midr_ctrl_drop_pending(mi, src, MIDR_CTRL_BOOTSTRAP_LIST_REQ);
+
+	/* 开收：先清上一份的批次标记，下面逐条置回（批 6 缺口 A 的"减法"半边——
+	 * 少了它，名单只做加法，已下线的引导永远留在候选池里且照样被优先挑中）。 */
+	midr_nds_bootstrap_list_begin(bgp);
 
 	/* 用完即弃语义：名单不落任何常驻表（不进 global_view，子稿 §5 已否决），
 	 * 只喂候选池与种子库——前者供 failover/挂靠挑选，后者供重启自举。 */
@@ -1364,9 +1408,12 @@ static void midr_ctrl_udp_recv(struct event *t)
 		/* 挂靠被拒 → 换一台（D2）。此处不在遍历 ctrl_pending，盖章后
 		 * 直接重挑是安全的。 */
 		if (req_type == MIDR_CTRL_ATTACH_REQUEST) {
-			midr_nds_attach_mark_failed(bgp,
-						    msg.requester_transport);
-			midr_nds_attach_pick(bgp);
+			enum midr_attach_batch batch;
+
+			/* 重挑从死者所在批次继续（批 6 的 A-3）。 */
+			batch = midr_nds_attach_mark_failed(
+				bgp, msg.requester_transport);
+			midr_nds_attach_pick_from(bgp, batch);
 		}
 		break;
 	}

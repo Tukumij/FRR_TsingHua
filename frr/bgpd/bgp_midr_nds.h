@@ -92,6 +92,14 @@
  * ------------------------------------------------------------------------- */
 #define MIDR_ATTACH_K 2
 
+/*
+ * 第二批候选（不在最新活引导名单里的）的建连重传次数，保底轮 2 批 6。
+ * 第一批照旧吃 MIDR_CTRL_RETX_MAX（3s×5=15s）；第二批是低可信候选——名单没报
+ * 它活着，多半真死了——给 3s×2=6s 快速试错，早点轮到下一台。
+ * ⚠ 不能设成 1：UDP 单程丢一包就误判死心，重传的意义就没了。
+ */
+#define MIDR_ATTACH_RETX_SECOND 2
+
 /* -------------------------------------------------------------------------
  * B1 断连老化调参，保底轮 2 批 5c。
  * 收的是"节点还在、这条边却断了"那一族残留（对端单侧排除我之后我这边的半边、
@@ -266,6 +274,26 @@ struct midr_bootstrap_entry {
 	 * 挑台跳过带此标记的候选，于是"绕环一圈"能真的绕过去。
 	 */
 	bool attach_failed;
+	/*
+	 * 本条目是否出现在**最新一份**活引导名单里（保底轮 2 批 6，缺口 A）。
+	 * 置/清：收到一份 BOOTSTRAP_LIST_RESP 时先全清（midr_nds_bootstrap_list_begin）
+	 * 再逐条置（midr_nds_bootstrap_learn）——这就是名单缺的那半"减法"。
+	 * 用途：挑台分两批，在名单里的先挑。名单是**优先级不是准入资格**——引导侧
+	 * 名单漏配一台只会让它排后面，不会让它永远选不上（判据⑤ 验的就是这条）。
+	 * ⚠ mi->bootstrap_list_seen 为假（一份名单都没收到过）时本字段无意义，
+	 *   那种情况下全部候选按第一批处理，见 midr_nds_attach_pick_from()。
+	 */
+	bool in_last_list;
+};
+
+/*
+ * 挑台从哪一批开始（批 6 缺口 A 的 A-3）。死心重挑要**从死者所在的那一批继续**：
+ * 死的是第一批的 → 从第一批接着挑（第一批试尽才轮到第二批）；死的是第二批的 →
+ * 说明第一批那时已试尽，直接从第二批继续、不空扫第一批。
+ */
+enum midr_attach_batch {
+	MIDR_ATTACH_BATCH_FIRST = 0,  /* 在最新名单里，死心阈值 3s×5 */
+	MIDR_ATTACH_BATCH_SECOND = 1, /* 不在名单里，死心阈值 3s×2 */
 };
 
 /* §2.5 I-3 trigger event types */
@@ -477,6 +505,13 @@ struct bgp_midr_nds {
 	 * ⚠ 候选被删/清空时必须一并作废（否则悬空 listnode）。
 	 */
 	struct listnode *bootstrap_probe_cur;
+	/*
+	 * 本实例**收到过**至少一份活引导名单（批 6 缺口 A）。
+	 * 为假时挑台不分批（全部候选按第一批走，行为与批 6 之前完全一致）——刚开机
+	 * 还没挂上任何引导时无人可问名单，此刻"谁都不在名单里"是常态而非信号，
+	 * 若照分批规则办会把 conf 里配的候选全贬进第二批走 6s 低可信路。
+	 */
+	bool bootstrap_list_seen;
 	bool join_in_progress;	      /* guard：join 进行中，等价于 join_phase != IDLE，
 				       * 保留给 show midr join，由 join_phase 同步维护 */
 	bool join_intent;	      /* 存在一个尚未落定的加入意图：配 bootstrap 置起，
@@ -694,6 +729,14 @@ extern void midr_nds_bootstrap_list_fetch(struct bgp *bgp);
 extern void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
 				     as_t asn, struct in_addr rid);
 
+/*
+ * 一份名单**开始**收之前调（批 6 缺口 A）：把候选池里所有 in_last_list 清掉，
+ * 随后的 learn 逐条置回——名单从此有加有减，"这台还活着吗"才问得出答案。
+ * ⚠ 必须在第一条 learn 之前调（不能放收完的 on_bootstrap_list 里，那时清就把
+ *   刚学到的一起清了）。
+ */
+extern void midr_nds_bootstrap_list_begin(struct bgp *bgp);
+
 /* 一份名单收完后的汇总回调（src = 应答方，count = 条目数）。批 5 在此接
  * "哈希顺次取 K 台挂靠"。 */
 extern void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
@@ -702,17 +745,25 @@ extern void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
 /*
  * 挂靠挑台（批 5）：候选池按 rid 排环 → hash(本机 rid) % N 定起点 → 顺次取，
  * 补到 min(K, 活引导数) 为止。名单到手时调用；本机非群代表则直接返回。
+ * **分两批挑**（批 6 缺口 A）：先挑在最新名单里的，不够再挑名单外的。
+ * 本函数 = 从第一批开始（钩子 a/b、收名单、config_end 补拉都走它）。
  */
 extern void midr_nds_attach_pick(struct bgp *bgp);
+
+/* 同上，但指定从哪一批开始——死心重挑专用（A-3），见 enum midr_attach_batch。 */
+extern void midr_nds_attach_pick_from(struct bgp *bgp,
+				      enum midr_attach_batch from);
 
 /*
  * 一条挂靠建连失败（ATTACH_REQUEST 重传耗尽，或对端回了 PEER_REJECT）：给该候选
  * 盖 attach_failed 章，挑台从此绕开它，直到下一轮拉名单时清章（D2 failover）。
- * **只置状态、不动作**——重挑由调用方在安全点自行调 midr_nds_attach_pick()：
+ * **只置状态、不动作**——重挑由调用方在安全点自行调 midr_nds_attach_pick_from()：
  * pick 会 connect、往 ctrl_pending 追加条目，在遍历那张表的循环里调必崩。
+ * 返回死者所在的批次，调用方原样传给 pick_from（A-3：从死者那批继续）；候选池里
+ * 查不到该地址时返回 FIRST（保守：宁可多扫一遍第一批，也不跳过还没试的候选）。
  */
-extern void midr_nds_attach_mark_failed(struct bgp *bgp,
-					struct in_addr transport);
+extern enum midr_attach_batch
+midr_nds_attach_mark_failed(struct bgp *bgp, struct in_addr transport);
 
 /*
  * 本机是否为 MIDR 引导节点（带 BOOTSTRAP 能力位）。

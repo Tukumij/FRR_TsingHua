@@ -3005,6 +3005,7 @@ void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
 			      as_t asn, struct in_addr rid)
 {
 	struct bgp_midr_nds *mi;
+	struct midr_bootstrap_entry *b;
 	char buf[INET_ADDRSTRLEN];
 	char ridbuf[INET_ADDRSTRLEN];
 
@@ -3030,11 +3031,39 @@ void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
 
 	midr_bootstrap_list_add(mi, transport, asn, rid, MIDR_BOOTSTRAP_SEED);
 
+	/*
+	 * 置"这台在最新名单里"（批 6 缺口 A 的加法半边；减法在 list_begin）。
+	 * add 不返回条目指针，按 transport 查回来即可——候选数是个位数量级。
+	 */
+	b = midr_bootstrap_find(mi, transport, NULL);
+	if (b)
+		b->in_last_list = true;
+
 	/* 种子库新路：名单来的引导逐条落库，墙钟记 last_seen（口径同
 	 * midr_maybe_save_bootstrap_seed，两个同名 last_seen 的坑见那里）。 */
 	snprintfrr(buf, sizeof(buf), "%pI4", &transport);
 	snprintfrr(ridbuf, sizeof(ridbuf), "%pI4", &rid);
 	midr_store_seed_save(buf, (uint32_t)asn, ridbuf, time(NULL));
+}
+
+/*
+ * 一份名单开收之前：清掉上一份留下的批次标记（批 6 缺口 A 的"减法"）。
+ * 清在收之前、置在 learn 里，两半合起来 = 候选池里"谁在最新名单里"随每份名单
+ * 刷新。少了这一半，名单就只做加法：下线的引导永远留在池里且照样被优先挑中，
+ * 计划性下线与直接 kill 毫无差别（E14 实测的病根）。
+ */
+void midr_nds_bootstrap_list_begin(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+	struct listnode *node;
+	struct midr_bootstrap_entry *b;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b))
+		b->in_last_list = false;
 }
 
 void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
@@ -3048,6 +3077,14 @@ void midr_nds_on_bootstrap_list(struct bgp *bgp, struct in_addr src,
 
 	/* 名单到手 = 兜底遍历的使命完成（不论它是从哪一级问到的）。 */
 	mi->bootstrap_probe_cur = NULL;
+
+	/*
+	 * 从此刻起挑台才分两批（批 6 缺口 A）。空名单不算数——引导侧 count==0 时
+	 * 压根不回包（见 build_bootstrap_list），真收到 0 条说明对端异常，此时若
+	 * 认它作数就会把全部候选贬进第二批。
+	 */
+	if (count)
+		mi->bootstrap_list_seen = true;
 
 	/* 条目已在 midr_nds_bootstrap_learn 里逐条吸收（候选池 + 种子库）；
 	 * 顺手 prune 到上限——批 5 后旧路断料，这里就是唯一还会长表的地方。 */
@@ -3082,16 +3119,6 @@ static unsigned int midr_nds_attach_count(struct bgp *bgp)
 	return n;
 }
 
-/* 该 transport 上是否已有一笔 ATTACH 账（会话未必已 Established——在途也算，
- * 免得一轮名单里把同一台重复挑两次）。 */
-static bool midr_nds_attach_noted(struct bgp *bgp, struct in_addr transport)
-{
-	const struct midr_session_ledger_entry *e =
-		midr_nds_ledger_lookup(bgp, transport);
-
-	return e && e->reason == MIDR_SESSION_ATTACH;
-}
-
 /*
  * 挂靠挑台（保底轮 2 批 5，方案定稿结论 9 + 执行计划批注 58）。
  *
@@ -3110,13 +3137,118 @@ static bool midr_nds_attach_noted(struct bgp *bgp, struct in_addr transport)
  * 建连本身交给 midr_ctrl_connect(..., MIDR_SESSION_ATTACH)：台账记 ATTACH、发的
  * 是 ATTACH_REQUEST（前置①），引导侧据此跳过负面守卫直接回配。
  */
+/*
+ * 一趟挑选：在给定子集（已按 rid 升序）上排环取模，最多挑 want 台，返回实挑数。
+ * second = 这是第二批（名单外候选）——只影响两件事：日志措辞、建连后把重传预算
+ * 压到 MIDR_ATTACH_RETX_SECOND（3s×2）。挑选规则两批完全一致。
+ */
+static unsigned int midr_attach_pick_pass(struct bgp *bgp,
+					  struct midr_bootstrap_entry **ring,
+					  unsigned int n, unsigned int want,
+					  bool second)
+{
+	unsigned int i, start, picked = 0;
+
+	if (!n || !want)
+		return 0;
+
+	/*
+	 * 起点 = hash(本机 rid) % N。**必须用真哈希，不能裸取模**（08-13 实测）：
+	 * 直接 `ntohl(rid) % n` 时，同网段等间隔的 router-id 会成片撞到同一起点——
+	 * r1=10.0.0.111 与 r2=10.0.0.121 差 10，n=5 时 10 % 5 == 0，两台代表算出
+	 * 完全相同的起点，挂靠全挤在同一对引导上，"分散"彻底失效。jhash 把低位差
+	 * 扩散到全字长，等间隔 rid 才会被打散。
+	 * 两批各自在自己的子集上取模，分散性各自保持。
+	 */
+	start = jhash_1word(ntohl(bgp->router_id.s_addr), 0x4d494452) % n;
+
+	for (i = 0; i < n && picked < want; i++) {
+		struct midr_bootstrap_entry *cand = ring[(start + i) % n];
+		const struct midr_session_ledger_entry *led;
+		struct midr_node_entry e = {};
+
+		if (cand->transport.s_addr == INADDR_ANY || cand->asn == 0)
+			continue;
+		/*
+		 * 本轮已试过且挂不上的跳过（D2 failover），这才谈得上"绕环一圈"。
+		 * ⚠ 与被否掉的"名单代际"方案的差别：名单**没报**它死的那些引导
+		 * （第二批）第一次仍会被撞一次——只是死心只花 6s。名单报了它活着
+		 * 却连不上，才是真该慢慢试的（第一批 15s）。
+		 */
+		if (cand->attach_failed)
+			continue;
+
+		led = midr_nds_ledger_lookup(bgp, cand->transport);
+		/*
+		 * 已挂过（账在）就跳——包含钩子 (b) 场景里还活着的那条。会话未必已
+		 * Established，**在途的也算**：口径必须与 attach_count（数账不数会话）
+		 * 一致，否则在途的边占着账却不算数，每收一份名单就多挑一台（首跑实测
+		 * 把 K=2 挂成了 3 台）。
+		 */
+		if (led && led->reason == MIDR_SESSION_ATTACH)
+			continue;
+		/*
+		 * 缺口 B（批 6）：账是 MANUAL 就跳过——**不看那条会话通没通**。
+		 * 它是运维点名要的边，不是挂靠边：撞上去的话，第一道去重会让
+		 * midr_ctrl_connect() 直接 return（ATTACH_REQUEST 根本发不出去），
+		 * 既不算成功也不算失败，挂靠数就此少一条且永不自愈（E13 实测）。
+		 * 补发请求治不了本——MANUAL 粘性使那条边永远不计入挂靠数（挂靠数
+		 * 只数 ATTACH 笔数），只会多造一条"通着却不算数"的边。
+		 * info 级：稳态低频，且这是给运维看的线索（要么去对端补
+		 * `midr session` 对称配上，要么在本机 `no midr session` 让它回到
+		 * 普通候选）。
+		 */
+		if (led && led->reason == MIDR_SESSION_MANUAL) {
+			zlog_info("MIDR 挂靠：跳过引导 %pI4（rid %pI4）——该地址上已有运维手配的会话（台账 MANUAL），挂靠不占用运维的边；要让它参与挂靠请在本机 no midr session %pI4",
+				  &cand->transport, &cand->rid,
+				  &cand->transport);
+			continue;
+		}
+
+		/*
+		 * 拼临时条目：引导不在节点表里（不发 Node NLRI），没有现成条目可传。
+		 * 同 midr_ctrl_udp_recv 收 PEER_REQUEST 回配那条路的做法——信息自带、
+		 * 不依赖节点表。node_id 取候选的 rid（池内恒非 0），排除名单查得到、
+		 * 第二道按 rid 去重也正常。group_id 置 0：引导不属任何群。
+		 */
+		midr_prefix_from_in_addr(&e.node_id, cand->rid);
+		e.asn = cand->asn;
+		e.transport_addr = cand->transport;
+		e.has_transport_addr = true;
+
+		MIDR_LOG("MIDR 挂靠：向引导 %pI4（rid %pI4）建挂靠会话（%s，环序第 %u/%u，起点 %u）",
+			 &cand->transport, &cand->rid,
+			 second ? "第二批：不在最新活引导名单里"
+				: "第一批：在最新活引导名单里",
+			 (start + i) % n, n, start);
+		midr_ctrl_connect(bgp, &e, MIDR_SESSION_ATTACH);
+		/*
+		 * 第二批压重传预算（批 6 的 A-2）。放在 connect **之后**：预算改的是
+		 * connect 刚入队的那条 pending；若 connect 因去重没入队（不该发生
+		 * ——MANUAL/ATTACH 两种账上面都拦掉了），setter 查不到就空转，无害。
+		 */
+		if (second)
+			midr_ctrl_set_retx_budget(bgp, cand->transport,
+						  MIDR_CTRL_ATTACH_REQUEST,
+						  MIDR_ATTACH_RETX_SECOND);
+		picked++;
+	}
+
+	return picked;
+}
+
 void midr_nds_attach_pick(struct bgp *bgp)
+{
+	midr_nds_attach_pick_from(bgp, MIDR_ATTACH_BATCH_FIRST);
+}
+
+void midr_nds_attach_pick_from(struct bgp *bgp, enum midr_attach_batch from)
 {
 	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_bootstrap_entry *b;
-	struct midr_bootstrap_entry **ring;
-	unsigned int n = 0, i, start, live, want, picked = 0;
+	struct midr_bootstrap_entry **ring, **first, **second;
+	unsigned int n = 0, i, n1 = 0, n2 = 0, live, want, picked = 0;
 
 	if (!bgp || !bgp->midr_nds_info)
 		return;
@@ -3153,51 +3285,40 @@ void midr_nds_attach_pick(struct bgp *bgp)
 	}
 
 	/*
-	 * 起点 = hash(本机 rid) % N。**必须用真哈希，不能裸取模**（08-13 实测）：
-	 * 直接 `ntohl(rid) % n` 时，同网段等间隔的 router-id 会成片撞到同一起点——
-	 * r1=10.0.0.111 与 r2=10.0.0.121 差 10，n=5 时 10 % 5 == 0，两台代表算出
-	 * 完全相同的起点，挂靠全挤在同一对引导上，"分散"彻底失效。jhash 把低位差
-	 * 扩散到全字长，等间隔 rid 才会被打散。
+	 * 分流成两批（批 6 缺口 A）：在最新名单里的进第一批，其余进第二批。
+	 * 两批各自保持 rid 升序（从排好序的环里顺序分流），故各自取模仍确定可重放。
+	 * **一份名单都没收到过时全部进第一批**——那时"谁都不在名单里"是常态不是
+	 * 信号，照分批办会把 conf 里配的候选全贬去走 6s 低可信路（判据④ 验的正是
+	 * 首次自举这条路：挑满 K 且阈值仍是 15s）。
 	 */
-	start = jhash_1word(ntohl(bgp->router_id.s_addr), 0x4d494452) % n;
-
-	for (i = 0; i < n && picked < want; i++) {
-		struct midr_bootstrap_entry *cand = ring[(start + i) % n];
-		struct midr_node_entry e = {};
-
-		if (cand->transport.s_addr == INADDR_ANY || cand->asn == 0)
-			continue;
-		/*
-		 * 本轮已试过且挂不上的跳过（D2 failover），这才谈得上"绕环一圈"。
-		 * ⚠ 与被否掉的"名单代际"方案的差别：死掉的引导**第一次仍会被挑中**
-		 * ——撞上去、15s 死心、盖章，下一次才绕开它。慢一轮，换来不必给名单
-		 * 记代际（正确性无损；嫌慢再把代际请回来，记档清单第 16 条）。
-		 */
-		if (cand->attach_failed)
-			continue;
-		/* 已挂过（账在）就跳——包含钩子 (b) 场景里还活着的那条。 */
-		if (midr_nds_attach_noted(bgp, cand->transport))
-			continue;
-
-		/*
-		 * 拼临时条目：引导不在节点表里（不发 Node NLRI），没有现成条目可传。
-		 * 同 midr_ctrl_udp_recv 收 PEER_REQUEST 回配那条路的做法——信息自带、
-		 * 不依赖节点表。node_id 取候选的 rid（池内恒非 0），排除名单查得到、
-		 * 第二道按 rid 去重也正常。group_id 置 0：引导不属任何群。
-		 */
-		midr_prefix_from_in_addr(&e.node_id, cand->rid);
-		e.asn = cand->asn;
-		e.transport_addr = cand->transport;
-		e.has_transport_addr = true;
-
-		MIDR_LOG("MIDR 挂靠：向引导 %pI4（rid %pI4）建挂靠会话（环序第 %u/%u，起点 %u）",
-			 &cand->transport, &cand->rid, (start + i) % n, n, start);
-		midr_ctrl_connect(bgp, &e, MIDR_SESSION_ATTACH);
-		picked++;
+	first = XCALLOC(MTYPE_TMP, n * sizeof(*first));
+	second = XCALLOC(MTYPE_TMP, n * sizeof(*second));
+	for (i = 0; i < n; i++) {
+		if (!mi->bootstrap_list_seen || ring[i]->in_last_list)
+			first[n1++] = ring[i];
+		else
+			second[n2++] = ring[i];
 	}
 
+	/*
+	 * A-3：从死者所在的那一批继续。从第一批开始 = 两趟都跑（第一批挑不够才进
+	 * 第二批）；从第二批开始 = 跳过第一趟——能走到那一步，说明第一批当时已经
+	 * 试尽了，再扫一遍只是白撞一圈已盖章的候选。
+	 */
+	if (from == MIDR_ATTACH_BATCH_FIRST)
+		picked = midr_attach_pick_pass(bgp, first, n1, want, false);
+	if (picked < want)
+		picked += midr_attach_pick_pass(bgp, second, n2, want - picked,
+						true);
+
+	XFREE(MTYPE_TMP, first);
+	XFREE(MTYPE_TMP, second);
 	XFREE(MTYPE_TMP, ring);
 
+	/*
+	 * 两批都试尽仍不足 K：**接受挂靠不足并停住**（结论 9 的纯事件驱动），不再
+	 * 自动重试——等下一个事件（挂靠会话 Down、收到新名单、运维命令）叫醒。
+	 */
 	if (picked < want)
 		zlog_warn("MIDR 挂靠：只挂上 %u 台引导（想要 %u 台，K=%d）——活引导不足，降级运行（跨群情报仍通，但没有备台）",
 			  live + picked, MIDR_ATTACH_K, MIDR_ATTACH_K);
@@ -3212,23 +3333,39 @@ void midr_nds_attach_pick(struct bgp *bgp)
  * 手配），没有替补概念；挂靠是全代码第一个**有替补池**的建连场景——名单里五台
  * 引导挂哪两台都行，那一台挂不上就该换一台。
  *
- * 只置状态不动作：重挑（midr_nds_attach_pick）会 connect、往 ctrl_pending 追加
- * 条目，调用方得挑个不在遍历那张表的地方调。
+ * 只置状态不动作：重挑（midr_nds_attach_pick_from）会 connect、往 ctrl_pending
+ * 追加条目，调用方得挑个不在遍历那张表的地方调。
+ *
+ * 返回死者所在的批次（批 6 的 A-3）：调用方原样传给 pick_from，好让重挑从这一批
+ * 接着走。查不到该候选（已被 no midr bootstrap 删掉等）时返回 FIRST——保守选项，
+ * 大不了多扫一遍第一批，总好过跳过还没试过的候选。
  */
-void midr_nds_attach_mark_failed(struct bgp *bgp, struct in_addr transport)
+enum midr_attach_batch midr_nds_attach_mark_failed(struct bgp *bgp,
+						   struct in_addr transport)
 {
 	struct midr_bootstrap_entry *b;
 
 	if (!bgp || !bgp->midr_nds_info)
-		return;
+		return MIDR_ATTACH_BATCH_FIRST;
 
 	b = midr_bootstrap_find(bgp->midr_nds_info, transport, NULL);
-	if (!b || b->attach_failed)
-		return;
+	if (!b)
+		return MIDR_ATTACH_BATCH_FIRST;
 
-	b->attach_failed = true;
-	zlog_info("MIDR 挂靠：引导 %pI4（rid %pI4）挂不上，本轮不再选它——改挑下一台",
-		  &b->transport, &b->rid);
+	/*
+	 * 批次取自条目自身的标记，故"重挑从死者那批继续"不需要任何跨调用状态
+	 * （A-1 那句"无跨调用状态、无失效标记"对这里同样成立）。
+	 * seen 为假时全部算第一批，与 pick_from 的分流口径保持一致。
+	 */
+	if (!b->attach_failed) {
+		b->attach_failed = true;
+		zlog_info("MIDR 挂靠：引导 %pI4（rid %pI4）挂不上，本轮不再选它——改挑下一台",
+			  &b->transport, &b->rid);
+	}
+
+	if (!bgp->midr_nds_info->bootstrap_list_seen || b->in_last_list)
+		return MIDR_ATTACH_BATCH_FIRST;
+	return MIDR_ATTACH_BATCH_SECOND;
 }
 
 /*

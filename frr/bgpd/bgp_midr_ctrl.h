@@ -181,6 +181,12 @@ struct midr_ctrl_pending {
 	uint8_t type;			 /* request type being retransmitted */
 	uint32_t target_group;		 /* group field carried in the request */
 	int retries_left;
+	/*
+	 * 入队时的预算（批 6）。有了它，死心那句 warn 才能说出**实际**试了几次——
+	 * 挂靠第二批候选的预算被 midr_ctrl_set_retx_budget() 压成 2 次，若照旧打
+	 * 硬编码的 MIDR_CTRL_RETX_MAX 就是日志说假话（试了 2 次却报 5 次，实测抓到）。
+	 */
+	int retries_total;
 };
 
 /* Human-readable name of an enum midr_ctrl_msg_type value (for logs/show). */
@@ -266,6 +272,17 @@ extern void midr_ctrl_send_member_request(struct bgp *bgp,
  */
 extern void midr_ctrl_send_bootstrap_list_request(struct bgp *bgp,
 						  struct in_addr dst);
+
+/*
+ * 改一条**在途请求**的剩余重传次数（保底轮 2 批 6）。
+ * 唯一用途 = 挂靠挑台的第二批候选（不在最新活引导名单里）建连后把预算压到
+ * MIDR_ATTACH_RETX_SECOND，让"多半已经死了"的候选 6s 就死心、早点轮到下一台；
+ * 第一批不调用、照吃默认的 MIDR_CTRL_RETX_MAX。
+ * 按 (目标 transport, 消息类型) 定位，查不到就什么都不做——调用方在
+ * midr_ctrl_connect() 之后调，而 connect 可能因去重根本没入队。
+ */
+extern void midr_ctrl_set_retx_budget(struct bgp *bgp, struct in_addr dst,
+				      uint8_t type, int retries);
 
 /*
  * New node -> an arbitrary candidate's transport address: one-way
