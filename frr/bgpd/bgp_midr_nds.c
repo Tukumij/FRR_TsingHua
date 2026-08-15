@@ -59,6 +59,9 @@ static void midr_bootstrap_list_add(struct bgp_midr_nds *mi, struct in_addr addr
 static struct midr_bootstrap_entry *
 midr_bootstrap_find(struct bgp_midr_nds *mi, struct in_addr addr,
 		    struct listnode **node_out);
+/* 同上：确保挂靠达标（定义在挂靠一节，紧挨 attach_count——它得先有定义）。
+ * 能力位 setter 与 config_end 回调都要在此之前调它。 */
+static void midr_nds_attach_ensure(struct bgp *bgp, const char *why);
 
 /* ===========================================================================
  * Hash helpers (node table is keyed by node_id prefix)
@@ -1091,12 +1094,19 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 	 * 手动命令 `[no] midr role group-rep`、I-7 的 REP_ELECT/REP_RESIGN、
 	 * CREATE 自建群后自任代表，三条路全过这一个入口，一次覆盖、不会漏。
 	 *
-	 *   翻真（当上代表）→ 去要一份活引导名单；名单是异步回来的，挑 K 台挂靠
-	 *                     落在 midr_nds_on_bootstrap_list() 里（见 attach_pick）。
-	 *   翻假（卸任）    → 拆掉 ATTACH 账下的边，**只拆 ATTACH**：同群边、骨干边、
-	 *                     CL 锚点边、运维手配边一概不碰（凭台账认边，⑦ 核对第二条）。
+	 *   是代表 → 确保挂靠达标（不足 K 就去要一份活引导名单）；名单是异步回来
+	 *            的，挑 K 台挂靠落在 midr_nds_on_bootstrap_list() 里。
+	 *   翻假（卸任）→ 拆掉 ATTACH 账下的边，**只拆 ATTACH**：同群边、骨干边、
+	 *                 CL 锚点边、运维手配边一概不碰（凭台账认边，⑦ 核对第二条）。
+	 *
+	 * ⚠ 判据是"**是**代表"而不是"**刚变成**代表"（批 6 改，原为 is_rep &&
+	 * !was_rep）。病根：挂靠全灭之后，本来就是代表的节点位是 true→true、不翻转，
+	 * 而另两个触发源（挂靠会话 Down / 收到名单）在全灭态下都不存在——于是脱骨干
+	 * warn 里承诺的"敲一条 midr bootstrap 即可拉回"落空，实测只有重启能救。
+	 * 改成"是代表就确保达标"之后，凡经过本 setter 的角色动作都会补一次。
+	 * 不怕重复触发：ensure 自带"账 < K"判据，挂满了就是空转（见该函数）。
 	 */
-	if (is_rep && !was_rep) {
+	if (is_rep) {
 		/*
 		 * 配置期只置状态、不动作（D1）：frr.conf 里 `midr role group-rep`
 		 * 完全可能排在 `midr bootstrap` **之前**（生成的 r1 conf 正是如此），
@@ -1108,14 +1118,13 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 		 * 能力位照置、Node NLRI 照发，推迟的只有"去拉名单"这个动作。
 		 */
 		if (bgp_config_inprocess()) {
-			zlog_info("MIDR 挂靠：本机成为群代表（群 %u），但配置仍在加载中——挂靠推迟到配置读完",
-				  mi->local_group_id);
+			zlog_info("MIDR 挂靠：本机%s群代表（群 %u），但配置仍在加载中——挂靠推迟到配置读完",
+				  was_rep ? "仍是" : "成为", mi->local_group_id);
 		} else {
-			zlog_info("MIDR 挂靠：本机成为群代表（群 %u），拉取活引导名单",
-				  mi->local_group_id);
-			midr_nds_bootstrap_list_fetch(bgp);
+			midr_nds_attach_ensure(bgp, was_rep ? "仍是群代表"
+							    : "成为群代表");
 		}
-	} else if (!is_rep && was_rep) {
+	} else if (was_rep) {
 		MIDR_FLOW_LOG("MIDR 挂靠：本机卸任群代表，拆除挂靠会话");
 		midr_nds_attach_detach_all(bgp);
 	}
@@ -1432,6 +1441,11 @@ static void midr_expire_check_timer(struct event *t)
 	struct midr_node_entry *entry;
 	time_t now = monotime(NULL);
 
+	/* 保活抑制中（批 6 实验开关）：不扫也不重新武装——本轮要看的正是"没有
+	 * MIDR 自己的失效判定时，视图靠什么清理"。 */
+	if (mi->keepalive_suppressed)
+		return;
+
 	frr_each_safe (midr_node_hash, &mi->global_view->nodes, entry) {
 		if (entry->is_self)
 			continue;
@@ -1462,12 +1476,45 @@ static void midr_keepalive_timer(struct event *t)
 	struct bgp *bgp = EVENT_ARG(t);
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
+	/* 保活抑制中（批 6 实验开关）：不发也不重新武装。 */
+	if (mi->keepalive_suppressed)
+		return;
+
 	/* The shutdown guard lives in midr_propagate_self() now, so a graceful
 	 * `midr shutdown` is not undone by this 5s refresh. */
 	midr_propagate_self(bgp, MIDR_ORIGIN_KEEPALIVE);
 
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
+}
+
+void midr_nds_set_keepalive_suppress(struct bgp *bgp, bool on)
+{
+	struct bgp_midr_nds *mi;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	if (mi->keepalive_suppressed == on)
+		return; /* 幂等 */
+	mi->keepalive_suppressed = on;
+
+	if (on) {
+		/* 立刻停摆，不等下一拍（下一拍那两个回调也各有一道守卫兜底）。 */
+		event_cancel(&mi->t_keepalive);
+		event_cancel(&mi->t_expire_check);
+		zlog_warn("MIDR 保活抑制：keepalive 与 expire-check 定时器已停（批 6 实验开关）——本机不再刷新自身 NLRI，也不再判定他人失效；实验结束请 no midr keepalive-suppress");
+		return;
+	}
+
+	event_add_timer(bm->master, midr_keepalive_timer, bgp,
+			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
+	event_add_timer(bm->master, midr_expire_check_timer, bgp,
+			MIDR_EXPIRE_CHECK_INTERVAL, &mi->t_expire_check);
+	/* 补发一次：抑制期间对端多半已把我们 expire 掉，等满 5s 才回到视野没必要。 */
+	midr_propagate_self(bgp, MIDR_ORIGIN_KEEPALIVE);
+	zlog_warn("MIDR 保活抑制：已解除，两个定时器恢复并补发一次本地 Node NLRI");
 }
 
 /* Deferred join-phase triggers: fire after MIDR_JOIN_PROBE_WAIT_SECS to give
@@ -1826,6 +1873,7 @@ static void midr_join_settle_group(struct bgp *bgp, uint32_t gid)
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct list *members;
 	bool alone;
+	bool was_rep = !!(mi->local_capabilities & MIDR_CAP_GROUP_REP);
 
 	/*
 	 * 自身守卫（批 5c）：群号 0 = 未分群。落定 0 等于对外宣称"我是 0 号群的
@@ -1845,11 +1893,24 @@ static void midr_join_settle_group(struct bgp *bgp, uint32_t gid)
 
 	midr_group_reconverge(bgp, gid);
 
-	if (alone) {
+	/*
+	 * `|| was_rep` 是批 6 加的（原来只有 alone）。原判据只考虑了**新节点**
+	 * JOIN——"群里已经有人了，你别抢代表位"，于是**本来就是代表**的老节点重走
+	 * 一遍 join 时（挂靠全灭后人工敲 midr bootstrap 就是这条路），因为群里有
+	 * 成员而走 else 分支，setter 一次都不被调用，挂靠补拉也就无从触发。
+	 * 放行它没有副作用：caps 值原样传进 setter，事实没变，
+	 * midr_nds_report_node() 的幂等守卫（!changed && node_reported）挡住重报，
+	 * 不会多发一条 Node NLRI；要的只是让 setter 里那道"是代表就确保达标"过一遍。
+	 */
+	if (alone || was_rep) {
 		midr_nds_set_capability(bgp, mi->local_capabilities |
 					      MIDR_CAP_GROUP_REP);
-		MIDR_FLOW_LOG("MIDR 加入落定：群 %u 目前只有本节点，自任首任代表（置 GROUP_REP）",
-			      gid);
+		if (was_rep)
+			MIDR_FLOW_LOG("MIDR 加入落定：群 %u 本机原本就是代表，身份不变（顺带确认挂靠达标）",
+				      gid);
+		else
+			MIDR_FLOW_LOG("MIDR 加入落定：群 %u 目前只有本节点，自任首任代表（置 GROUP_REP）",
+				      gid);
 	} else {
 		MIDR_FLOW_LOG("MIDR 加入落定：群 %u 已有其它成员，不自任代表（避免一群两代表）",
 			      gid);
@@ -3120,6 +3181,41 @@ static unsigned int midr_nds_attach_count(struct bgp *bgp)
 }
 
 /*
+ * 确保挂靠达标（批 6）：**是**群代表 ∧ ATTACH 账不足 K → 去拉一份活引导名单
+ * （挑台在名单回来时做）。判据与 config_end 那条补拉一字不差，只是触发点不同。
+ *
+ * 为什么要有它：挂靠钩子原先只认"GROUP_REP 位**翻真**"，于是"本来就是代表"
+ * 的节点怎么折腾都不会补挂靠——挂靠全灭之后另两个触发源（挂靠会话 Down /
+ * 收到名单）也都不存在，节点就此永远脱离骨干网，实测连 `midr bootstrap` 都拉
+ * 不回来（只有重启能救）。改成"是代表就确保达标"后，凡经过 setter 的角色动作、
+ * join 落定、config_end 三处都会补一次。
+ *
+ * **幂等靠"账 < K"这道判据**：挂满了直接返回，所以可以放心从多处调用；反过来
+ * 也正因为有它，才敢把 setter 的判据从"翻转"放宽到"为真"（否则每次角色操作都
+ * 会白拉一次名单）。
+ */
+static void midr_nds_attach_ensure(struct bgp *bgp, const char *why)
+{
+	struct bgp_midr_nds *mi;
+	unsigned int live;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP))
+		return;
+
+	live = midr_nds_attach_count(bgp);
+	if (live >= MIDR_ATTACH_K)
+		return;
+
+	zlog_info("MIDR 挂靠：%s（群 %u）——已挂 %u/%d 台，拉取活引导名单",
+		  why, mi->local_group_id, live, MIDR_ATTACH_K);
+	midr_nds_bootstrap_list_fetch(bgp);
+}
+
+/*
  * 挂靠挑台（保底轮 2 批 5，方案定稿结论 9 + 执行计划批注 58）。
  *
  * 挑法 = **哈希定起点 + 顺次取 K**：
@@ -3640,20 +3736,9 @@ void midr_join_on_rep_list(struct bgp *bgp)
  */
 static int midr_nds_attach_after_cfg(struct bgp *bgp)
 {
-	struct bgp_midr_nds *mi;
-
-	if (!bgp || !bgp->midr_nds_info)
-		return 0;
-	mi = bgp->midr_nds_info;
-
-	if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP))
-		return 0;
-	if (midr_nds_attach_count(bgp) >= MIDR_ATTACH_K)
-		return 0;
-
-	zlog_info("MIDR 挂靠：配置读完（bgp_config_end）——本机是群代表但挂靠不足 %d 台，补拉活引导名单",
-		  MIDR_ATTACH_K);
-	midr_nds_bootstrap_list_fetch(bgp);
+	/* 判据与触发原因都收在 ensure 里（批 6 起三处共用：本回调、能力位 setter、
+	 * join 落定），这里只负责在对的时机叫它一次；空指针也由它挡。 */
+	midr_nds_attach_ensure(bgp, "配置读完（bgp_config_end）");
 	return 0;
 }
 

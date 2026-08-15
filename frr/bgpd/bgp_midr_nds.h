@@ -467,6 +467,16 @@ struct bgp_midr_nds {
 	struct in_addr local_transport_addr; /* our reachable locator */
 	bool transport_addr_set;	     /* operator configured one */
 	bool shutdown;			     /* graceful shutdown: stop advertising self */
+	/*
+	 * 保活抑制（保底轮 2 批 6 的 ④ 保活验证专用，隐藏命令
+	 * `[no] midr keepalive-suppress`，不进 conf 样板、不写用户文档）。
+	 * 为真时 keepalive（5s 重发本地 Node NLRI）与 expire-check（15s 判失效）
+	 * 两个定时器都停摆——用来实测"撤掉 MIDR 自建心跳后，BGP 自带的
+	 * keepalive/holdtime 能否独力判死、节点表能否被清理"。
+	 * ⚠ **只加开关、不真删定时器**：真删排在对接轮 4/5（那批把这两个定时器
+	 *   整个删掉，开关跟着消失——别留命令残壳）。实验做完把开关 `no` 回去。
+	 */
+	bool keepalive_suppressed;
 
 	/* === TLV sequence numbers === */
 	uint32_t perf_seqno; /* TLV 1186 seqno */
@@ -736,6 +746,13 @@ extern void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
  *   刚学到的一起清了）。
  */
 extern void midr_nds_bootstrap_list_begin(struct bgp *bgp);
+
+/*
+ * 开/关保活抑制（批 6 ④ 保活验证）：on = 停 keepalive 与 expire-check 两个
+ * 定时器；off = 立即重新武装，并补发一次本地 Node NLRI（免得等满一个周期，
+ * 抑制期间对端已把我们 expire 掉的话要尽快回到视野）。
+ */
+extern void midr_nds_set_keepalive_suppress(struct bgp *bgp, bool on);
 
 /* 一份名单收完后的汇总回调（src = 应答方，count = 条目数）。批 5 在此接
  * "哈希顺次取 K 台挂靠"。 */

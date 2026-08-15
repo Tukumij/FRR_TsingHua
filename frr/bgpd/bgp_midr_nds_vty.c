@@ -787,6 +787,53 @@ DEFUN(no_midr_shutdown,
 }
 
 /* ------------------------------------------------------------------ */
+/* [no] midr keepalive-suppress  —— 隐藏命令，保底轮 2 批 6 的 ④ 保活验证 */
+/* ------------------------------------------------------------------ */
+/*
+ * 停掉 MIDR 自建的两个定时器（keepalive 5s 重发自身 NLRI / expire-check 15s
+ * 判他人失效），好实测"只靠 BGP 自带 keepalive+holdtime，会话判死与视图清理
+ * 还成不成立"——那正是对接轮 4/5 要删掉这两个定时器的前提。
+ * 隐藏 = 不进 conf 样板、不写用户文档：这是实验会话手敲的开关，**跑完要 no 回去**
+ * （Q4 定案；备选"编译宏"被否——每拨一次要重编重灌全部容器）。
+ */
+DEFUN_HIDDEN(midr_keepalive_suppress,
+	     midr_keepalive_suppress_cmd,
+	     "midr keepalive-suppress",
+	     "MIDR configuration\n"
+	     "Suppress MIDR's own keepalive/expire timers (experiment only)\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_nds_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_nds_set_keepalive_suppress(bgp, true);
+	vty_out(vty, "MIDR: keepalive/expire 定时器已抑制（实验开关，记得 no 回去）\n");
+	return CMD_SUCCESS;
+}
+
+DEFUN_HIDDEN(no_midr_keepalive_suppress,
+	     no_midr_keepalive_suppress_cmd,
+	     "no midr keepalive-suppress",
+	     NO_STR
+	     "MIDR configuration\n"
+	     "Resume MIDR's own keepalive/expire timers\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!bgp->midr_nds_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+
+	midr_nds_set_keepalive_suppress(bgp, false);
+	vty_out(vty, "MIDR: keepalive/expire 定时器已恢复\n");
+	return CMD_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* show midr nodes                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -1635,6 +1682,9 @@ void bgp_midr_nds_vty_init(void)
 	install_element(BGP_NODE, &no_midr_transport_address_cmd);
 	install_element(BGP_NODE, &midr_shutdown_cmd);
 	install_element(BGP_NODE, &no_midr_shutdown_cmd);
+	/* 隐藏，批 6 ④ 保活验证专用；随对接轮 4/5 删定时器时一并删。 */
+	install_element(BGP_NODE, &midr_keepalive_suppress_cmd);
+	install_element(BGP_NODE, &no_midr_keepalive_suppress_cmd);
 	install_element(BGP_NODE, &midr_help_cmd);
 	/* `midr help` 也在 vtysh 顶层可用(enable/view),无需进配置态。
 	 * 只装 VIEW_NODE 即可——lib/command.c 的 install_element 对 VIEW_NODE
