@@ -67,7 +67,15 @@ sudo docker exec clab-midr-join-g1a vtysh -c "show midr nodes"   # 11 行（含 
 sudo docker exec clab-midr-join-g1a vtysh -c "show midr reps"
 ```
 
-## 3. 轮 A（主判据：JOIN 链路）
+## 3. 轮 A（判据 2026-08-15 起已改口径）
+
+> **⚠ 批 5b 的角色硬互斥落地后，`g1a` 收敛成纯引导**（`role group-rep` 与 `group-id 1` 被忽略并清除），
+> **群 1 从此没有代表**，`newnode` 无法 JOIN 群 1。记档第 22 条已拍板**遗弃本台子的 join 类实验**，
+> 本轮判据据此改三项（实测见 `群间保底连接/轮2/批次记录/批6-回归结果.md`）：
+> ① **ANCHOR 段（核心）**：判据加固为**查会话 `State==Established`**，不看日志里的"尝试建连 N"；
+> ② 同群互联 + 四条不变量照旧；
+> ③ **JOIN/CREATE 不写死**——群 1 无代表时 newnode 会改选次优群，并因该群 rtt 超 20ms 阈值而 CREATE
+>    新群，**属预期不是失败**。下表里"JOIN 群 1（5 条好链路）"那一行按此作废。
 
 触发前先开 debug（不开则 FLOW 过程日志全无、只能靠 show 终态判定；运行时命令，restart 会丢）：
 
@@ -96,7 +104,11 @@ sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
 全程 ≈125s，判据放宽到 **3 分钟**。日志看 `containerlab/logs-midr/newnode/frr.log`
 （bind 挂载，宿主直接 tail，别进容器）。
 
-## 4. 轮 B（CREATE 分支）
+## 4. 轮 B（CREATE 分支）——**⚠ 2026-08-15 起不跑**
+
+> 轮 B 验的是"5 台 JOIN / 3 台 CREATE 的分界线"，**依赖已遗弃的 join 实验**（见 §3 抬头）。
+> 要恢复它，得给拓扑**加一台低延迟的群 1 成员**（补上 g1a 退出后空出的那一席）——同 cl-test 的处境，
+> 记档第 27 条。下面内容留档备查。
 
 ```bash
 # 群 1 减员到 3 台 —— 容器内停 FRR（"软件死机"）。
