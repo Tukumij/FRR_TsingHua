@@ -2,6 +2,7 @@
 # check_result.sh — Parse bgpd logs and print a summary of the CL test outcome.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"   # 同 run_test.sh，锚点判据要用仓库 vtysh
 LOGDIR="$SCRIPT_DIR/logs"
 
 echo "=== MIDR CL Test Result Summary ==="
@@ -52,16 +53,38 @@ else
     echo "  PENDING: no CL decision yet (increase --timeout or check logs)"
 fi
 
+# 锚点建连的判据：查**真的 Established**，不查"发起了几条"。
+# 原判据抓的是日志里的「尝试建连 N」（= attempted）却打印 "established"，
+# 于是跨群闸门把 PEER_REQUEST 全拒掉、一条都没建成时照样报 PASS
+# （保底轮 2 核对档问题③点名要修，批 6 落地）。
 anchor_line=$(grep "MIDR I-7：ANCHOR " "$newnode_log" 2>/dev/null | tail -1 || true)
-if [[ -n "$anchor_line" ]]; then
-    connected=$(echo "$anchor_line" | grep -oP "尝试建连 \K[0-9]+" || echo "?")
-    if [[ "$connected" == "4" ]]; then
-        echo "  PASS: anchor connections established to all 4 candidates (2 in group 3, 2 in group 2)  ✓"
-    else
-        echo "  INFO: anchor decision processed but only connected $connected/4 candidates — check logs"
-    fi
-else
+if [[ -z "$anchor_line" ]]; then
     echo "  PENDING: no ANCHOR decision yet (increase --timeout or check logs)"
+else
+    attempted=$(echo "$anchor_line" | grep -oP "尝试建连 \K[0-9]+" || echo "?")
+    # 用仓库自己的 vtysh（裸 vtysh 会命中系统 apt 装的官方 FRR，没有 show midr）
+    VTYSH="$REPO_ROOT/vtysh/.libs/vtysh"
+    VTY_DIR="/tmp/midr-cl-vty/newnode"
+    established="?"
+    if [[ -x "$VTYSH" && -d "$VTY_DIR" ]]; then
+        # show midr neighbors 列序：Neighbor ASN State Group-ID Origin Capabilities
+        established=$("$VTYSH" --vty_socket "$VTY_DIR" \
+            -c "show midr neighbors" 2>/dev/null \
+            | awk '$3=="Established" && $5=="CL_ANCHOR"' | wc -l)
+    fi
+
+    if [[ "$established" == "?" ]]; then
+        # bgpd 已退出或 vtysh 不可用：只能报"发起了多少"，且**不许说 established**
+        echo "  INFO: ANCHOR decision seen (attempted $attempted); could not verify"
+        echo "        established sessions — bgpd/vtysh not reachable at $VTY_DIR"
+    elif [[ "$established" -gt 0 && "$established" == "$attempted" ]]; then
+        echo "  PASS: $established/$attempted anchor sessions Established (verified via vtysh)  ✓"
+    elif [[ "$established" -gt 0 ]]; then
+        echo "  INFO: only $established/$attempted anchor sessions Established — check logs"
+    else
+        echo "  FAIL: ANCHOR attempted $attempted but 0 sessions Established"
+        echo "        (跨群闸门没放行？看对端日志有无 ignoring/拒绝 PEER_REQUEST)"
+    fi
 fi
 
 echo ""
