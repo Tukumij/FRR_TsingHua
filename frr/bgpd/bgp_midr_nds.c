@@ -517,7 +517,7 @@ static void midr_nds_ledger_age_scan(struct bgp *bgp)
 	}
 
 	for (i = 0; i < n; i++) {
-		zlog_warn("MIDR 台账：%pI4（原因=%s）断连已超 %d 秒，拆除残留半边并销账",
+		zlog_info("MIDR 台账：%pI4（原因=%s）断连已超 %d 秒，拆除残留半边并销账",
 			  &aged[i].transport,
 			  midr_session_reason_str(aged[i].reason),
 			  MIDR_SESSION_DOWN_AGE);
@@ -774,17 +774,17 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 					midr_nds_detach_node(
 						bgp, entry,
 						MIDR_STOP_CLUSTER_CHANGE, true);
-					MIDR_FLOW_LOG("MIDR 对端改组：%pFX 群 %u -> %u（离本群），拆会话",
-						      &entry->node_id, prev_gid,
-						      entry->group_id);
+					zlog_info("MIDR 对端改组：%pFX 群 %u -> %u（离本群），拆会话",
+						  &entry->node_id, prev_gid,
+						  entry->group_id);
 				} else if (now_mine && !entry->is_adjacent) {
 					/* 现进本群、尚未邻接：走发现全链建连
 					 * （其内部建邻居后自会 notify CL）。 */
 					midr_nds_on_node_discovered(bgp, entry);
 					handled_by_discovery = true;
-					MIDR_FLOW_LOG("MIDR 对端改组：%pFX 群 %u -> %u（进本群），建连",
-						      &entry->node_id, prev_gid,
-						      entry->group_id);
+					zlog_info("MIDR 对端改组：%pFX 群 %u -> %u（进本群），建连",
+						  &entry->node_id, prev_gid,
+						  entry->group_id);
 				}
 			}
 
@@ -1125,7 +1125,7 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 							    : "成为群代表");
 		}
 	} else if (was_rep) {
-		MIDR_FLOW_LOG("MIDR 挂靠：本机卸任群代表，拆除挂靠会话");
+		zlog_info("MIDR 挂靠：本机卸任群代表，拆除挂靠会话");
 		midr_nds_attach_detach_all(bgp);
 	}
 
@@ -1285,8 +1285,8 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 		reps_stopped++;
 	}
 
-	MIDR_FLOW_LOG("MIDR 换组重收敛：群 %u -> %u（建连 %u 个新群成员，拆除 %u 个旧群邻接，停探 %u 个非本群代表）",
-		      old_gid, new_gid, connected, detached, reps_stopped);
+	zlog_info("MIDR 换组重收敛：群 %u -> %u（建连 %u 个新群成员，拆除 %u 个旧群邻接，停探 %u 个非本群代表）",
+		  old_gid, new_gid, connected, detached, reps_stopped);
 	return connected;
 }
 
@@ -1909,8 +1909,8 @@ static void midr_join_settle_group(struct bgp *bgp, uint32_t gid)
 			MIDR_FLOW_LOG("MIDR 加入落定：群 %u 本机原本就是代表，身份不变（顺带确认挂靠达标）",
 				      gid);
 		else
-			MIDR_FLOW_LOG("MIDR 加入落定：群 %u 目前只有本节点，自任首任代表（置 GROUP_REP）",
-				      gid);
+			zlog_info("MIDR 加入落定：群 %u 目前只有本节点，自任首任代表（置 GROUP_REP）",
+				  gid);
 	} else {
 		MIDR_FLOW_LOG("MIDR 加入落定：群 %u 已有其它成员，不自任代表（避免一群两代表）",
 			      gid);
@@ -1989,7 +1989,7 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 				 * 的群生命周期语义）：以配置群号落定、结束 join，
 				 * 不把流程卡死在探代表阶段。
 				 */
-				zlog_warn("MIDR I-7：不采纳 RECOMMEND 群 %u（本地配置群 %u）；目录中无群 %u 的代表，跳过探成员直接按配置群号落定",
+				zlog_info("MIDR I-7：不采纳 RECOMMEND 群 %u（本地配置群 %u）；目录中无群 %u 的代表，跳过探成员直接按配置群号落定",
 					  decision->new_group_id,
 					  mi->config_group_id,
 					  mi->config_group_id);
@@ -2098,8 +2098,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		mi->join_in_progress = false;
 		mi->join_intent = false;
 		mi->join_group_id = 0; /* 候选群字段回零：流程已结束，真身看 local_group_id */
-		MIDR_FLOW_LOG("MIDR I-7：JOIN 群 %u 完成（经重收敛编排建连 %u 个成员），加入流程结束（回稳态）",
-			      decision->new_group_id, mi->join_members);
+		zlog_info("MIDR I-7：JOIN 群 %u 完成（经重收敛编排建连 %u 个成员），加入流程结束（回稳态）",
+			  decision->new_group_id, mi->join_members);
 		break;
 	case MIDR_DECISION_LEAVE:
 		/*
@@ -2138,8 +2138,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		 * 维补 `midr bootstrap` 候选或以后有别的触发路径再说。
 		 */
 		if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list)) {
-			MIDR_LOG("MIDR I-7：LEAVE 群 %u 但无引导候选可回退，放弃退群（留在原群好过无群）",
-				 mi->local_group_id);
+			zlog_info("MIDR I-7：LEAVE 群 %u 但无引导候选可回退，放弃退群（留在原群好过无群）",
+				  mi->local_group_id);
 			break;
 		}
 		{
@@ -2155,8 +2155,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 			 * （手动 bootstrap、种子自举、退网重入三处共用），改调它，
 			 * 免得同一段逻辑两份。
 			 */
-			MIDR_FLOW_LOG("MIDR I-7：LEAVE 群 %u，自动重新加入（%u 个引导候选）",
-				      left_gid, listcount(mi->bootstrap_list));
+			zlog_info("MIDR I-7：LEAVE 群 %u，自动重新加入（%u 个引导候选）",
+				  left_gid, listcount(mi->bootstrap_list));
 			midr_join_round_start(bgp);
 		}
 		break;
@@ -2215,8 +2215,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		 * 经引导节点目录发现本群）。
 		 */
 		midr_join_settle_group(bgp, create_gid);
-		MIDR_FLOW_LOG("MIDR I-7：CREATE 落定群 %u，加入流程结束（回稳态）",
-			      create_gid);
+		zlog_info("MIDR I-7：CREATE 落定群 %u，加入流程结束（回稳态）",
+			  create_gid);
 		break;
 	}
 	case MIDR_DECISION_REP_ELECT:
@@ -2242,8 +2242,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		}
 		midr_nds_set_capability(bgp, mi->local_capabilities |
 					      MIDR_CAP_GROUP_REP);
-		MIDR_FLOW_LOG("MIDR I-7：REP_ELECT 群 %u，本节点当选代表",
-			      mi->local_group_id);
+		zlog_info("MIDR I-7：REP_ELECT 群 %u，本节点当选代表",
+			  mi->local_group_id);
 		break;
 	case MIDR_DECISION_REP_RESIGN:
 		/*
@@ -2266,8 +2266,8 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		if (mi->local_transport_addr.s_addr != INADDR_ANY)
 			midr_rep_dir_del(bgp, mi->local_group_id,
 					 mi->local_transport_addr);
-		MIDR_FLOW_LOG("MIDR I-7：REP_RESIGN 群 %u，本节点卸任代表",
-			      mi->local_group_id);
+		zlog_info("MIDR I-7：REP_RESIGN 群 %u，本节点卸任代表",
+			  mi->local_group_id);
 		break;
 	case MIDR_DECISION_ANCHOR: {
 		/*
@@ -2302,11 +2302,11 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 						  MIDR_SESSION_CL_ANCHOR);
 				connected++;
 			}
-		MIDR_FLOW_LOG("MIDR I-7：ANCHOR 处理 %u 个锚点候选，尝试建连 %u 个",
-			      decision->evidence ? (uint32_t)listcount(
-						      decision->evidence)
-						  : 0,
-			      connected);
+		zlog_info("MIDR I-7：ANCHOR 处理 %u 个锚点候选，尝试建连 %u 个",
+			  decision->evidence
+				  ? (uint32_t)listcount(decision->evidence)
+				  : 0,
+			  connected);
 
 		/*
 		 * 锚点数据已经消费完，收口 reconverge 第 4 步为它俩延后的停探
@@ -2524,7 +2524,7 @@ void midr_rep_candidates(struct bgp *bgp, struct list *out)
 			continue;
 		if (entry->group_id == 0 || entry->asn == 0 ||
 		    !entry->has_transport_addr) {
-			MIDR_LOG("midr: rep 候选 %pI4 跳过 (group=%u asn=%u has_transport=%d)",
+			MIDR_LOG("MIDR: rep 候选 %pI4 跳过 (group=%u asn=%u has_transport=%d)",
 				 &entry->node_id.u.prefix4, entry->group_id,
 				 entry->asn, entry->has_transport_addr);
 			continue;
@@ -2856,8 +2856,8 @@ static void midr_bootstrap_self_boot_cb(struct event *t)
 		return;
 	}
 
-	MIDR_FLOW_LOG("MIDR bootstrap：种子自举——重启后无人工命令，用 %u 个种子候选发起加入",
-		      listcount(mi->bootstrap_list));
+	zlog_info("MIDR bootstrap：种子自举——重启后无人工命令，用 %u 个种子候选发起加入",
+		  listcount(mi->bootstrap_list));
 	midr_join_round_start(bgp);
 }
 
@@ -2944,7 +2944,7 @@ void midr_join_bootstrap_failed(struct bgp *bgp, struct in_addr failed)
 		struct midr_bootstrap_entry *next =
 			listgetdata(mi->bootstrap_cur);
 
-		zlog_warn("MIDR bootstrap failover：%pI4 无响应，改试 %pI4（第 %u/%u 个候选）",
+		zlog_info("MIDR bootstrap failover：%pI4 无响应，改试 %pI4（第 %u/%u 个候选）",
 			  &failed, &next->transport,
 			  midr_bootstrap_index(mi, mi->bootstrap_cur),
 			  listcount(mi->bootstrap_list));
@@ -3312,11 +3312,11 @@ static unsigned int midr_attach_pick_pass(struct bgp *bgp,
 		e.transport_addr = cand->transport;
 		e.has_transport_addr = true;
 
-		MIDR_LOG("MIDR 挂靠：向引导 %pI4（rid %pI4）建挂靠会话（%s，环序第 %u/%u，起点 %u）",
-			 &cand->transport, &cand->rid,
-			 second ? "第二批：不在最新活引导名单里"
-				: "第一批：在最新活引导名单里",
-			 (start + i) % n, n, start);
+		zlog_info("MIDR 挂靠：向引导 %pI4（rid %pI4）建挂靠会话（%s，环序第 %u/%u，起点 %u）",
+			  &cand->transport, &cand->rid,
+			  second ? "第二批：不在最新活引导名单里"
+				 : "第一批：在最新活引导名单里",
+			  (start + i) % n, n, start);
 		midr_ctrl_connect(bgp, &e, MIDR_SESSION_ATTACH);
 		/*
 		 * 第二批压重传预算（批 6 的 A-2）。放在 connect **之后**：预算改的是
@@ -3498,8 +3498,8 @@ void midr_nds_attach_on_session_down(struct bgp *bgp, struct in_addr transport)
 		return;
 	rid = e->remote_rid;
 
-	MIDR_LOG("MIDR 挂靠：到引导 %pI4（rid %pI4）的挂靠会话掉线——先拆旧边，再拉新名单重挑",
-		 &transport, &rid);
+	zlog_info("MIDR 挂靠：到引导 %pI4（rid %pI4）的挂靠会话掉线——先拆旧边，再拉新名单重挑",
+		  &transport, &rid);
 	midr_ctrl_detach_transport(bgp, transport, rid);
 
 	/* 已卸任就只拆不补（名单回来时 attach_pick 也会再兜一道）。 */
@@ -3590,7 +3590,7 @@ void midr_nds_bootstrap_list_failed(struct bgp *bgp, struct in_addr failed)
 		struct midr_bootstrap_entry *next =
 			listgetdata(mi->bootstrap_probe_cur);
 
-		zlog_warn("MIDR 引导名单：%pI4 问不到，改试 %pI4（第 %u/%u 个候选）",
+		zlog_info("MIDR 引导名单：%pI4 问不到，改试 %pI4（第 %u/%u 个候选）",
 			  &failed, &next->transport,
 			  midr_bootstrap_index(mi, mi->bootstrap_probe_cur),
 			  listcount(mi->bootstrap_list));

@@ -33,9 +33,9 @@
 
 **A. 动他代码（计数项）**：① `midr_ctrl_connect` 加原因入参波及他 ANCHOR 分支那行；② 排除名单换 router-id 键（动他交付的持久排除机制 `c7b77315`）；③ 删 `bgp_midr_ctrl.c:983` 那处 `learn_requester` 调用。→ **7+3**，批 5b/5c/批 6 无新增。
 
-**B. 动他的测试脚手架（配置行/脚本，非计数项）**：① `bgpd-newnode.conf` 补 `router-id`；② cl-test 十份 + pm-test 两份补 `distribute`（**原因要说清**：此前全靠 `bgp_ls_originate_bgp_node()` 里"MIDR 节点无视开关照发"的旁路，5b 恢复原生判据后不补就全灭）；③ **`check_result.sh` 弱判据修**（attempted → 实查 Established，批 6）；④ **`bgpd-g1a.conf` / `bgpd-g1b.conf` 改角色**（批 6：g1a 删已失效的 `group-id`/`role group-rep` 与 3 行 `midr rep group`、g1b 改任群 1 代表——**批 1.5 删 `midr rep group` 命令时漏改了 cl-test 这份 conf**）；⑤ **`teardown.sh` 修跨容器误杀**（批 6：原 `ip netns exec ... pkill -f bgpd` 会把所有 docker 容器里的 bgpd 一起杀光，改用 `ip netns pids` 限定范围——**这个坑值得单独跟他说一声**，全案 `批次记录/批6-回归结果.md` §三）。
+**B. 动他的测试脚手架（配置行/脚本，非计数项）**：① `bgpd-newnode.conf` 补 `router-id`；② cl-test 十份 + pm-test 两份补 `distribute`（**原因要说清**：此前全靠 `bgp_ls_originate_bgp_node()` 里"MIDR 节点无视开关照发"的旁路，5b 恢复原生判据后不补就全灭）；③ **`check_result.sh` 弱判据修**（attempted → 实查 Established，批 6）；④ **`bgpd-g1a.conf` / `bgpd-g1b.conf` 改角色**（批 6：g1a 删已失效的 `group-id`/`role group-rep` 与 3 行 `midr rep group`、g1b 改任群 1 代表——**批 1.5 删 `midr rep group` 命令时漏改了 cl-test 这份 conf**）；⑤ **`teardown.sh` 修跨容器误杀**（批 6：原 `ip netns exec ... pkill -f bgpd` 会把所有 docker 容器里的 bgpd 一起杀光，改用 `ip netns pids` 限定范围——**这个坑值得单独跟他说一声**，全案 `批次记录/批6-回归结果.md` §三）；⑥ **`test_session_exclude.sh:64` 判据串改前缀**（08-17 小整理批：`midr_ctrl:` → `MIDR ctrl:`，随 82 条日志前缀统一改，**只动大小写**）。⚠ 顺带发现该脚本**另有两条判据串本就与代码文案对不上**（第 52、81 行，多了 `router-id ` 且变量传错，永远匹配不上），属既存问题、本批未修，已记档第 29 条。
 
-**C. 事实告知 / 建议**：引导节点上 **CL 被短路**（带 BOOTSTRAP 位不收 I-3、不执行 I-7——若 CL 算法隐含"每节点都跑 CL"请知悉）；台账家规四条优先级 + 回配按同群记 SAME_GROUP 那一刀；占位路删除与 rid=0 语义变化；**CL 双查回落分支成死代码**（`bgp_midr_cl.c:204-211`）；**gid 撞号建议 + 两条约束**；`bgp_midr_cl.c` 里他那 18 条日志的分级建议；`bgp_midr_cl.c:591` 删 isempty（我方 07-18 接线代码，顺带一句）。
+**C. 事实告知 / 建议**：引导节点上 **CL 被短路**（带 BOOTSTRAP 位不收 I-3、不执行 I-7——若 CL 算法隐含"每节点都跑 CL"请知悉）；台账家规四条优先级 + 回配按同群记 SAME_GROUP 那一刀；占位路删除与 rid=0 语义变化；**CL 双查回落分支成死代码**（`bgp_midr_cl.c:204-211`）；**gid 撞号建议 + 两条约束**；**`bgp_midr_cl.c` 里他那 18 条日志的分级建议（08-17 小整理批产出，只建议、未动他代码）**——判档口径同我方（运维视角，见 `docs/decisions/midr-log-levels-and-channels.md`）：**建议抬 info 的 6 条 = CL 的决策产物**（`:234` CREATE 新群、`:252` RECOMMEND 群代表、`:363` JOIN 群、`:373` 好链路不足转 CREATE、`:479` ANCHOR 选出锚点、`:554` PERIODIC_SYNC 判 LEAVE）——它们与我方 I-7 侧已抬成 info 的执行日志一一对应，同步抬了才有"CL 决策 → NDS 执行"的完整 info 链，不然运维只看得见后半截；**其余 12 条维持 debug**（`:318`/`:417` 逐条候选打印、`:525`/`:529`/`:533` 三道跳过守卫与 `:545` "仍有 N 条好链路留群"——这四条每 30s 一拍，属频率否决项、抬了会淹日志、`:587`/`:592`/`:603`/`:618` 阶段不符忽略、`:629`/`:648` 两个 stub）。⚠ 附一句：**改级别可以，别改文案**——cl-test 判据直接 grep `MIDR CL: MEMBER_PROBE_DONE → JOIN 群` 等串；`bgp_midr_cl.c:591` 删 isempty（我方 07-18 接线代码，顺带一句）。
 
 **D. 问题清单**：① **Q6 换届三问**（能否给代表改群号 / 仅代表一人 = 灭种要 CL 处理群号 / 多人要重选代表再挂靠）；② 轮 A 挖出的 **CL 侧缺口"群长不出来"**（入群死锁）；③ **`rep_select` 交接机制**——代表重启后群内成员永久失联那条（记档第 25 条）等他这套落地才能解。
 
@@ -45,7 +45,7 @@
 
 ## 四、轮 C 之后 / 别处的挂账
 
-**紧接轮 C 之前的小整理批**（记档第 9、12 条）：日志分级存量 187 条归位（只整我方文件，`bgp_midr_cl.c` 里 zhc 的 18 条留原样附建议）+ UDP 重传参数化（行为一字不变）。
+**紧接轮 C 之前的小整理批**（记档第 9、12 条）——**✅ 08-17 已完成**，两条均已结清：日志分级存量 188 条归位（只整我方文件，`bgp_midr_cl.c` 里 zhc 的 18 条留原样附建议，见 §三-C）+ UDP 重传参数化（行为一字不变，双批实测 30s / 6s）。结论落 `docs/decisions/midr-log-levels-and-channels.md`；新增记档第 28–30 条。
 
 **回主线后**（总纲步 4）：对接轮 2（link 上报线）→ 轮 3 → **退网批**（`midr shutdown` 退网语义 + 发现链瘦身，决策 `midr-shutdown-semantics.md` 已拍板、代码未动）→ 轮 4（收编 + 挂回调）。⚠ 轮 4 收编者请先读 **`轮2/轮2-对对接线的影响备忘.md`**。
 
@@ -55,6 +55,9 @@
 
 ## 五、环境现状（可直接用）
 
-- **backbone（15 容器）**：跑批 6 最终二进制。r1 群 1 / r2 群 2 / z1 群 3 三台代表各挂 2 台引导；m1a/m1b 群 1、m2a 群 2；b1–b5 专职引导；**z2 停机**。⚠ **r1 与 r2** 的容器内 `/etc/frr/frr.conf` 各留了一行 `debug bgp midr`（实验用，**未进仓库**——宿主那份已 `git checkout` 还原，靠 bind mount 换 inode 使容器保留）。
+> **⊕ 08-17 小整理批后更新**：宿主重启过、veth 曾全丢，两套 lab 均已 `clab deploy --reconfigure` 重建并**重灌小整理批二进制**（bgpd + vtysh 两个都换、md5 已校验一致）。backbone 终态复原如常（r1 群 1 / r2 群 2 / z1 群 3、各挂 2 台引导、z2 停机、b1–b5 骨干 10 条边全 Established）；12 lab 11 台收敛正常，`newnode` 保持未入网（conf 里 bootstrap 本就是注释掉的，群 0 无能力位 = 原始状态）。cl-test 已跑过一轮（ANCHOR 4/4 PASS），netns 与种子表均已清理、宿主 FRR 已 `systemctl start` 恢复。
+> ⚠ 实验期曾临时动过两处、**均已复原**：z2 的 bootstrap 候选池（重启即从 conf 恢复，现停机）、b4 的 4 条骨干 `midr session`（已重启复原，实测 4 条全 Established）。
+
+- **backbone（15 容器）**：跑批 6 最终二进制〔**08-17 起为小整理批二进制**〕。r1 群 1 / r2 群 2 / z1 群 3 三台代表各挂 2 台引导；m1a/m1b 群 1、m2a 群 2；b1–b5 专职引导；**z2 停机**。⚠ **r1 与 r2** 的容器内 `/etc/frr/frr.conf` 各留了一行 `debug bgp midr`（实验用，**未进仓库**——宿主那份已 `git checkout` 还原，靠 bind mount 换 inode 使容器保留）。
 - **12 lab（12 容器）**：本轮 `--reconfigure` 重建过网络 + netem，已灌最终二进制。g1a = 纯引导、群 1 无代表（既定）；**newnode 停在自建群 4 并自任代表、挂着 g1a 一台**（回归留下的终态，不必清）。
 - **netns cl-test**：已 teardown，宿主 frr 已恢复 `active`。⚠ **conf 已改**：`g1a` 专职引导、**群 1 代表改由 `g1b` 担任**（§三-B④），下次跑测试别按旧拓扑理解。

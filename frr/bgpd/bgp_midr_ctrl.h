@@ -170,6 +170,24 @@ struct midr_ctrl_member_item {
 	uint32_t group_id;
 };
 
+/*
+ * 重传参数——每个入队点自带一份，不再吃全局硬编码（小整理批参数化）。
+ *   interval_ms    重传间隔（毫秒）
+ *   count          总尝试次数，首发算第 1 次
+ *   stop_on_signal 有"完成信号"即停：PEER_REQUEST 认反向会话 Established，
+ *                  列表类认响应到达（recv 路径 midr_ctrl_drop_pending 摘队）。
+ *                  false = 不等信号，发满 count 次自然收摊，**不算失败**、也不
+ *                  走死心处置（拆半边 / failover / 盖章）。
+ * ⚠ 当前四个入队点全填 stop_on_signal=true —— 队列本就是"等响应"的设计。
+ *   false 是给 ANNOUNCE 那类单程消息将来要重发时预留的口子（记档第 13 条：
+ *   我方只提供能力，要不要用由 ANNOUNCE 的 owner 定）。
+ */
+struct midr_ctrl_retx_params {
+	int interval_ms;
+	int count;
+	bool stop_on_signal;
+};
+
 /* A pending request to retransmit (keyed by destination + type).  Lives in
  * bgp_midr_nds->ctrl_pending; exposed here so `show midr join` can render the
  * not-yet-answered requests.
@@ -182,11 +200,18 @@ struct midr_ctrl_pending {
 	uint32_t target_group;		 /* group field carried in the request */
 	int retries_left;
 	/*
-	 * 入队时的预算（批 6）。有了它，死心那句 warn 才能说出**实际**试了几次——
-	 * 挂靠第二批候选的预算被 midr_ctrl_set_retx_budget() 压成 2 次，若照旧打
-	 * 硬编码的 MIDR_CTRL_RETX_MAX 就是日志说假话（试了 2 次却报 5 次，实测抓到）。
+	 * 入队时那份参数（含预算 count）。有了它，死心那句 warn 才能说出**实际**
+	 * 试了几次——挂靠第二批候选的预算被 midr_ctrl_set_retx_budget() 压成 2 次，
+	 * 若照旧打默认的 5 就是日志说假话（试了 2 次却报 5 次，批 6 实测抓到）。
 	 */
-	int retries_total;
+	struct midr_ctrl_retx_params params;
+	/*
+	 * 距下次重传还剩多少毫秒。retx tick 对全队统一递减"本跳实际经过的时间"，
+	 * 减到 <=0 的才轮到处理，处理完重置成本条的 interval_ms；下一跳的间隔取
+	 * 全队 due_ms 的最小值。所有条目 interval 相同时（当前即如此）等价于
+	 * 参数化之前的"单节拍、每跳全队各减一次"。
+	 */
+	int due_ms;
 };
 
 /* Human-readable name of an enum midr_ctrl_msg_type value (for logs/show). */
@@ -277,7 +302,7 @@ extern void midr_ctrl_send_bootstrap_list_request(struct bgp *bgp,
  * 改一条**在途请求**的剩余重传次数（保底轮 2 批 6）。
  * 唯一用途 = 挂靠挑台的第二批候选（不在最新活引导名单里）建连后把预算压到
  * MIDR_ATTACH_RETX_SECOND，让"多半已经死了"的候选 6s 就死心、早点轮到下一台；
- * 第一批不调用、照吃默认的 MIDR_CTRL_RETX_MAX。
+ * 第一批不调用、照吃入队时那份 params 的默认 count。
  * 按 (目标 transport, 消息类型) 定位，查不到就什么都不做——调用方在
  * midr_ctrl_connect() 之后调，而 connect 可能因去重根本没入队。
  */

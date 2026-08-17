@@ -25,13 +25,31 @@
 #include "bgpd/bgp_debug.h"
 
 /*
- * MIDR debug logging helpers, gated by `debug bgp midr [discovery]`.
- *   MIDR_FLOW_LOG — hierarchical-discovery + peering flow (REP_LIST/MEMBER_LIST
- *                   /select/connect); shown on either the general switch or the
- *                   dedicated discovery channel.
- *   MIDR_LOG      — general MIDR (node table, filtered requests, stubs); shown
- *                   only on the general switch.
- * Both expand zlog_debug, so callers must include "log.h" (all MIDR .c do).
+ * MIDR 日志两件事，别混：**级别**决定"够不够格写出去"，**频道**决定"这类啰嗦
+ * 话现在想不想听"。频道（`debug bgp midr [discovery]`）**只管 debug 那一档**
+ * ——zlog_warn/info/err 是裸调，开不开频道都照出。
+ *
+ * 两个宏都是 debug 级，区别只在受哪个开关控制：
+ *   MIDR_FLOW_LOG — 分层发现流程：REP/MEMBER/BOOTSTRAP 列表交换、join 编排、
+ *                   挑台建连。一次 join 几十条，故单开一路，排查 join 卡住时
+ *                   不被节点表刷屏。总开关或 discovery 频道任一打开即输出。
+ *   MIDR_LOG      — MIDR 通用：节点表增删、被过滤掉的请求、stub 提示。
+ *                   只有总开关打开才输出。
+ * 两者都展开成 zlog_debug，故调用方需 include "log.h"（各 MIDR .c 均已含）。
+ *
+ * 写新日志先判档，判据 = **运维视角**（先问运维要不要知道，再用频率兜底）：
+ *   err   进程级失败，某功能从此不可用（建表失败、监听 socket 起不来）
+ *   warn  运维**得动手**才能恢复（underlay 不通、候选耗尽脱骨干、配置冲突）
+ *   info  运维不用动手，但该知道"本机现在是什么状态"（入群/建群、当选/卸任
+ *         代表、挂靠建立与切换、死心与被拒）。**低频是硬条件**——按上表该进
+ *         info 但每分钟出好几条的，一律压回 debug，否则把日志淹了。
+ *   debug 代码内部怎么流转（收了几条名单、登记了什么账、第几次重传、走了
+ *         哪个分支）
+ * 一句话：info 描述"设备处于什么状态"，debug 描述"代码在做什么"。
+ *
+ * ⚠ 改日志**文案**前先查 frr/midr-test/ 下的判据脚本——它们直接 grep 日志串，
+ *   改一个字判据就静默失效（永远匹配不上，最难查的那种）。只调级别不动文案
+ *   是安全的。全案见 docs/decisions/midr-log-levels-and-channels.md。
  */
 #define MIDR_FLOW_LOG(...)                                                      \
 	do {                                                                   \
@@ -94,7 +112,7 @@
 
 /*
  * 第二批候选（不在最新活引导名单里的）的建连重传次数，保底轮 2 批 6。
- * 第一批照旧吃 MIDR_CTRL_RETX_MAX（3s×5=15s）；第二批是低可信候选——名单没报
+ * 第一批照旧吃默认重传参数（3s×5=15s）；第二批是低可信候选——名单没报
  * 它活着，多半真死了——给 3s×2=6s 快速试错，早点轮到下一台。
  * ⚠ 不能设成 1：UDP 单程丢一包就误判死心，重传的意义就没了。
  */
@@ -551,6 +569,9 @@ struct bgp_midr_nds {
 	struct event *t_ctrl_read; /* read event on ctrl_sock */
 	struct list *ctrl_pending; /* struct midr_ctrl_pending (retransmit) */
 	struct event *t_ctrl_retx; /* PEER_REQUEST retransmit timer */
+	/* 上次武装 t_ctrl_retx 用的间隔（毫秒）= 本跳实际经过的时间。回调靠它给
+	 * 全队 due_ms 统一记账；间隔本身每跳取全队 due_ms 的最小值。 */
+	int ctrl_retx_tick_ms;
 
 	/* TCP 列表交换通道 (bgp_midr_ctrl_tcp.c 私有管理其内部 conn 结构) */
 	int ctrl_tcp_lsock;		 /* TCP 监听 fd, -1 when closed */

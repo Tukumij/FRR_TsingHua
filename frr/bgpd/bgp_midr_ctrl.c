@@ -33,9 +33,18 @@
 
 DEFINE_MTYPE_STATIC(BGPD, MIDR_CTRL_PENDING, "MIDR ctrl pending peer-request");
 
-/* PEER_REQUEST retransmit: UDP is lossy, so resend until the session is up. */
-#define MIDR_CTRL_RETX_INTERVAL 3 /* seconds */
-#define MIDR_CTRL_RETX_MAX	5 /* attempts before giving up */
+/*
+ * PEER_REQUEST retransmit: UDP is lossy, so resend until the session is up.
+ *
+ * 默认参数 = 参数化之前那两个硬编码常量（3 秒 × 5 次）。四个入队点当前全用它，
+ * 故行为与改前逐跳一致；将来某处要另一套节奏，就地换一份 params 传进去即可，
+ * 不必再动队列结构。
+ */
+static const struct midr_ctrl_retx_params midr_ctrl_retx_default = {
+	.interval_ms = 3000,
+	.count = 5,
+	.stop_on_signal = true,
+};
 
 /* struct midr_ctrl_pending 定义已移至 bgp_midr_ctrl.h（show midr join 要展示
  * 未应答请求），MTYPE 仍留在本文件。 */
@@ -43,7 +52,8 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_CTRL_PENDING, "MIDR ctrl pending peer-request");
 static void midr_ctrl_send_req(struct bgp_midr_nds *mi, struct in_addr dst,
 			       uint8_t type, uint32_t target_group);
 static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
-				      uint8_t type, uint32_t target_group);
+				      uint8_t type, uint32_t target_group,
+				      const struct midr_ctrl_retx_params *rp);
 static void midr_ctrl_send_peer_request(struct bgp *bgp,
 					const struct midr_node_entry *entry,
 					enum midr_session_reason reason);
@@ -172,7 +182,7 @@ static void midr_ctrl_send_req(struct bgp_midr_nds *mi, struct in_addr dst,
 
 	if (sendto(mi->ctrl_sock, &msg, sizeof(msg), 0, (struct sockaddr *)&sa,
 		   sizeof(sa)) < 0)
-		zlog_warn("midr_ctrl: request type %u sendto %pI4 failed: %s",
+		zlog_warn("MIDR ctrl: request type %u sendto %pI4 failed: %s",
 			  type, &dst, safe_strerror(errno));
 }
 
@@ -195,16 +205,21 @@ static void midr_ctrl_request_attempt(struct bgp *bgp, struct in_addr dst,
 		midr_ctrl_tcp_client_start(bgp, dst, type, target_group);
 }
 
-/* Send a request once and enqueue (or refresh) a retransmit keyed by (dst,type). */
+/* Send a request once and enqueue (or refresh) a retransmit keyed by (dst,type).
+ * rp = 本入队点自带的重传参数；NULL 取默认（3s × 5 次、等完成信号）。 */
 static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
-				      uint8_t type, uint32_t target_group)
+				      uint8_t type, uint32_t target_group,
+				      const struct midr_ctrl_retx_params *rp)
 {
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 	struct listnode *node;
 	struct midr_ctrl_pending *p;
 
+	if (!rp)
+		rp = &midr_ctrl_retx_default;
+
 	if (!mi->transport_addr_set) {
-		zlog_warn("midr_ctrl: local transport-address unset; cannot send request type %u",
+		zlog_warn("MIDR ctrl: local transport-address unset; cannot send request type %u",
 			  type);
 		return;
 	}
@@ -215,8 +230,9 @@ static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 		if (p->target_transport.s_addr == dst.s_addr &&
 		    p->type == type) {
 			p->target_group = target_group;
-			p->retries_left = MIDR_CTRL_RETX_MAX;
-			p->retries_total = MIDR_CTRL_RETX_MAX;
+			p->params = *rp;
+			p->retries_left = rp->count;
+			p->due_ms = rp->interval_ms;
 			return;
 		}
 
@@ -224,13 +240,21 @@ static void midr_ctrl_enqueue_request(struct bgp *bgp, struct in_addr dst,
 	p->target_transport = dst;
 	p->type = type;
 	p->target_group = target_group;
-	p->retries_left = MIDR_CTRL_RETX_MAX;
-	p->retries_total = MIDR_CTRL_RETX_MAX;
+	p->params = *rp;
+	p->retries_left = rp->count;
+	p->due_ms = rp->interval_ms;
 	listnode_add(mi->ctrl_pending, p);
 
-	if (!mi->t_ctrl_retx)
-		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
-				MIDR_CTRL_RETX_INTERVAL, &mi->t_ctrl_retx);
+	/*
+	 * 定时器已在跑就不重新武装——新条目跟着当前节拍走（与参数化之前一致：
+	 * 那时也是单节拍、入队不重开表）。只有队列从空变非空时才起表，间隔取
+	 * 本条的 interval。
+	 */
+	if (!mi->t_ctrl_retx) {
+		mi->ctrl_retx_tick_ms = rp->interval_ms;
+		event_add_timer_msec(bm->master, midr_ctrl_retx_timer, bgp,
+				     rp->interval_ms, &mi->t_ctrl_retx);
+	}
 }
 
 void midr_ctrl_set_retx_budget(struct bgp *bgp, struct in_addr dst,
@@ -253,12 +277,13 @@ void midr_ctrl_set_retx_budget(struct bgp *bgp, struct in_addr dst,
 			 */
 			if (p->retries_left > retries) {
 				p->retries_left = retries;
-				p->retries_total = retries;
+				p->params.count = retries;
 			}
-			MIDR_FLOW_LOG("midr_ctrl: %s 到 %pI4 的重传预算压到 %d 次（约 %d 秒死心）",
+			MIDR_FLOW_LOG("MIDR ctrl: %s 到 %pI4 的重传预算压到 %d 次（约 %d 秒死心）",
 				      midr_ctrl_msg_type_str(type), &dst,
 				      p->retries_left,
-				      p->retries_left * MIDR_CTRL_RETX_INTERVAL);
+				      p->retries_left * p->params.interval_ms /
+					      1000);
 			return;
 		}
 }
@@ -270,8 +295,9 @@ void midr_ctrl_send_rep_request(struct bgp *bgp,
 	if (!bgp || !bgp->midr_nds_info)
 		return;
 	midr_ctrl_enqueue_request(bgp, bootstrap_transport,
-				  MIDR_CTRL_REP_LIST_REQ, 0);
-	MIDR_FLOW_LOG("midr_ctrl: sent REP_LIST_REQ to %pI4", &bootstrap_transport);
+				  MIDR_CTRL_REP_LIST_REQ, 0,
+				  &midr_ctrl_retx_default);
+	MIDR_FLOW_LOG("MIDR ctrl: sent REP_LIST_REQ to %pI4", &bootstrap_transport);
 }
 
 /* New node -> representative: request the group's member list (table A). */
@@ -281,8 +307,8 @@ void midr_ctrl_send_member_request(struct bgp *bgp, struct in_addr rep_transport
 	if (!bgp || !bgp->midr_nds_info)
 		return;
 	midr_ctrl_enqueue_request(bgp, rep_transport, MIDR_CTRL_MEMBER_LIST_REQ,
-				  group_id);
-	MIDR_FLOW_LOG("midr_ctrl: sent MEMBER_LIST_REQ to %pI4 (group %u)",
+				  group_id, &midr_ctrl_retx_default);
+	MIDR_FLOW_LOG("MIDR ctrl: sent MEMBER_LIST_REQ to %pI4 (group %u)",
 		  &rep_transport, group_id);
 }
 
@@ -291,8 +317,9 @@ void midr_ctrl_send_bootstrap_list_request(struct bgp *bgp, struct in_addr dst)
 {
 	if (!bgp || !bgp->midr_nds_info)
 		return;
-	midr_ctrl_enqueue_request(bgp, dst, MIDR_CTRL_BOOTSTRAP_LIST_REQ, 0);
-	MIDR_FLOW_LOG("midr_ctrl: sent BOOTSTRAP_LIST_REQ to %pI4", &dst);
+	midr_ctrl_enqueue_request(bgp, dst, MIDR_CTRL_BOOTSTRAP_LIST_REQ, 0,
+				  &midr_ctrl_retx_default);
+	MIDR_FLOW_LOG("MIDR ctrl: sent BOOTSTRAP_LIST_REQ to %pI4", &dst);
 }
 
 /*
@@ -309,7 +336,7 @@ void midr_ctrl_send_announce(struct bgp *bgp, struct in_addr dst)
 	if (!bgp || !bgp->midr_nds_info)
 		return;
 	midr_ctrl_send_req(bgp->midr_nds_info, dst, MIDR_CTRL_ANNOUNCE, 0);
-	MIDR_FLOW_LOG("midr_ctrl: sent ANNOUNCE to %pI4", &dst);
+	MIDR_FLOW_LOG("MIDR ctrl: sent ANNOUNCE to %pI4", &dst);
 }
 
 /*
@@ -378,8 +405,8 @@ static void midr_ctrl_send_peer_request(struct bgp *bgp,
 					       : MIDR_CTRL_PEER_REQUEST;
 
 	midr_ctrl_enqueue_request(bgp, locator.u.prefix4, type,
-				  mi->local_group_id);
-	MIDR_FLOW_LOG("midr_ctrl: sent %s to %pI4 (group %u)",
+				  mi->local_group_id, &midr_ctrl_retx_default);
+	MIDR_FLOW_LOG("MIDR ctrl: sent %s to %pI4 (group %u)",
 		  midr_ctrl_msg_type_str(type), &locator.u.prefix4,
 		  mi->local_group_id);
 }
@@ -401,7 +428,7 @@ static void midr_ctrl_send_peer_reject(struct bgp *bgp, struct in_addr dst)
 		return; /* 请求帧没自报 transport，无处可回 */
 
 	midr_ctrl_send_req(mi, dst, MIDR_CTRL_PEER_REJECT, mi->local_group_id);
-	MIDR_FLOW_LOG("midr_ctrl: sent PEER_REJECT to %pI4", &dst);
+	MIDR_FLOW_LOG("MIDR ctrl: sent PEER_REJECT to %pI4", &dst);
 }
 
 /*
@@ -430,11 +457,11 @@ static void midr_ctrl_drop_half_peer(struct bgp *bgp, struct in_addr transport,
 	peer = peer_lookup(bgp, &su);
 
 	if (peer && midr_nds_peer_is_overlay(peer)) {
-		zlog_warn("midr_ctrl: 拆除 %pI4 的半边会话——%s（到此为止，不再重试）",
+		zlog_info("MIDR ctrl: 拆除 %pI4 的半边会话——%s（到此为止，不再重试）",
 			  &transport, why);
 		peer_delete(peer);
 	} else if (peer) {
-		MIDR_LOG("midr_ctrl: %pI4 死心，但该地址上是运维原生会话，只销账不拆会话（⑦ 守卫）",
+		MIDR_LOG("MIDR ctrl: %pI4 死心，但该地址上是运维原生会话，只销账不拆会话（⑦ 守卫）",
 			 &transport);
 	}
 
@@ -445,7 +472,7 @@ static void midr_ctrl_drop_half_peer(struct bgp *bgp, struct in_addr transport,
  * Resend pending requests.  PEER_REQUEST terminates when its reverse session
  * reaches Established; the list requests terminate when their response arrives
  * (removed via midr_ctrl_drop_pending in the recv path).  All give up after
- * MIDR_CTRL_RETX_MAX attempts.
+ * their own params.count attempts.
  */
 static void midr_ctrl_retx_timer(struct event *t)
 {
@@ -462,9 +489,24 @@ static void midr_ctrl_retx_timer(struct event *t)
 	 * 死心时以最后一条为准：重挑一次补齐所有缺口，而 SECOND 只在第一批已试尽
 	 * 时才会出现，取谁都不会跳过还没试的第一批候选。 */
 	enum midr_attach_batch attach_batch = MIDR_ATTACH_BATCH_FIRST;
+	/* 本跳实际经过的时间 = 上次武装这张表用的间隔。全队按它统一记账。 */
+	int tick_ms = mi->ctrl_retx_tick_ms > 0
+			      ? mi->ctrl_retx_tick_ms
+			      : midr_ctrl_retx_default.interval_ms;
 
 	for (ALL_LIST_ELEMENTS(mi->ctrl_pending, node, nnode, p)) {
-		if (midr_ctrl_is_peer_req_like(p->type)) {
+		/*
+		 * 各条按自己的 interval 走：没到点的这一跳一概不动（不查信号、
+		 * 不烧次数、不重发）。所有条目 interval 相同时每跳人人到点，
+		 * 等价于参数化之前的"单节拍、全队各减一次"。
+		 */
+		p->due_ms -= tick_ms;
+		if (p->due_ms > 0)
+			continue;
+		p->due_ms = p->params.interval_ms;
+
+		if (p->params.stop_on_signal &&
+		    midr_ctrl_is_peer_req_like(p->type)) {
 			union sockunion su;
 			struct peer *peer;
 
@@ -484,14 +526,25 @@ static void midr_ctrl_retx_timer(struct event *t)
 			continue;
 
 		if (--p->retries_left <= 0) {
+			/*
+			 * 不等完成信号的消息（stop_on_signal=false）：发满 count 次
+			 * 就是干完了，不算失败——不报 warn、不拆半边、不 failover。
+			 * 当前四个入队点全是 true，故走不到这里；它是记档第 13 条
+			 * （给 ANNOUNCE 加重发）落地时的入口。
+			 */
+			if (!p->params.stop_on_signal) {
+				list_delete_node(mi->ctrl_pending, node);
+				XFREE(MTYPE_MIDR_CTRL_PENDING, p);
+				continue;
+			}
 			/* 常开 warn（不进 debug 频道）：反复无响应多半是 underlay
 			 * 路由缺失，静默放弃会让故障极难定位。传输中立措辞（UDP 无
 			 * 响应 / TCP 连接失败皆适用）。 */
-			/* 次数取 retries_total 而非 MIDR_CTRL_RETX_MAX：挂靠第二批
-			 * 候选的预算被压到 2 次，报 5 次就是日志说假话（批 6 实测抓到）。 */
-			zlog_warn("midr_ctrl: %s 尝试 %d 次无响应，放弃（目标 %pI4）——请检查本端到 %pI4 的 underlay 路由（transport 互通前提）",
+			/* 次数取入队时那份 params.count 而非默认值：挂靠第二批候选的
+			 * 预算被压到 2 次，报 5 次就是日志说假话（批 6 实测抓到）。 */
+			zlog_warn("MIDR ctrl: %s 尝试 %d 次无响应，放弃（目标 %pI4）——请检查本端到 %pI4 的 underlay 路由（transport 互通前提）",
 				  midr_ctrl_msg_type_str(p->type),
-				  p->retries_total, &p->target_transport,
+				  p->params.count, &p->target_transport,
 				  &p->target_transport);
 			if (p->type == MIDR_CTRL_REP_LIST_REQ) {
 				rep_failed = p->target_transport;
@@ -531,7 +584,7 @@ static void midr_ctrl_retx_timer(struct event *t)
 				snprintf(why, sizeof(why),
 					 "%s 重传 %d 次无回应，对端始终未回配",
 					 midr_ctrl_msg_type_str(p->type),
-					 p->retries_total);
+					 p->params.count);
 				midr_ctrl_drop_half_peer(bgp,
 							 p->target_transport,
 							 why);
@@ -569,9 +622,23 @@ static void midr_ctrl_retx_timer(struct event *t)
 	if (attach_gave_up)
 		midr_nds_attach_pick_from(bgp, attach_batch);
 
-	if (!list_isempty(mi->ctrl_pending))
-		event_add_timer(bm->master, midr_ctrl_retx_timer, bgp,
-				MIDR_CTRL_RETX_INTERVAL, &mi->t_ctrl_retx);
+	/*
+	 * 下一跳的间隔 = 全队里最近的一个到期时刻。必须排在上面三个回调**之后**
+	 * ——它们会往队里追加新条目（due_ms = 各自的 interval），漏算就会让新
+	 * 请求等过头。
+	 */
+	if (!list_isempty(mi->ctrl_pending)) {
+		int next_ms = 0;
+
+		for (ALL_LIST_ELEMENTS_RO(mi->ctrl_pending, node, p))
+			if (!next_ms || p->due_ms < next_ms)
+				next_ms = p->due_ms;
+		if (next_ms < 1)
+			next_ms = 1;
+		mi->ctrl_retx_tick_ms = next_ms;
+		event_add_timer_msec(bm->master, midr_ctrl_retx_timer, bgp,
+				     next_ms, &mi->t_ctrl_retx);
+	}
 }
 
 /*
@@ -646,7 +713,7 @@ static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 		struct midr_ctrl_rep_item item;
 
 		if (count >= 65535) {
-			zlog_warn("midr_ctrl: rep directory exceeds 65535 — REP_LIST_RESP truncated");
+			zlog_warn("MIDR ctrl: rep directory exceeds 65535 — REP_LIST_RESP truncated");
 			break;
 		}
 		item.group_id = htonl(r->group_id);
@@ -668,7 +735,7 @@ static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 		struct midr_ctrl_rep_item item;
 
 		if (count >= 65535) {
-			zlog_warn("midr_ctrl: rep directory exceeds 65535 — REP_LIST_RESP truncated");
+			zlog_warn("MIDR ctrl: rep directory exceeds 65535 — REP_LIST_RESP truncated");
 			break;
 		}
 		if (midr_ctrl_rep_list_contains(s, count, ne->group_id,
@@ -688,14 +755,14 @@ static struct stream *midr_ctrl_build_rep_list(struct bgp *bgp,
 
 	if (count == 0) {
 		/* 沉默保重试 (见函数头); 客户端重试等收敛后再答 */
-		MIDR_LOG("midr_ctrl: rep directory empty (view not converged?) — not answering %pI4",
+		MIDR_LOG("MIDR ctrl: rep directory empty (view not converged?) — not answering %pI4",
 			 &dst);
 		stream_free(s);
 		return NULL;
 	}
 
 	stream_putw_at(s, count_pos, (uint16_t)count);
-	MIDR_FLOW_LOG("midr_ctrl: sent REP_LIST_RESP (%u reps: %u rep_dir + %u derived, %u deduped) to %pI4",
+	MIDR_FLOW_LOG("MIDR ctrl: sent REP_LIST_RESP (%u reps: %u rep_dir + %u derived, %u deduped) to %pI4",
 		      count, n_dir, n_derived, n_dedup, &dst);
 	return s;
 }
@@ -749,7 +816,7 @@ static struct stream *midr_ctrl_build_member_list(struct bgp *bgp,
 		struct midr_ctrl_member_item item;
 
 		if (count >= 65535) {
-			zlog_warn("midr_ctrl: group %u members exceed 65535 — MEMBER_LIST_RESP truncated",
+			zlog_warn("MIDR ctrl: group %u members exceed 65535 — MEMBER_LIST_RESP truncated",
 				  group_id);
 			break;
 		}
@@ -766,7 +833,7 @@ static struct stream *midr_ctrl_build_member_list(struct bgp *bgp,
 	list_delete(&members);
 
 	stream_putw_at(s, count_pos, (uint16_t)count);
-	MIDR_FLOW_LOG("midr_ctrl: sent MEMBER_LIST_RESP (%u members) for group %u to %pI4",
+	MIDR_FLOW_LOG("MIDR ctrl: sent MEMBER_LIST_RESP (%u members) for group %u to %pI4",
 		      count, group_id, &dst);
 	return s;
 }
@@ -826,7 +893,7 @@ static struct stream *midr_ctrl_build_bootstrap_list(struct bgp *bgp,
 
 	for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, b)) {
 		if (count >= 65535) {
-			zlog_warn("midr_ctrl: bootstrap list exceeds 65535 — BOOTSTRAP_LIST_RESP truncated");
+			zlog_warn("MIDR ctrl: bootstrap list exceeds 65535 — BOOTSTRAP_LIST_RESP truncated");
 			break;
 		}
 		/* 自己已在首条（手配名单理论上不含自己，防御性去重）。 */
@@ -847,14 +914,14 @@ static struct stream *midr_ctrl_build_bootstrap_list(struct bgp *bgp,
 	}
 
 	if (count == 0) {
-		MIDR_LOG("midr_ctrl: 活引导名单为空（本机 transport 未配？骨干会话未起？）——不回答 %pI4",
+		MIDR_LOG("MIDR ctrl: 活引导名单为空（本机 transport 未配？骨干会话未起？）——不回答 %pI4",
 			 &dst);
 		stream_free(s);
 		return NULL;
 	}
 
 	stream_putw_at(s, count_pos, (uint16_t)count);
-	MIDR_FLOW_LOG("midr_ctrl: sent BOOTSTRAP_LIST_RESP (%u 台活引导，含本机；%u 个候选因会话未起被滤掉) to %pI4",
+	MIDR_FLOW_LOG("MIDR ctrl: sent BOOTSTRAP_LIST_RESP (%u 台活引导，含本机；%u 个候选因会话未起被滤掉) to %pI4",
 		      count, n_skip, &dst);
 	return s;
 }
@@ -874,7 +941,7 @@ static void midr_ctrl_recv_bootstrap_list(struct bgp *bgp, const uint8_t *buf,
 	count = ntohs(hdr->count);
 	/* 严格等长（同 REP_LIST_RESP）：不匹配 = 对端 bug / 损坏，丢弃。 */
 	if (n != (ssize_t)(sizeof(*hdr) + (size_t)count * sizeof(*items))) {
-		MIDR_LOG("midr_ctrl: BOOTSTRAP_LIST_RESP length %zd != expected for count %u — dropping",
+		MIDR_LOG("MIDR ctrl: BOOTSTRAP_LIST_RESP length %zd != expected for count %u — dropping",
 			 (ssize_t)n, count);
 		return;
 	}
@@ -912,7 +979,7 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 	/* TCP 帧长由本端定义, 收紧为严格等长 (不匹配 = 对端 bug / 损坏, 丢弃)。
 	 * 原 UDP 版的 LIST_MAX clamp 已随迁移删除——不删则 >80 成员仍被砍。 */
 	if (n != (ssize_t)(sizeof(*hdr) + (size_t)count * sizeof(*items))) {
-		MIDR_LOG("midr_ctrl: REP_LIST_RESP length %zd != expected for count %u — dropping",
+		MIDR_LOG("MIDR ctrl: REP_LIST_RESP length %zd != expected for count %u — dropping",
 			 (ssize_t)n, count);
 		return;
 	}
@@ -926,7 +993,7 @@ static void midr_ctrl_recv_rep_list(struct bgp *bgp, const uint8_t *buf,
 				 items[i].rep_rid);
 
 	midr_ctrl_drop_pending(mi, src, MIDR_CTRL_REP_LIST_REQ);
-	MIDR_FLOW_LOG("midr_ctrl: REP_LIST_RESP with %u reps — starting join", count);
+	MIDR_FLOW_LOG("MIDR ctrl: REP_LIST_RESP with %u reps — starting join", count);
 	midr_join_on_rep_list(bgp);
 }
 
@@ -959,7 +1026,7 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 	count = ntohs(hdr->count);
 	/* 严格等长 (同 REP_LIST_RESP); LIST_MAX clamp 已删。 */
 	if (n != (ssize_t)(sizeof(*hdr) + (size_t)count * sizeof(*items))) {
-		MIDR_LOG("midr_ctrl: MEMBER_LIST_RESP length %zd != expected for count %u — dropping",
+		MIDR_LOG("MIDR ctrl: MEMBER_LIST_RESP length %zd != expected for count %u — dropping",
 			 (ssize_t)n, count);
 		return;
 	}
@@ -969,7 +1036,7 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 	midr_ctrl_drop_pending(mi, src, MIDR_CTRL_MEMBER_LIST_REQ);
 
 	if (count == 0) {
-		MIDR_LOG("midr_ctrl: MEMBER_LIST_RESP from %pI4 为空，无法判断所属群，忽略",
+		MIDR_LOG("MIDR ctrl: MEMBER_LIST_RESP from %pI4 为空，无法判断所属群，忽略",
 			 &src);
 		return;
 	}
@@ -982,7 +1049,7 @@ static void midr_ctrl_recv_member_list(struct bgp *bgp, const uint8_t *buf,
 		     resp_group == mi->anchor_group_id[1]);
 
 	if (!is_join_candidate && !is_anchor) {
-		MIDR_LOG("midr_ctrl: MEMBER_LIST_RESP 群 %u 与当前候选群/锚点群都不符（过期响应？），忽略",
+		MIDR_LOG("MIDR ctrl: MEMBER_LIST_RESP 群 %u 与当前候选群/锚点群都不符（过期响应？），忽略",
 			 resp_group);
 		return;
 	}
@@ -1069,7 +1136,7 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 	if (!mi)
 		return NULL;
 	if (len != sizeof(msg)) {
-		MIDR_LOG("midr_ctrl: TCP request bad length %zu (want %zu) from %pI4",
+		MIDR_LOG("MIDR ctrl: TCP request bad length %zu (want %zu) from %pI4",
 			 len, sizeof(msg), &remote);
 		return NULL;
 	}
@@ -1083,7 +1150,7 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 		 * GROUP_REP 模式, 无组匹配项; BOOTSTRAP 位由此升"闸门+通告+
 		 * 目录数据源"三职) */
 		if (!(mi->local_capabilities & MIDR_CAP_BOOTSTRAP)) {
-			MIDR_LOG("midr_ctrl: ignoring REP_LIST_REQ from %pI4 (caps 0x%x — not a bootstrap)",
+			MIDR_LOG("MIDR ctrl: ignoring REP_LIST_REQ from %pI4 (caps 0x%x — not a bootstrap)",
 				 &remote, mi->local_capabilities);
 			return NULL;
 		}
@@ -1109,7 +1176,7 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 		 * 按 BOOTSTRAP 位取指标的逻辑；兼任引导仍被 ANNOUNCE 兜住；终态引导
 		 * 专职后压根不进 rep 目录（midr_rep_candidates 双重排除）。
 		 */
-		MIDR_FLOW_LOG("midr_ctrl: REP_LIST_REQ from %pI4 — replying with rep directory",
+		MIDR_FLOW_LOG("MIDR ctrl: REP_LIST_REQ from %pI4 — replying with rep directory",
 			      &msg.requester_transport);
 		return midr_ctrl_build_rep_list(bgp, remote);
 	case MIDR_CTRL_MEMBER_LIST_REQ: {
@@ -1118,7 +1185,7 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 		/* Only a representative of this group answers. */
 		if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP) ||
 		    group != mi->local_group_id) {
-			MIDR_LOG("midr_ctrl: ignoring MEMBER_LIST_REQ for group %u (caps 0x%x our-group %u)",
+			MIDR_LOG("MIDR ctrl: ignoring MEMBER_LIST_REQ for group %u (caps 0x%x our-group %u)",
 				 group, mi->local_capabilities,
 				 mi->local_group_id);
 			return NULL;
@@ -1127,7 +1194,7 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 		midr_nds_learn_requester(bgp, msg.requester_rid,
 					 (as_t)ntohl(msg.requester_asn),
 					 msg.requester_transport);
-		MIDR_FLOW_LOG("midr_ctrl: MEMBER_LIST_REQ for group %u from %pI4 — replying",
+		MIDR_FLOW_LOG("MIDR ctrl: MEMBER_LIST_REQ for group %u from %pI4 — replying",
 			      group, &msg.requester_transport);
 		return midr_ctrl_build_member_list(bgp, remote, group);
 	}
@@ -1136,15 +1203,15 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 		 * 数据源）。不学请求方身份——这条路径之后没有 PM 探测要放行
 		 * （拿名单是为了建挂靠会话，不是为了探测）。 */
 		if (!(mi->local_capabilities & MIDR_CAP_BOOTSTRAP)) {
-			MIDR_LOG("midr_ctrl: ignoring BOOTSTRAP_LIST_REQ from %pI4 (caps 0x%x — not a bootstrap)",
+			MIDR_LOG("MIDR ctrl: ignoring BOOTSTRAP_LIST_REQ from %pI4 (caps 0x%x — not a bootstrap)",
 				 &remote, mi->local_capabilities);
 			return NULL;
 		}
-		MIDR_FLOW_LOG("midr_ctrl: BOOTSTRAP_LIST_REQ from %pI4 — replying with live bootstrap list",
+		MIDR_FLOW_LOG("MIDR ctrl: BOOTSTRAP_LIST_REQ from %pI4 — replying with live bootstrap list",
 			      &msg.requester_transport);
 		return midr_ctrl_build_bootstrap_list(bgp, remote);
 	default:
-		MIDR_LOG("midr_ctrl: TCP unexpected request type %u from %pI4",
+		MIDR_LOG("MIDR ctrl: TCP unexpected request type %u from %pI4",
 			 msg.type, &remote);
 		return NULL;
 	}
@@ -1163,7 +1230,7 @@ void midr_ctrl_on_tcp_response(struct bgp *bgp, uint8_t req_type,
 	const struct midr_ctrl_list_hdr *hdr;
 
 	if (len < sizeof(*hdr)) {
-		MIDR_LOG("midr_ctrl: TCP response too short (%zu)", len);
+		MIDR_LOG("MIDR ctrl: TCP response too short (%zu)", len);
 		return;
 	}
 	hdr = (const struct midr_ctrl_list_hdr *)payload;
@@ -1173,7 +1240,7 @@ void midr_ctrl_on_tcp_response(struct bgp *bgp, uint8_t req_type,
 	switch (hdr->type) {
 	case MIDR_CTRL_REP_LIST_RESP:
 		if (req_type != MIDR_CTRL_REP_LIST_REQ) {
-			MIDR_LOG("midr_ctrl: REP_LIST_RESP but our request was type %u — dropping",
+			MIDR_LOG("MIDR ctrl: REP_LIST_RESP but our request was type %u — dropping",
 				 req_type);
 			return;
 		}
@@ -1181,7 +1248,7 @@ void midr_ctrl_on_tcp_response(struct bgp *bgp, uint8_t req_type,
 		break;
 	case MIDR_CTRL_MEMBER_LIST_RESP:
 		if (req_type != MIDR_CTRL_MEMBER_LIST_REQ) {
-			MIDR_LOG("midr_ctrl: MEMBER_LIST_RESP but our request was type %u — dropping",
+			MIDR_LOG("MIDR ctrl: MEMBER_LIST_RESP but our request was type %u — dropping",
 				 req_type);
 			return;
 		}
@@ -1189,14 +1256,14 @@ void midr_ctrl_on_tcp_response(struct bgp *bgp, uint8_t req_type,
 		break;
 	case MIDR_CTRL_BOOTSTRAP_LIST_RESP:
 		if (req_type != MIDR_CTRL_BOOTSTRAP_LIST_REQ) {
-			MIDR_LOG("midr_ctrl: BOOTSTRAP_LIST_RESP but our request was type %u — dropping",
+			MIDR_LOG("MIDR ctrl: BOOTSTRAP_LIST_RESP but our request was type %u — dropping",
 				 req_type);
 			return;
 		}
 		midr_ctrl_recv_bootstrap_list(bgp, payload, (ssize_t)len, src);
 		break;
 	default:
-		MIDR_LOG("midr_ctrl: TCP unexpected response type %u", hdr->type);
+		MIDR_LOG("MIDR ctrl: TCP unexpected response type %u", hdr->type);
 		break;
 	}
 }
@@ -1218,7 +1285,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 	n = recvfrom(mi->ctrl_sock, buf, sizeof(buf), 0, NULL, NULL);
 	if (n < 2) {
 		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
-			zlog_warn("midr_ctrl: recvfrom failed: %s",
+			zlog_warn("MIDR ctrl: recvfrom failed: %s",
 				  safe_strerror(errno));
 		return;
 	}
@@ -1277,7 +1344,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 		 * requester_rid。
 		 */
 		if (midr_nds_is_session_excluded(bgp, msg.requester_rid)) {
-			MIDR_LOG("midr_ctrl: 拒绝 %s —— 发起方 rid %pI4 在会话排除名单中",
+			MIDR_LOG("MIDR ctrl: 拒绝 %s —— 发起方 rid %pI4 在会话排除名单中",
 				 midr_ctrl_msg_type_str(buf[1]),
 				 &msg.requester_rid);
 			midr_ctrl_send_peer_reject(bgp,
@@ -1320,7 +1387,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 			if (rentry &&
 			    !(rentry->capabilities &
 			      (MIDR_CAP_BOOTSTRAP | MIDR_CAP_GROUP_REP))) {
-				MIDR_LOG("midr_ctrl: 拒绝 PEER_REQUEST —— 本机是引导节点，而发起方 %pI4 在节点表里是普通成员（无 BOOTSTRAP/GROUP_REP 位）",
+				MIDR_LOG("MIDR ctrl: 拒绝 PEER_REQUEST —— 本机是引导节点，而发起方 %pI4 在节点表里是普通成员（无 BOOTSTRAP/GROUP_REP 位）",
 					 &msg.requester_rid);
 				midr_ctrl_send_peer_reject(
 					bgp, msg.requester_transport);
@@ -1339,7 +1406,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 		req.transport_addr = msg.requester_transport;
 		req.has_transport_addr = true;
 
-		MIDR_FLOW_LOG("midr_ctrl: %s from rid %pI4 transport %pI4 AS %u group %u — peering back",
+		MIDR_FLOW_LOG("MIDR ctrl: %s from rid %pI4 transport %pI4 AS %u group %u — peering back",
 			  midr_ctrl_msg_type_str(buf[1]), &msg.requester_rid,
 			  &msg.requester_transport, (unsigned int)req.asn,
 			  target_group);
@@ -1394,12 +1461,12 @@ static void midr_ctrl_udp_recv(struct event *t)
 		req_type = midr_ctrl_pending_peer_req_type(
 			mi, msg.requester_transport);
 		if (!req_type) {
-			MIDR_LOG("midr_ctrl: 丢弃 PEER_REJECT —— 本机并未朝 %pI4 发建连请求（防伪判据）",
+			MIDR_LOG("MIDR ctrl: 丢弃 PEER_REJECT —— 本机并未朝 %pI4 发建连请求（防伪判据）",
 				 &msg.requester_transport);
 			return;
 		}
 
-		zlog_warn("midr_ctrl: %pI4 拒绝了本机的 %s（rid %pI4），提前死心：停止重传并拆除半边会话（拒绝原因见对端日志）",
+		zlog_info("MIDR ctrl: %pI4 拒绝了本机的 %s（rid %pI4），提前死心：停止重传并拆除半边会话（拒绝原因见对端日志）",
 			  &msg.requester_transport,
 			  midr_ctrl_msg_type_str(req_type), &msg.requester_rid);
 		midr_ctrl_drop_pending(mi, msg.requester_transport, req_type);
@@ -1423,7 +1490,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 	case MIDR_CTRL_MEMBER_LIST_RESP:
 		/* 列表交换已迁 TCP; 收到 UDP 列表报文多半来自旧版本节点 (混跑不
 		 * 兼容, 既定决策)。留此提示便于将来误用混版本时定位。 */
-		MIDR_LOG("midr_ctrl: 忽略 UDP 列表报文 type=%s —— 列表交换已迁 TCP (旧版本节点?)",
+		MIDR_LOG("MIDR ctrl: 忽略 UDP 列表报文 type=%s —— 列表交换已迁 TCP (旧版本节点?)",
 			 midr_ctrl_msg_type_str(buf[1]));
 		break;
 	case MIDR_CTRL_ANNOUNCE:
@@ -1439,7 +1506,7 @@ static void midr_ctrl_udp_recv(struct event *t)
 		midr_nds_learn_requester(bgp, msg.requester_rid,
 					 (as_t)ntohl(msg.requester_asn),
 					 msg.requester_transport);
-		MIDR_FLOW_LOG("midr_ctrl: ANNOUNCE from %pI4 — noted for PM source validation",
+		MIDR_FLOW_LOG("MIDR ctrl: ANNOUNCE from %pI4 — noted for PM source validation",
 			  &msg.requester_transport);
 		break;
 	default:
@@ -1459,14 +1526,14 @@ void midr_ctrl_init(struct bgp *bgp)
 	mi->ctrl_sock = -1;
 	mi->ctrl_pending = list_new();
 
-	/* 开 TCP 列表交换通道 (监听失败仅 warn)。先于 UDP 建立, 使二者互不依赖
+	/* 开 TCP 列表交换通道 (监听失败记 err)。先于 UDP 建立, 使二者互不依赖
 	 * ——UDP bind 失败的早返回不应连带跳过 TCP。 */
 	midr_ctrl_tcp_init(bgp);
 
 	sock = socket(AF_INET, SOCK_DGRAM, 0);
 	if (sock < 0) {
-		zlog_warn("midr_ctrl: UDP socket() failed: %s",
-			  safe_strerror(errno));
+		zlog_err("MIDR ctrl: UDP socket() failed: %s",
+			 safe_strerror(errno));
 		return;
 	}
 	sockopt_reuseaddr(sock);
@@ -1475,8 +1542,8 @@ void midr_ctrl_init(struct bgp *bgp)
 	sa.sin_addr.s_addr = htonl(INADDR_ANY);
 	sa.sin_port = htons(MIDR_CTRL_UDP_PORT);
 	if (bind(sock, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-		zlog_warn("midr_ctrl: UDP bind(:%u) failed: %s",
-			  MIDR_CTRL_UDP_PORT, safe_strerror(errno));
+		zlog_err("MIDR ctrl: UDP bind(:%u) failed: %s",
+			 MIDR_CTRL_UDP_PORT, safe_strerror(errno));
 		close(sock);
 		return;
 	}
@@ -1485,7 +1552,7 @@ void midr_ctrl_init(struct bgp *bgp)
 	event_add_read(bm->master, midr_ctrl_udp_recv, bgp, sock,
 		       &mi->t_ctrl_read);
 
-	MIDR_LOG("midr_ctrl: peer-request UDP channel on :%u",
+	MIDR_LOG("MIDR ctrl: peer-request UDP channel on :%u",
 		  MIDR_CTRL_UDP_PORT);
 }
 
@@ -1596,8 +1663,8 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 	int ret;
 
 	if (asn == 0) {
-		zlog_warn("midr_ctrl: skipping %pFX — ASN not yet known",
-			  &entry->node_id);
+		MIDR_LOG("MIDR ctrl: skipping %pFX — ASN not yet known",
+			 &entry->node_id);
 		return;
 	}
 
@@ -1615,7 +1682,7 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 	 */
 	if (entry->node_id.family == AF_INET &&
 	    midr_nds_is_session_excluded(bgp, entry->node_id.u.prefix4)) {
-		MIDR_LOG("midr_ctrl: %pFX 在会话排除名单中，跳过自动建连",
+		MIDR_LOG("MIDR ctrl: %pFX 在会话排除名单中，跳过自动建连",
 			 &entry->node_id);
 		return;
 	}
@@ -1654,10 +1721,10 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 			if (midr_nds_peer_is_overlay(occupant)) {
 				/* MIDR 自己的会话，正常复用（沉默）。 */
 			} else if (occupant->afc[AFI_BGP_LS][SAFI_BGP_LS]) {
-				MIDR_LOG("midr_ctrl: %pFX transport 地址由已激活 LS 的运维会话占用，借用其为 LS 通道",
+				MIDR_LOG("MIDR ctrl: %pFX transport 地址由已激活 LS 的运维会话占用，借用其为 LS 通道",
 					 &entry->node_id);
 			} else {
-				zlog_warn("midr_ctrl: %pFX 的 transport 地址被一条未激活 link-state 的运维会话占用，LS 邻接不可用；请在原生配置为该邻居激活 link-state",
+				zlog_warn("MIDR ctrl: %pFX 的 transport 地址被一条未激活 link-state 的运维会话占用，LS 邻接不可用；请在原生配置为该邻居激活 link-state",
 					  &entry->node_id);
 			}
 			return;
@@ -1678,23 +1745,23 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 			midr_node_established_peer(bgp, &entry->node_id);
 
 		if (reachable && reachable->afc[AFI_BGP_LS][SAFI_BGP_LS]) {
-			MIDR_LOG("midr_ctrl: %pFX already reachable via existing LS session (router-id match) — skip duplicate transport peering",
+			MIDR_LOG("MIDR ctrl: %pFX already reachable via existing LS session (router-id match) — skip duplicate transport peering",
 				 &entry->node_id);
 			return;
 		}
 		if (reachable)
-			MIDR_LOG("midr_ctrl: %pFX 有现成会话但未激活 LS，另建 transport overlay 会话以承载拓扑",
+			MIDR_LOG("MIDR ctrl: %pFX 有现成会话但未激活 LS，另建 transport overlay 会话以承载拓扑",
 				 &entry->node_id);
 	}
 
 	ret = peer_remote_as(bgp, &su, NULL, &asn, AS_EXTERNAL, NULL);
 	if (ret != 0) {
-		zlog_warn("midr_ctrl: peer_remote_as(%pFX AS %u) failed: %d",
+		zlog_warn("MIDR ctrl: peer_remote_as(%pFX AS %u) failed: %d",
 			  &entry->node_id, asn, ret);
 		return;
 	}
 
-	MIDR_FLOW_LOG("midr_ctrl: peering initiated with %pFX AS %u",
+	MIDR_FLOW_LOG("MIDR ctrl: peering initiated with %pFX AS %u",
 		  &entry->node_id, asn);
 
 	/* 整形成 overlay 会话（multihop + update-source + 只载 BGP-LS），
@@ -1746,7 +1813,7 @@ static void midr_try_disconnect(struct bgp *bgp,
 			midr_nds_ledger_lookup(bgp, locator.u.prefix4);
 
 		if (led && led->reason == MIDR_SESSION_MANUAL) {
-			zlog_warn("midr_ctrl: %pFX（%pI4）的会话是运维手配（台账 MANUAL），跳过自动拆除——要拆请用 no midr session",
+			zlog_warn("MIDR ctrl: %pFX（%pI4）的会话是运维手配（台账 MANUAL），跳过自动拆除——要拆请用 no midr session",
 				  &entry->node_id, &locator.u.prefix4);
 			return;
 		}
@@ -1773,12 +1840,12 @@ static void midr_try_disconnect(struct bgp *bgp,
 	 * 旧 PEER_FLAG_CONFIG_NODE 守卫不可用：peer_remote_as 对谁都置它、区分不了。
 	 */
 	if (!midr_nds_peer_is_overlay(peer)) {
-		MIDR_LOG("midr_ctrl: %pFX locator 命中运维会话，拒拆（保护 underlay）",
+		MIDR_LOG("MIDR ctrl: %pFX locator 命中运维会话，拒拆（保护 underlay）",
 			 &entry->node_id);
 		return;
 	}
 
-	MIDR_LOG("midr_ctrl: removing peer %pFX (node gone)", &entry->node_id);
+	MIDR_LOG("MIDR ctrl: removing peer %pFX (node gone)", &entry->node_id);
 	peer_delete(peer);
 }
 
@@ -1823,7 +1890,7 @@ void midr_mark_topology(struct bgp *bgp, const struct midr_node_entry *entry)
 	(void)bgp;
 	/* Stub: record a qualifying connection into the topology graph.
 	 * Real topology-graph bookkeeping lands in a later phase. */
-	MIDR_LOG("midr_ctrl: mark topology connection to %pFX (group %u) (stub)",
+	MIDR_LOG("MIDR ctrl: mark topology connection to %pFX (group %u) (stub)",
 		   &entry->node_id, entry->group_id);
 }
 

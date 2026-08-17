@@ -147,6 +147,40 @@ sudo docker exec clab-midr-join-newnode vtysh -c "conf t" -c "router bgp 65099" 
 
 轮 A=5 台 JOIN、轮 B=3 台 CREATE：真 CL 的成员数分界线双向钉死。
 
+## 4.5 看 MIDR 日志：级别与分流（2026-08-17 小整理批后）
+
+**先记两句话**：**级别**决定这条日志够不够格写出去，**频道**（`debug bgp midr [discovery]`）
+只管 `debug` 那一档——`warn/info/err` 是裸调的，**开不开频道都照出**。
+
+**默认级别（不开 debug）就能看到**这些关键状态迁移，排查先看它们，多数问题不必开 debug：
+入群/建群/换组、当选/卸任代表、挂靠建立与切换、死心与被拒、bootstrap failover 换台、
+脱离骨干网、活引导不足降级。看不到的是"收到一份名单""登记一笔台账""第几次重传"
+这类过程细节——那些要 `debug bgp midr`（通用）或 `debug bgp midr discovery`（分层发现流程）。
+
+**要把 MIDR 日志单独捞出来**，别事后 grep，FRR 原生支持实时分流：
+
+```
+log filter-text MIDR                               ← 立文本过滤器（上限 100 条 / 每条 80 字符）
+log filtered-file /var/log/frr/midr.log debugging  ← 命中的实时写进这个独立文件
+show logging filter-text                           ← 看当前有哪些过滤器
+clear log filter-text                              ← 清空
+```
+
+⚠ **这个独立文件里到底有什么**（`lib/log_filter.c:126` 只对 debug 级过滤，别误以为"只有 MIDR"）：
+
+| 内容 | 进不进 |
+|---|---|
+| debug 级、命中 `MIDR` | ✅ 进 |
+| debug 级、没命中（BGP 原生 updates/fsm 等） | ❌ 丢掉 —— **这正是想要的效果** |
+| err / warn / info（**不论是 MIDR 的还是 BGP 原生的**） | ✅ **无条件全进** |
+
+FRR 这么设计是对的：告警不该因为你设了个过滤器就被漏看。所以准确的收益是
+**把最大的噪声源（别人的 debug）挡在门外**，得到一个"MIDR 调试专用、但保留全局告警"的文件。
+
+另两点边界：① 过滤器**全 daemon 生效**；② 它只做分流、不产生日志——MIDR 的 debug 仍要先
+`debug bgp midr` 打开才存在。全部 MIDR 日志前缀已统一为大写 `MIDR`（82 条小写的已改），
+`log filter-text MIDR` 才捞得全。判档口径见 `docs/decisions/midr-log-levels-and-channels.md`。
+
 ## 5. 坑（本手册成文时踩过的）
 
 1. **ping 链路地址会假通**：容器 default 路由走 docker 管理桥（172.20.20.1 经宿主转发），

@@ -61,7 +61,7 @@ sleep 2
 vty -c "configure terminal" -c "router bgp 65099" -c "midr group-id 1"
 sleep 3
 
-if tail -n +"$lines_before" "$LOG" | grep -q "midr_ctrl: ${TARGET_RID}/32 在会话排除名单中，跳过自动建连"; then
+if tail -n +"$lines_before" "$LOG" | grep -q "MIDR ctrl: ${TARGET_RID}/32 在会话排除名单中，跳过自动建连"; then
     pass "reconvergence skipped $TARGET_RID as expected (still excluded)"
 else
     fail "expected 'skipped $TARGET_RID' log line not found — exclusion did not survive reconvergence"

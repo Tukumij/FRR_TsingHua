@@ -35,7 +35,7 @@ int midr_store_init(void)
 		       "    rid       TEXT NOT NULL,"
 		       "    last_seen INTEGER NOT NULL"
 		       ");") != 0) {
-		zlog_warn("midr_store: failed to create midr_bootstrap_seed table");
+		zlog_err("MIDR store: failed to create midr_bootstrap_seed table");
 		return -1;
 	}
 
@@ -68,7 +68,7 @@ void midr_store_seed_save(const char *transport, uint32_t asn, const char *rid,
 	}
 
 	if (db_run(ss) != SQLITE_OK)
-		zlog_warn("midr_store: seed save for %s failed", transport);
+		zlog_warn("MIDR store: seed save for %s failed", transport);
 
 	db_finalize(&ss);
 }
