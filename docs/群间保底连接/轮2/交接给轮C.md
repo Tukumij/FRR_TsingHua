@@ -10,13 +10,16 @@
 |---|---|
 | 批 0 / 1 / 1.5 / 2 / 3 / 4 | `7564d96` `0d0d196` `40b0c24` `b26b67b` `ce2b5c2` `d442c1b` |
 | 批 5a（+D 修）/ 5b / 5c | `20df746`（`0810e21`）/ `2d2ca3f` / `7cc4dda`（+`5ce03f2` `6a5dc5e`） |
-| **批 6** | **`78930e7`**（挂靠链小专题）／**`1afb374`**（保活验证 + 全灭实验 + 拉不回修复）／**`63e3369`**（收尾回归 + 影响备忘） |
+| **批 6** | **`78930e7`**（挂靠链小专题）／**`1afb374`**（保活验证 + 全灭实验 + 拉不回修复）／**`63e3369`**（收尾回归 + 影响备忘）／`07e4625`（收尾校准：总纲·体检表·CLAUDE.md·回归手册）／`de9e01a`（修 teardown 跨容器杀 bgpd）／`98536ce`（更正保活结论：keepalive 与 expire 是一对） |
 
-批 6 三块产出，各自的权威记录：
+批 6 产出与权威记录（六笔提交对应四份文档）：
 
-- **代码**：挂靠链两个缺口（活引导名单参与挑台 / 挑台跳过 MANUAL 边）→ `批次记录/批6-挂靠链小专题.md`；实验挖出的"全灭后拉不回"洞与修法 → `批次记录/问题/待拍板-全灭后拉不回.md`。
-- **实验**：④ 保活验证 + 挂靠全灭实验 → `批次记录/批6-保活验证与全灭实验.md`（含喂给对接轮 4/5 的删定时器决策数据）。
-- **回归**：12 lab + netns cl-test → `批次记录/批6-回归结果.md`。
+| 内容 | 提交 | 权威记录 |
+|---|---|---|
+| 挂靠链两个缺口（活引导名单参与挑台 / 挑台跳过 MANUAL 边） | `78930e7` | `批次记录/批6-挂靠链小专题.md` |
+| ④ 保活验证 + 挂靠全灭实验 + **实验挖出的"全灭后拉不回"洞与修法** | `1afb374` | `批次记录/批6-保活验证与全灭实验.md`（含喂对接轮 4/5 的删定时器数据）＋ `批次记录/问题/待拍板-全灭后拉不回.md` |
+| 12 lab + netns cl-test 回归、**teardown 跨容器杀 bgpd 的坑** | `63e3369` `de9e01a` | `批次记录/批6-回归结果.md` |
+| 收尾校准（总纲·体检表·CLAUDE.md·回归手册）与保活结论更正 | `07e4625` `98536ce` | 各文档就地留痕 |
 
 ## 二、轮 C 要做什么
 
@@ -30,7 +33,7 @@
 
 **A. 动他代码（计数项）**：① `midr_ctrl_connect` 加原因入参波及他 ANCHOR 分支那行；② 排除名单换 router-id 键（动他交付的持久排除机制 `c7b77315`）；③ 删 `bgp_midr_ctrl.c:983` 那处 `learn_requester` 调用。→ **7+3**，批 5b/5c/批 6 无新增。
 
-**B. 动他的测试脚手架（配置行/脚本，非计数项）**：① `bgpd-newnode.conf` 补 `router-id`；② cl-test 十份 + pm-test 两份补 `distribute`（**原因要说清**：此前全靠 `bgp_ls_originate_bgp_node()` 里"MIDR 节点无视开关照发"的旁路，5b 恢复原生判据后不补就全灭）；③ **`check_result.sh` 弱判据修**（attempted → 实查 Established，批 6）；④ **`bgpd-g1a.conf` / `bgpd-g1b.conf` 改角色**（批 6：g1a 删已失效的 `group-id`/`role group-rep` 与 3 行 `midr rep group`、g1b 改任群 1 代表——**批 1.5 删 `midr rep group` 命令时漏改了 cl-test 这份 conf**）。
+**B. 动他的测试脚手架（配置行/脚本，非计数项）**：① `bgpd-newnode.conf` 补 `router-id`；② cl-test 十份 + pm-test 两份补 `distribute`（**原因要说清**：此前全靠 `bgp_ls_originate_bgp_node()` 里"MIDR 节点无视开关照发"的旁路，5b 恢复原生判据后不补就全灭）；③ **`check_result.sh` 弱判据修**（attempted → 实查 Established，批 6）；④ **`bgpd-g1a.conf` / `bgpd-g1b.conf` 改角色**（批 6：g1a 删已失效的 `group-id`/`role group-rep` 与 3 行 `midr rep group`、g1b 改任群 1 代表——**批 1.5 删 `midr rep group` 命令时漏改了 cl-test 这份 conf**）；⑤ **`teardown.sh` 修跨容器误杀**（批 6：原 `ip netns exec ... pkill -f bgpd` 会把所有 docker 容器里的 bgpd 一起杀光，改用 `ip netns pids` 限定范围——**这个坑值得单独跟他说一声**，全案 `批次记录/批6-回归结果.md` §三）。
 
 **C. 事实告知 / 建议**：引导节点上 **CL 被短路**（带 BOOTSTRAP 位不收 I-3、不执行 I-7——若 CL 算法隐含"每节点都跑 CL"请知悉）；台账家规四条优先级 + 回配按同群记 SAME_GROUP 那一刀；占位路删除与 rid=0 语义变化；**CL 双查回落分支成死代码**（`bgp_midr_cl.c:204-211`）；**gid 撞号建议 + 两条约束**；`bgp_midr_cl.c` 里他那 18 条日志的分级建议；`bgp_midr_cl.c:591` 删 isempty（我方 07-18 接线代码，顺带一句）。
 
@@ -52,6 +55,6 @@
 
 ## 五、环境现状（可直接用）
 
-- **backbone（15 容器）**：跑批 6 最终二进制。r1 群 1 / r2 群 2 / z1 群 3 三台代表各挂 2 台引导；m1a/m1b 群 1、m2a 群 2；b1–b5 专职引导；**z2 停机**。r1 容器内 `/etc/frr/frr.conf` 留了一行 `debug bgp midr`（实验用，**未进仓库**）。
-- **12 lab（12 容器）**：本轮 `--reconfigure` 重建过网络 + netem，已灌最终二进制。g1a = 纯引导，群 1 无代表（既定），newnode 停在自建群 4。
-- **netns cl-test**：已 teardown，宿主 frr 已恢复 `active`。
+- **backbone（15 容器）**：跑批 6 最终二进制。r1 群 1 / r2 群 2 / z1 群 3 三台代表各挂 2 台引导；m1a/m1b 群 1、m2a 群 2；b1–b5 专职引导；**z2 停机**。⚠ **r1 与 r2** 的容器内 `/etc/frr/frr.conf` 各留了一行 `debug bgp midr`（实验用，**未进仓库**——宿主那份已 `git checkout` 还原，靠 bind mount 换 inode 使容器保留）。
+- **12 lab（12 容器）**：本轮 `--reconfigure` 重建过网络 + netem，已灌最终二进制。g1a = 纯引导、群 1 无代表（既定）；**newnode 停在自建群 4 并自任代表、挂着 g1a 一台**（回归留下的终态，不必清）。
+- **netns cl-test**：已 teardown，宿主 frr 已恢复 `active`。⚠ **conf 已改**：`g1a` 专职引导、**群 1 代表改由 `g1b` 担任**（§三-B④），下次跑测试别按旧拓扑理解。
