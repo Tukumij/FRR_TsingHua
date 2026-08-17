@@ -137,7 +137,7 @@ grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
 
 | # | 坑 | 症状 | 解法 |
 |---|----|------|------|
-| 1 | **宿主机 FRR 服务在跑** | cl-test 全部 BGP 会话建不起来（`nexthop_set failed … resetting connection`），g1a 只回 1 成员 → CREATE | `systemctl stop frr` 再跑。机理：`-Z` 并不阻止 bgpd 连 zebra（`bgp_zebra_init` 无条件连 `/var/run/frr/zserv.api`），unix socket 穿 netns，连上宿主 zebra 拿到宿主接口表 → `bgp_zebra.c` 的 `zclient_num_connects ? false : true` 裁决行判死。队友机器无常驻 FRR 所以他们能过 |
+| 1 | **宿主机 FRR 服务在跑** | cl-test 全部 BGP 会话建不起来（`nexthop_set failed … resetting connection`），g1a 只回 1 成员 → CREATE | `systemctl stop frr` 再跑。**完整机理（08-18 补，原先只有结论）**：① **netns 只隔离网络、不隔离文件系统**；② 而 bgpd↔zebra 靠 unix socket **`/var/run/frr/zserv.api`——那是个文件路径，不是网络端口**；③ 于是 9 个 netns 里的 bgpd 全去连**宿主那一个** socket，netns 拦不住（`-Z` 也拦不住：`BGP_OPT_NO_ZEBRA` 全树仅一处检查、连接初始化不看它，**名不副实**）；④ 宿主 FRR 在跑时那头就是宿主 zebra，bgpd 拿到**宿主的**接口表（里面没有 ns-* 的 veth）→ 邻居地址查不到接口 → `bgp_zebra.c:849` 判死。**⑤ 停掉之后为什么就好了**：同一行判据 `zclient_num_connects ? false : true` 走另一分支——**"从没连过 zebra，查不到接口是正常的" → 放行**（源码注释原意）。**注意不是"bgpd 改用自己的接口表"**，它压根没有接口表：TCP 连接由内核完成、本端 IP 由 `getsockname()` 给，只有"哪块网卡"非 zebra 不可，而那个为 NULL 恰恰就是免检条件。队友机器无常驻 FRR 所以他们不撞这条（**但 `% Invalid value` 噪声他们照样有**，见下方坑 12） |
 | 2 | run_test.sh 接管道 | 命令看似永不结束 | 后台 bgpd 持 stdout；别接管道，改轮询日志 |
 | 3 | teardown 删日志 | 复盘时日志没了 | `teardown.sh` 末行 `rm logs/*.log`——先存档再 teardown |
 | 4 | rattan gnu 版 glibc 不兼容 | `GLIBC_2.32 not found` | 用 musl 静态版 |
@@ -148,6 +148,7 @@ grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
 | 9 | **bgpd.db 全局共享** | 种子表跨实例/跨轮污染，自举误触发 | 9 实例 + 宿主 FRR 共用 `/var/lib/frr/bgpd.db` 的 `midr_bootstrap_seed`；测完清：`sqlite3 /var/lib/frr/bgpd.db 'DELETE FROM midr_bootstrap_seed;'` |
 | 10 | **`test_session_exclude.sh` 调裸 `vtysh`** | 命令全报错，测试必失败 | 裸 `vtysh` 命中系统 `/usr/bin/vtysh`——那是 apt 装的官方 FRR（10.5.0），**不含 MIDR 任何命令**。跑前把仓库 vtysh 前置进 PATH：`PATH=<repo>/frr/vtysh/.libs:$PATH`（同"换二进制要连 vtysh 一起换"的机制：vtysh 自带编译期命令表，解析不过就不转发给 bgpd） |
 | 11 | **三个测试顺序不能反** | `test_leave_rejoin.sh` 必失败 | `test_session_exclude.sh` 的 Step 2 会把 `config_group_id` 设成 1，而"配置群号非 0 就忽略 LEAVE"是既有语义，反着跑 leave_rejoin 永远等不到退群。顺序固定：`run_test.sh` → `test_leave_rejoin.sh` → `test_session_exclude.sh` |
+| 12 | **启动时刷十几条 `% Invalid value`** —— **良性噪声，不必理会**（08-18 查清，定为不修） | 看着像 link-state 那段配置整段灌失败（位置正好夹在 `distribute` 与 `midr transport-address` 之间），实际**测试照过** | **是假报错**：`neighbor <IP> activate` 该干的全干成了（可查 `show bgp neighbors <IP>` 里 `Address Family Link-State Link-State: advertised and received`），只是它在函数末尾要向 zebra 注册 LS 数据库（`bgpd.c:2762`），无 zebra 必然失败并 `return -1`，而 `-1` == `BGP_ERR_INVALID_VALUE`。失败的那步用途是"从 ISIS/OSPF 收 IGP 拓扑"，**MIDR 用不上**（我们的 LS 自己 originate）。条数 = 该节点 `activate` 条数（每条都重试都失败）。⚠ **别把它当配置问题查**（08-17 白查过一轮）；也别把真实的 activate 失败混进来——两者症状一样。根因与四条修法见 `docs/排查-cl-test启动刷Invalid-value.md` |
 
 ## 5. 与 TsingHua 10 节点 clab 老回归的关系
 
