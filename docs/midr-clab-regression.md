@@ -51,6 +51,19 @@ done
 sudo docker exec clab-midr-join-newnode md5sum /usr/lib/frr/bgpd   # 应与本地 .libs/bgpd 一致
 ```
 
+**⚠ md5 一致 ≠ 换成功，必须再核一次进程**（2026-08-18 实撞）：漏掉上面那个 `-u root` 时，
+`frrinit.sh restart` 会静默失败（`Only users having EUID=0 can start/stop daemons`，exit 1），
+于是**文件是新的、跑的还是旧进程**，md5 自检照样通过——差点拿旧二进制跑完一整轮回归。
+
+```bash
+# 核对进程真换了：etimes = 已运行秒数，刚重启应是两位数；超过 300s 的就是没换成功
+for c in $(sudo docker ps --format '{{.Names}}' | grep -E '^clab-midr-(join|backbone)-'); do
+  e=$(sudo docker exec "$c" ps -o etimes= -C bgpd 2>/dev/null | head -1 | tr -d ' ')
+  [ "${e:-99999}" -gt 300 ] && echo "⚠ ${c#clab-} 未重启成功（bgpd 已运行 ${e}s）"
+done
+echo "核对完毕（无 ⚠ 输出 = 全部在跑新二进制）"
+```
+
 部署后自检（顺序做）：
 
 ```bash
@@ -109,6 +122,16 @@ sudo docker exec clab-midr-join-newnode vtysh -c "debug bgp midr"
 > 轮 B 验的是"5 台 JOIN / 3 台 CREATE 的分界线"，**依赖已遗弃的 join 实验**（见 §3 抬头）。
 > 要恢复它，得给拓扑**加一台低延迟的群 1 成员**（补上 g1a 退出后空出的那一席）——同 cl-test 的处境，
 > 记档第 27 条。下面内容留档备查。
+>
+> ⚠ **2026-08-18 追加：下面这套判据里的数字已随 JOIN 阈值封顶变化，恢复轮 B 时必须重写。**
+> 入群阈值不再是固定 5，而是 `min(5, 已知同群成员数)`（合并 zhc `b9cc37d0`，修"群长不出来"），
+> 所以日志里"仅 N/**5** 条好链路"这个写法不会再出现，变成"仅 N/**min(5,成员数)** 条好链路（认识 M 个成员）"。
+> **但轮 B 这个场景本身早就走不到了**——它依赖 newnode 能选中群 1，而 g1a 收敛成纯引导后群 1 无代表、
+> 压根不在目录里，选不到；判据失效的**首因是这个，不是封顶**（别只按封顶去重写）。
+> **同日 12 lab 实测顺带确认：轮 A 的终局仍是 `CREATE 新群 4`，封顶没有改变它**——卡点是次优群
+> rtt 25ms 超 20ms 门槛、好链路数为 **0**（日志：`群 2 仅 0/3 条好链路（认识 3 个成员，最差 rtt=25354 us）`），
+> 阈值从 5 降到 3 也救不了 0。**群生长与 CREATE 两条路现由 netns 侧 `midr-test/cl-test/growth-test/`
+> 覆盖**（1/1→2/2→3/3 逐个入群），恢复本轮前先想清楚它还要验什么。
 
 ```bash
 # 群 1 减员到 3 台 —— 容器内停 FRR（"软件死机"）。

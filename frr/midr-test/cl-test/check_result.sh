@@ -48,7 +48,7 @@ if grep -qE "MIDR CL: MEMBER_PROBE_DONE → JOIN 群|JOIN group" "$newnode_log" 
     echo "  PASS: newnode JOIN group $group  ✓"
 elif grep -qE "MIDR CL:.*CREATE 新群" "$newnode_log" 2>/dev/null; then
     group=$(grep -oP "CREATE 新群 \K[0-9]+" "$newnode_log" 2>/dev/null | tail -1 || echo "?")
-    echo "  INFO: newnode CREATE new group $group (EWMA not converged yet or < 5 good links)"
+    echo "  INFO: newnode CREATE new group $group (EWMA 未收敛，或好链路数不到阈值——阈值自 JOIN 封顶起是 min(5, 已知成员数)，不再是固定 5)"
 else
     echo "  PENDING: no CL decision yet (increase --timeout or check logs)"
 fi

@@ -36,6 +36,21 @@ for ns in $(ip netns list | awk '/^ns-/{print $1}'); do ip netns del "$ns"; done
 | 顺带覆盖 | TCP 列表交换、learn_requester/ANNOUNCE、真实 PM 探测链 | I-1 键约定（node_id 建 ctx→transport 探测）、EWMA |
 | 耗时 | ≈190s（两段 60s EWMA 热身是硬等待） | 限时自定（90–100s 够） |
 
+**⊕ 2026-08-18 起 cl-test 目录下另有两套子测试**（合并 zhc change-2 增量带入，各自**独立拓扑、独立
+netns 前缀与子网**，与主 cl-test 互不干扰，可单独跑）：
+
+| | growth-test | isolation-test |
+|---|---|---|
+| 验什么 | **群能不能从零长大**：JOIN 阈值封顶 `min(5, 已知成员数)` | **会话全断能不能自救**：零会话去抖 → ISOLATED → RECONNECT → 重走 join |
+| 拓扑 | `ns-gr-*` / 10.20.x.x，5 节点：引导 b + 群 1 代表 r + 顺序加入的 j1/j2/j3 | `ns-iso-*` / 10.30.x.x，4 节点：引导 a + 单节点群代表 d/e + 加入者 f |
+| 怎么跑 | `cd growth-test && ./run_test.sh`（≈7 min） | `cd isolation-test && ./run_test.sh`（≈6 min，含 60s 去抖窗） |
+| 判 PASS | j1/j2/j3 依次 `JOIN 群 1（1/1 → 2/2 → 3/3 条好链路）`，群从 1 人长到 4 人 | 四个 Phase 全过：join+anchor → 判孤岛 → 重联引导 → 兜底 CREATE |
+| ⚠ 前置 | 同主 cl-test（停宿主 FRR、清 `bgpd.db` 种子表、跑前清旧日志） | 同左；另外它**依赖 JOIN 封顶**（d/e 都是单节点群，封顶前 f 根本 JOIN 不了） |
+
+> **两套的 conf 与原版不同，别照 zhc 仓库的版本覆盖**：我方拆了"引导 / 群代表"兼任（角色硬互斥）、
+> 删了已废的 `midr rep group`、给 `midr bootstrap` 补了必选 `router-id`、非引导节点补了
+> `distribute bgp-fabric-link-state`。适配全案见 `docs/群间保底连接/轮C/审查-change2增量-逐commit.md` §三。
+
 ## 2. cl-test 详解
 
 ### 2.1 拓扑与角色
@@ -149,6 +164,8 @@ grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
 | 10 | **`test_session_exclude.sh` 调裸 `vtysh`** | 命令全报错，测试必失败 | 裸 `vtysh` 命中系统 `/usr/bin/vtysh`——那是 apt 装的官方 FRR（10.5.0），**不含 MIDR 任何命令**。跑前把仓库 vtysh 前置进 PATH：`PATH=<repo>/frr/vtysh/.libs:$PATH`（同"换二进制要连 vtysh 一起换"的机制：vtysh 自带编译期命令表，解析不过就不转发给 bgpd） |
 | 11 | **三个测试顺序不能反** | `test_leave_rejoin.sh` 必失败 | `test_session_exclude.sh` 的 Step 2 会把 `config_group_id` 设成 1，而"配置群号非 0 就忽略 LEAVE"是既有语义，反着跑 leave_rejoin 永远等不到退群。顺序固定：`run_test.sh` → `test_leave_rejoin.sh` → `test_session_exclude.sh` |
 | 12 | **启动时刷十几条 `% Invalid value`** —— **良性噪声，不必理会**（08-18 查清，定为不修） | 看着像 link-state 那段配置整段灌失败（位置正好夹在 `distribute` 与 `midr transport-address` 之间），实际**测试照过** | **是假报错**：`neighbor <IP> activate` 该干的全干成了（可查 `show bgp neighbors <IP>` 里 `Address Family Link-State Link-State: advertised and received`），只是它在函数末尾要向 zebra 注册 LS 数据库（`bgpd.c:2762`），无 zebra 必然失败并 `return -1`，而 `-1` == `BGP_ERR_INVALID_VALUE`。失败的那步用途是"从 ISIS/OSPF 收 IGP 拓扑"，**MIDR 用不上**（我们的 LS 自己 originate）。条数 = 该节点 `activate` 条数（每条都重试都失败）。⚠ **别把它当配置问题查**（08-17 白查过一轮）；也别把真实的 activate 失败混进来——两者症状一样。根因与四条修法见 `docs/排查-cl-test启动刷Invalid-value.md` |
+
+| 13 | **`ip netns exec <ns> pkill -f bgpd` 会杀光所有容器里的 bgpd**（08-15 主 teardown 实撞，08-18 在 zhc 新写的两套子测试 teardown 里**复发**） | 跑完一次 netns 测试，宿主上所有 clab 容器的 bgpd 集体消失，且**毫无提示** | `ip netns exec` **只切网络命名空间、不切 PID 命名空间**，pkill 看到的是宿主整张进程表。正解 = `for pid in $(ip netns pids "$ns"); do kill -9 "$pid"; done`。三处 teardown（主 cl-test、growth-test、isolation-test）现已全部改成这个写法——**新写 teardown 时照抄，别再写 pkill** |
 
 ## 5. 与 TsingHua 10 节点 clab 老回归的关系
 

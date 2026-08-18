@@ -588,8 +588,26 @@ bool midr_discovery_should_peer(struct bgp *bgp,
 	 * 邻居——否则下一次发现/重收敛会把它悄悄连回来，运维命令形同虚设。
 	 * 键 = router-id（08-11 批 2 由 locator 换来，见排除名单节头注释）。 */
 	if (entry->node_id.family == AF_INET &&
-	    midr_nds_is_session_excluded(bgp, entry->node_id.u.prefix4))
+	    midr_nds_is_session_excluded(bgp, entry->node_id.u.prefix4)) {
+		/*
+		 * 留痕（08-18 新增）：排除是运维显式下的指令，它在**群内这条路**
+		 * 生效时原先一点痕迹都不留——`midr_ctrl_connect()` 里那条"跳过自动
+		 * 建连"只覆盖不过本函数的路径（群间 ANCHOR / 骨干 / 挂靠），而群内
+		 * 重收敛在本函数就被静默滤掉了，运维与排查都只能靠"会话没建成"反推。
+		 *
+		 * 级别 info（运维不必动手，但该看得见自己的拉黑在起作用）。
+		 * ⚠ 频率：本函数最高频的调用点是收包路径 `midr_nds_on_node_nlri`，
+		 * 而当下它的频率是 MIDR keepalive 撑出来的（每 5s 重发一轮 Node
+		 * NLRI）——所以被排除的节点只要还活着，这条就每 5s 一条。属**过渡态**：
+		 * keepalive + expire 已排期删除（轮 4/5，批 6 保活实验已验证 BGP 自带
+		 * 保活足够），删后 NLRI 只在真变化时才发；再往后节点表换第二组的
+		 * upsert 回调供数，其语义本就是事件驱动的。届时这条自然降为低频，
+		 * **不需要回头改级别**。正常运行时被排除节点数为 0，本条不打。
+		 */
+		zlog_info("MIDR 会话排除：router-id %pI4 在排除名单中，群内自动建连跳过它（运维 no midr session 生效中）",
+			  &entry->node_id.u.prefix4);
 		return false;
+	}
 
 	return true;
 }
@@ -1530,6 +1548,70 @@ static void midr_join_rep_probe_done_cb(struct event *t)
  * Periodic-sync timer: hand the global view to CL for a full re-evaluation
  * on a fixed cadence (independent of probe/membership events).
  */
+/* Count established sessions carrying the BGP-LS AF -- group members and
+ * anchor connections alike, both use it, so this one count covers "any
+ * working MIDR session" regardless of which kind.
+ *
+ * ⚠ 判据绑在 BGP-LS 地址族上：迁 MIDR-LS 那一批要跟着换族，否则全网会被数成
+ * 零会话、误判孤岛。（别改成认 PEER_FLAG_MIDR_OVERLAY：运维静态配的 LS 会话
+ * 不带这个标记，会被漏数。） */
+static unsigned int midr_established_session_count(struct bgp *bgp)
+{
+	struct peer *peer;
+	struct listnode *node;
+	unsigned int count = 0;
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
+		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
+			continue;
+		if (peer->connection->status == Established)
+			count++;
+	}
+	return count;
+}
+
+/*
+ * Debounced isolation detection (MIDR_TRIGGER_ISOLATED). PERIODIC_SYNC's own
+ * LEAVE judgement only looks at known adjacent members of the local group,
+ * which is trivially empty -- and therefore always "stay" -- for a node that
+ * has lost every session; it never notices total isolation. This is a
+ * separate check for exactly that gap.
+ *
+ * Skipped outside steady state (no group yet, or a join still in progress)
+ * since a transient zero-session count there is expected, not a failure.
+ * 顺带效果：引导节点群号恒 0，第一道守卫即跳过——引导不入群，自然也谈不上
+ * 失联自救（与 ⑧=A 第四守卫同向，不必另设防）。
+ */
+static void midr_isolation_check(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+
+	if (mi->local_group_id == 0 || mi->join_phase != MIDR_JOIN_IDLE) {
+		mi->isolated_ticks = 0;
+		return;
+	}
+
+	if (midr_established_session_count(bgp) > 0) {
+		mi->isolated_ticks = 0;
+		return;
+	}
+
+	mi->isolated_ticks++;
+	if (mi->isolated_ticks < MIDR_ISOLATION_DEBOUNCE_TICKS) {
+		MIDR_LOG("MIDR: 0 个已建立会话（第 %u/%u 次探测，群 %u），未达去抖阈值",
+			 mi->isolated_ticks, MIDR_ISOLATION_DEBOUNCE_TICKS,
+			 mi->local_group_id);
+		return;
+	}
+
+	/* 级别按我方四档判据抬到 warn（会话全断=运维要查网络）；⚠ 文案一字不动——
+	 * isolation-test 的判据直接 grep 这串，改一个字判据就静默失效。 */
+	zlog_warn("MIDR: 连续 %u 次探测 0 个已建立会话（群 %u），判定孤岛，通知 CL",
+		  mi->isolated_ticks, mi->local_group_id);
+	mi->isolated_ticks = 0;
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_ISOLATED);
+}
+
 static void midr_periodic_sync_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
@@ -1546,6 +1628,9 @@ static void midr_periodic_sync_timer(struct event *t)
 
 	/* B1：顺带收拾"断了很久还挂着"的半边（批 5c）。 */
 	midr_nds_ledger_age_scan(bgp);
+
+	/* 失联自救：会话全断时没有任何别的机制会反应（见函数头注释）。 */
+	midr_isolation_check(bgp);
 
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
 			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
@@ -2156,6 +2241,53 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 			 * 免得同一段逻辑两份。
 			 */
 			zlog_info("MIDR I-7：LEAVE 群 %u，自动重新加入（%u 个引导候选）",
+				  left_gid, listcount(mi->bootstrap_list));
+			midr_join_round_start(bgp);
+		}
+		break;
+	case MIDR_DECISION_RECONNECT:
+		/*
+		 * Triggered by total connectivity loss (MIDR_TRIGGER_ISOLATED).
+		 * Shares the restart-join-round logic with LEAVE, but the
+		 * meaning differs: LEAVE is "the algorithm judged link
+		 * quality too low and wants to switch"; this is "every
+		 * session died", which isn't a quality judgement -- so it
+		 * deliberately does **not** check config_group_id the way
+		 * LEAVE does; a manually pinned node must still be allowed to
+		 * dig itself out of total isolation (it will land back on its
+		 * configured group at the end of the join round anyway).
+		 * Same guards as LEAVE otherwise: only act in true steady
+		 * state (avoid colliding with an in-flight join); ignore as a
+		 * stale notification if the node already has no group; and
+		 * give up entirely when there's no bootstrap candidate to
+		 * fall back on — reconverge(0) would tear the group down and
+		 * then have nowhere to go.
+		 *
+		 * 【我方改动】原补丁把"重开一轮加入"抽成 helper
+		 * midr_restart_join_from_bootstrap()（内含 reconverge(0)，返回
+		 * false 表示无候选）。我方已有等价的两个零件——midr_group_reconverge()
+		 * 与 midr_join_round_start()，且 LEAVE 分支就是这么拼的——故照 LEAVE
+		 * 的写法展开，不引入第二个 helper。
+		 */
+		if (mi->join_phase != MIDR_JOIN_IDLE) {
+			MIDR_LOG("MIDR I-7：RECONNECT 但不在稳态（join_phase=%d），忽略",
+				 mi->join_phase);
+			break;
+		}
+		if (mi->local_group_id == 0) {
+			MIDR_LOG("MIDR I-7：RECONNECT 但本节点当前无群，忽略");
+			break;
+		}
+		if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list)) {
+			zlog_info("MIDR I-7：RECONNECT 群 %u 但无引导候选可回退，放弃（留在原群好过无群）",
+				  mi->local_group_id);
+			break;
+		}
+		{
+			uint32_t left_gid = mi->local_group_id;
+
+			midr_group_reconverge(bgp, 0);
+			zlog_info("MIDR I-7：RECONNECT 群 %u 因失联触发，自动重新加入（%u 个引导候选）",
 				  left_gid, listcount(mi->bootstrap_list));
 			midr_join_round_start(bgp);
 		}

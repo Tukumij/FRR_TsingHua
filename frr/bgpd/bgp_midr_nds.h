@@ -67,6 +67,12 @@
 #define MIDR_NODE_EXPIRE_TIME	   15  /* mark gone after this long */
 #define MIDR_EXPIRE_CHECK_INTERVAL  5  /* scan period for expired nodes */
 #define MIDR_PERIODIC_SYNC_INTERVAL 30 /* CL periodic re-evaluation */
+/* Consecutive MIDR_PERIODIC_SYNC_INTERVAL ticks of zero established sessions
+ * (group members + anchors alike) required before a node is declared
+ * isolated and restarts the join flow. At 2 ticks / 30s cadence this is a 60s
+ * debounce window, keeping a momentary reconnect blip from tearing down a
+ * working group membership. */
+#define MIDR_ISOLATION_DEBOUNCE_TICKS 2
 #define MIDR_PM_PROBE_INTERVAL	    10 /* periodic PM probe of connected nodes */
 /* Seconds to wait after I-1 before firing REP/MEMBER_PROBE_DONE.  Lets the
  * long-term EWMA (α=0.05) warm up enough for CL to see a clear difference
@@ -327,6 +333,18 @@ enum midr_trigger_type {
 	 * 选锚点（cl_handle_anchor_probe_done → I-7 ANCHOR）。
 	 */
 	MIDR_TRIGGER_ANCHOR_PROBE_DONE = 6,
+	/*
+	 * Established sessions (group members and anchors alike, both use
+	 * the BGP-LS AF, counted together) have been at zero for
+	 * MIDR_ISOLATION_DEBOUNCE_TICKS consecutive periodic checks in a
+	 * row. PERIODIC_SYNC's own LEAVE judgement looks at "how good are
+	 * the known adjacent members of my group" -- for an isolated node
+	 * that count is 0 already, which its threshold reads as "stay", so
+	 * it never catches this case. Raised from the debounce counter in
+	 * midr_periodic_sync_timer(); CL responds with
+	 * MIDR_DECISION_RECONNECT.
+	 */
+	MIDR_TRIGGER_ISOLATED = 7,
 };
 
 /* §2.6 I-7 clustering decision */
@@ -350,6 +368,20 @@ enum midr_decision_type {
 	 * midr_ctrl_connect()。
 	 */
 	MIDR_DECISION_ANCHOR = 8,
+	/*
+	 * Restart the join flow after total connectivity loss
+	 * (MIDR_TRIGGER_ISOLATED). old_group_id takes local_group_id,
+	 * new_group_id takes 0, same field usage as LEAVE. Deliberately not
+	 * reusing MIDR_DECISION_LEAVE: LEAVE means "the algorithm judged
+	 * link quality too low and wants to switch groups"; RECONNECT means
+	 * "every session died", which isn't a quality judgement. Keeping
+	 * them separate lets logs distinguish the two triggers, and avoids
+	 * the LEAVE guard ("a configured group-id wins over the algorithm's
+	 * opinion", bgp_midr_nds.c) accidentally blocking isolation
+	 * recovery too — a manually pinned node must still be allowed to
+	 * dig itself out of total isolation.
+	 */
+	MIDR_DECISION_RECONNECT = 9,
 };
 
 struct midr_node_evidence {
@@ -546,6 +578,13 @@ struct bgp_midr_nds {
 				       * join 落定（JOIN/CREATE 回稳态）或被手动换组作废时清。
 				       * midr_join_on_rep_list 据此丢弃"意图已作废后才迟到的
 				       * REP_LIST_RESP"，防止运维强制换组被 join 静默覆盖。 */
+	/*
+	 * Debounce counter for MIDR_TRIGGER_ISOLATED: midr_periodic_sync_timer()
+	 * increments it each time it finds zero established sessions, resets
+	 * it to 0 the moment it finds even one, and fires (then resets) once
+	 * it reaches MIDR_ISOLATION_DEBOUNCE_TICKS.
+	 */
+	uint32_t isolated_ticks;
 	enum midr_join_phase join_phase; /* 加入流程阶段，决定 I-5 回灌发哪个 trigger */
 	uint32_t join_group_id;	      /* group joined (for show midr join) */
 	uint32_t join_members;	      /* members we initiated sessions to */

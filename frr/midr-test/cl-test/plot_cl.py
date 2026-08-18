@@ -90,7 +90,9 @@ MEMBER_DONE_PAT = re.compile(
     TS_PAT + r'.*MIDR CL: MEMBER_PROBE_DONE'
 )
 RECOMMEND_PAT = re.compile(r'RECOMMEND 群 (\d+) 代表 ([\d.]+)')
-JOIN_PAT = re.compile(r'JOIN 群 (\d+)（(\d+) 条好链路')
+# `(\d+)(?:/\d+)?` 兼容两种文案：封顶前是「5 条好链路」，封顶后是「1/1 条好链路」
+# （阈值随群规模浮动，见 cl_handle_member_probe_done）。两种都取好链路数。
+JOIN_PAT = re.compile(r'JOIN 群 (\d+)（(\d+)(?:/\d+)? 条好链路')
 CREATE_PAT = re.compile(r'CREATE 新群 (\d+)')
 
 
