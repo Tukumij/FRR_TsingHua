@@ -1363,6 +1363,108 @@ DEFUN(show_midr_self,
 	return CMD_SUCCESS;
 }
 
+/*
+ * 「第二组视角看到的我们」—— 手动触发一次 snapshot_get 并把返回的数组打出来。
+ *
+ * 为什么要有它：snapshot_get 平时只有第二组会调（resync 时），我方看不见返回
+ * 值；本命令给那个方向开个窗口，与 `show midr nodes` 肉眼对账。打印的是**单
+ * 节点**信息 —— 本机 1 个 Node + 本机全部出向 Link，不是组内也不是全网（全网
+ * 视图走反方向的 remote view 接口，第二组实现）。
+ *
+ * ⚠ 临时调试件，轮 5 收尾时评估删留（记档不做清单）。
+ */
+DEFUN(show_midr_group2_snapshot,
+      show_midr_group2_snapshot_cmd,
+      "show midr group2-snapshot",
+      SHOW_STR
+      "MIDR information\n"
+      "Dump the topology snapshot as the second group would receive it\n")
+{
+	struct bgp *bgp = bgp_get_default();
+	struct midr_topology_snapshot snapshot = {};
+	struct midr_context *ctx;
+	struct bgp_midr_nds *mi;
+	char caps_buf[64];
+	unsigned int table_links = 0;
+	size_t i;
+	int ret;
+
+	if (!bgp || !bgp->midr_nds_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+	mi = bgp->midr_nds_info;
+	if (mi->facts && mi->facts->links)
+		table_links = mi->facts->links->count;
+
+	ctx = midr_nds_group2_ctx(bgp);
+	ret = midr_topology_snapshot_get(ctx, &snapshot);
+	if (ret) {
+		vty_out(vty, "snapshot_get() = %d", ret);
+		if (ret == -EAGAIN)
+			vty_out(vty,
+				" (-EAGAIN：事实表或本机身份尚未就绪，或对象自检失败——查 warn 日志。第二组会保留旧基线并稍后重试)\n");
+		else if (ret == -ENOSYS)
+			vty_out(vty, " (-ENOSYS：provider 不可用)\n");
+		else
+			vty_out(vty, "\n");
+		return CMD_WARNING;
+	}
+
+	vty_out(vty, "snapshot_get() = 0（完整权威全量：未列出的对象会被对方视为已失效）\n");
+	vty_out(vty, "snapshot_version : %" PRIu64 "\n",
+		snapshot.snapshot_version);
+	vty_out(vty, "node_count       : %zu\n", snapshot.node_count);
+	/* 表内条目数 vs 入选数：差值就是被闸门排除的（未报过 / 墓碑 / 热身未完 /
+	 * 会话已断 / 保底边），对账时一眼看出"为什么少了"。 */
+	vty_out(vty, "link_count       : %zu（事实表内 %u 条，差值 = 被上报闸门排除）\n",
+		snapshot.link_count, table_links);
+
+	if (!snapshot.node_count && !snapshot.link_count)
+		vty_out(vty, "\n(空快照%s)\n",
+			midr_nds_is_bootstrap(bgp)
+				? "：本机是引导节点，只转发不自产"
+				: mi->shutdown ? "：本机已优雅下线" : "");
+
+	for (i = 0; i < snapshot.node_count; i++) {
+		const struct midr_node_update *n = &snapshot.nodes[i];
+
+		vty_out(vty, "\nNode:\n");
+		vty_out(vty, "  node_id      : %pI4\n",
+			(struct in_addr *)&n->node_id);
+		vty_out(vty, "  group_id     : %u\n", n->group_id);
+		vty_out(vty, "  cap_flags    : 0x%" PRIx64 " (%s)\n", n->cap_flags,
+			midr_caps_str((uint32_t)n->cap_flags, caps_buf,
+				      sizeof(caps_buf)));
+		if (n->has_transport_address)
+			vty_out(vty, "  transport    : %pI4\n",
+				&n->transport_address.ipaddr_v4);
+		else
+			vty_out(vty, "  transport    : -\n");
+		vty_out(vty, "  version      : %" PRIu64 "\n", n->version);
+	}
+
+	if (snapshot.link_count)
+		vty_out(vty, "\nLinks (本机出向):\n");
+	for (i = 0; i < snapshot.link_count; i++) {
+		const struct midr_link_update *l = &snapshot.links[i];
+
+		vty_out(vty, "  -> %pI4  link_id=%" PRIu64 "\n",
+			(struct in_addr *)&l->key.remote_node_id, l->key.link_id);
+		vty_out(vty, "     rtt=%uus loss=%uppm bw=%ukbps seqno=%" PRIu64
+			     " version=%" PRIu64 "\n",
+			l->metrics.rtt_us, l->metrics.loss_ppm,
+			l->metrics.available_bandwidth_kbps,
+			l->metrics.measurement_seqno, l->version);
+		vty_out(vty, "     addr %pI4 -> %pI4\n",
+			&l->link_local_address.ipaddr_v4,
+			&l->link_remote_address.ipaddr_v4);
+	}
+
+	midr_topology_snapshot_release(ctx, &snapshot);
+	return CMD_SUCCESS;
+}
+
 DEFUN(show_midr_join,
       show_midr_join_cmd,
       "show midr join",
@@ -1698,4 +1800,6 @@ void bgp_midr_nds_vty_init(void)
 	install_element(VIEW_NODE, &show_midr_bootstrap_seeds_cmd);
 	install_element(VIEW_NODE, &show_midr_neighbors_cmd);
 	install_element(VIEW_NODE, &show_midr_join_cmd);
+	/* 临时调试件（对接轮 3）：第二组视角的 snapshot 窗口，轮 5 评估删留。 */
+	install_element(VIEW_NODE, &show_midr_group2_snapshot_cmd);
 }

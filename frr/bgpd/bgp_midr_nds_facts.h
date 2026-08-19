@@ -146,6 +146,11 @@ extern struct midr_nds_fact_link *
 midr_nds_facts_link_get(struct bgp *bgp, uint32_t remote_node_id,
 			uint64_t link_id);
 
+/*
+ * ⚠ 当前**无调用者**：撤销路径改为留墓碑（只置 reported=false，保住 version），
+ * 条目只在 midr_nds_facts_finish() 统一释放 —— 理由见 midr_nds_report_link_withdraw()
+ * 里的注释。保留本函数供将来真需要淘汰单条目时用。
+ */
 extern void midr_nds_facts_link_del(struct bgp *bgp,
 				    struct midr_nds_fact_link *fl);
 
