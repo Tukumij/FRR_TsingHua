@@ -621,6 +621,52 @@ bool midr_discovery_should_peer(struct bgp *bgp,
  * 有 transport 时二者不同、各删一次；无 transport 时 locator 回落到 node_id，
  * prefix_same 为真只删一次。del_link 未命中返回 false，故本函数天然幂等。
  */
+/*
+ * 这条边是不是 CL 下达的群间锚点边（台账 reason == CL_ANCHOR）。
+ *
+ * 用途：换群/离群的自动清理路径据此**降级处理**——只注销"本群邻居"身份
+ * （is_adjacent 照清），保住会话与探测。判据用**台账**而非 CL 的 evidence
+ * 清单：evidence 是评估期的临时数据、决策执行完就清零，台账才是常驻真相。
+ *
+ * ⚠⚠ **2026-08-19 实测：当前架构下本判据不可能命中，下面两处调用是死代码**
+ * （对接轮 2 验证，backbone 台子 m2a 群 2→1→2 实验）。两条腿都断：
+ *   ① **纯锚点边不带 is_adjacent** —— I-7 的 ANCHOR 分支只调 midr_ctrl_connect，
+ *      全程不置该标记；而清理路径（对端改组、换群拆旧群）的判据前提正是
+ *      is_adjacent，所以它们**本来就扫不到锚点边**，"误清 anchor"这件事在
+ *      当前代码里不成立；
+ *   ② **一旦带上 is_adjacent**（对端曾进过本群、被 connect_group 建连），
+ *      台账 reason 已被覆盖成 SAME_GROUP —— 家规②只给 MANUAL 粘性，
+ *      CL_ANCHOR 会被后续自动流程覆盖，于是这里查不到。
+ *      实测轨迹：Origin 一路 CL_ANCHOR -> SAME_GROUP -> PEER_REQ_REPLY。
+ *
+ * 之所以**留着不删**：由此暴露的"锚点边变成同群边之后算什么"是个语义空洞
+ * （运维改群号会拆掉 CL 建的锚点、且不会自动恢复），归 CL owner，待与 zhc
+ * 讨论后再定这两处的去留。全案见 docs/记档不做清单.md 第 33 条。
+ *
+ * ⚠ 只给"换群/离群"这类**身份变化**路径用。节点真死的路（收到 withdraw、
+ * expire 判死）不豁免——锚点死了就该拆。
+ */
+static bool midr_nds_edge_is_anchor(struct bgp *bgp, uint32_t remote_rid)
+{
+	struct bgp_midr_nds *mi;
+	struct midr_session_ledger_entry *led;
+	struct listnode *node;
+
+	if (!bgp || !bgp->midr_nds_info || !remote_rid)
+		return false;
+
+	mi = bgp->midr_nds_info;
+	if (!mi->session_ledger)
+		return false;
+
+	for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, led))
+		if (led->remote_rid.s_addr == remote_rid &&
+		    led->reason == MIDR_SESSION_CL_ANCHOR)
+			return true;
+
+	return false;
+}
+
 static void midr_nds_detach_node(struct bgp *bgp, struct midr_node_entry *entry,
 				 enum midr_stop_reason reason,
 				 bool teardown_session)
@@ -633,6 +679,13 @@ static void midr_nds_detach_node(struct bgp *bgp, struct midr_node_entry *entry,
 	 * 条目 node_id==locator，仍一致），故删也统一按 node_id——按 locator 删
 	 * 会在 transport≠router-id 的节点上找不到 ctx → 探测泄漏。 */
 	midr_pm_remove_target(bgp, &entry->node_id, reason);
+	/*
+	 * 轮 2：链路事实随之作废 —— 报过就发 link_withdraw，然后删事实表条目。
+	 * 这是「链路生死归会话/节点级」的**清理路径**那一半（另一半是轮 4/5 要挂
+	 * 的 peer_status_changed 钩子）；指标层已不再有任何 withdraw 触发点。
+	 * 不做的话事实表只增不减，轮 3 的 snapshot 会把早就拆掉的链路重报一遍。
+	 */
+	midr_nds_report_link_withdraw(bgp, &entry->node_id);
 	midr_global_view_del_link(gv, &locator);
 	if (!prefix_same(&locator, &entry->node_id))
 		midr_global_view_del_link(gv, &entry->node_id);
@@ -788,13 +841,34 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 					midr_discovery_should_peer(bgp, entry);
 
 				if (was_mine && !now_mine && entry->is_adjacent) {
-					/* 原本同群、现已离本群：拆掉动态会话。 */
-					midr_nds_detach_node(
-						bgp, entry,
-						MIDR_STOP_CLUSTER_CHANGE, true);
-					zlog_info("MIDR 对端改组：%pFX 群 %u -> %u（离本群），拆会话",
-						  &entry->node_id, prev_gid,
-						  entry->group_id);
+					/*
+					 * 原本同群、现已离本群：拆掉动态会话。
+					 *
+					 * **锚点边豁免（降级不跳过）**：对端若同时是 CL 选中的
+					 * 群间锚点，只把"本群邻居"这个身份注销（is_adjacent
+					 * 照实清 —— 它确实不在本群了，不清的话往后每次换群都
+					 * 要再撞一遍），但**保住会话与探测**——那条边是 CL 按
+					 * 跨群链路质量建的，本就不该随群号变化而消失。
+					 */
+					if (midr_nds_edge_is_anchor(
+						    bgp,
+						    entry->node_id.u.prefix4
+							    .s_addr)) {
+						entry->is_adjacent = false;
+						zlog_info("MIDR 对端改组：%pFX 群 %u -> %u（离本群），锚点边保留会话与探测",
+							  &entry->node_id,
+							  prev_gid,
+							  entry->group_id);
+					} else {
+						midr_nds_detach_node(
+							bgp, entry,
+							MIDR_STOP_CLUSTER_CHANGE,
+							true);
+						zlog_info("MIDR 对端改组：%pFX 群 %u -> %u（离本群），拆会话",
+							  &entry->node_id,
+							  prev_gid,
+							  entry->group_id);
+					}
 				} else if (now_mine && !entry->is_adjacent) {
 					/* 现进本群、尚未邻接：走发现全链建连
 					 * （其内部建邻居后自会 notify CL）。 */
@@ -998,6 +1072,50 @@ bool midr_nds_is_bootstrap(struct bgp *bgp)
 	return bgp && bgp->midr_nds_info &&
 	       !!(bgp->midr_nds_info->local_capabilities & MIDR_CAP_BOOTSTRAP);
 }
+
+/* 判据与用途见头文件。三条判据任一命中即真。 */
+bool midr_nds_link_is_backbone(struct bgp *bgp,
+			       const struct prefix *remote_node_id)
+{
+	struct bgp_midr_nds *mi;
+	struct midr_node_entry key = {};
+	struct midr_node_entry *entry;
+	struct midr_session_ledger_entry *led;
+	struct midr_bootstrap_entry *be;
+	struct listnode *node;
+	uint32_t rid;
+
+	if (!bgp || !bgp->midr_nds_info || !remote_node_id)
+		return false;
+
+	mi = bgp->midr_nds_info;
+	rid = remote_node_id->u.prefix4.s_addr;
+	if (!rid)
+		return false;
+
+	/* ① 引导候选池（手配 + 名单 + 种子，池内 rid 恒非 0）。 */
+	if (mi->bootstrap_list)
+		for (ALL_LIST_ELEMENTS_RO(mi->bootstrap_list, node, be))
+			if (be->rid.s_addr == rid)
+				return true;
+
+	/* ② 会话台账：按条目里的 remote_rid 认人。 */
+	if (mi->session_ledger)
+		for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, led))
+			if (led->remote_rid.s_addr == rid &&
+			    (led->reason == MIDR_SESSION_BACKBONE ||
+			     led->reason == MIDR_SESSION_ATTACH))
+				return true;
+
+	/* ③ 节点表条目带 BOOTSTRAP 位（兜底，正常查不到）。 */
+	key.node_id = *remote_node_id;
+	entry = midr_node_hash_find(&mi->global_view->nodes, &key);
+	if (entry && (entry->capabilities & MIDR_CAP_BOOTSTRAP))
+		return true;
+
+	return false;
+}
+
 
 /*
  * 引导专职化（5b）：把 BGP-LS 的本地拓扑导出开关关掉。
@@ -1284,6 +1402,18 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 			continue;
 		if (midr_discovery_should_peer(bgp, entry))
 			continue; /* 仍属本群，留着 */
+		/*
+		 * 锚点边豁免（降级不跳过，与对端改组那处同款）：本机换群后，
+		 * CL 建的群间锚点边不该跟着拆——只注销"本群邻居"身份，会话与
+		 * 探测保住。判据用台账，理由见 midr_nds_edge_is_anchor()。
+		 */
+		if (midr_nds_edge_is_anchor(bgp,
+					    entry->node_id.u.prefix4.s_addr)) {
+			entry->is_adjacent = false;
+			zlog_info("MIDR 换群：%pFX 已不属本群，锚点边保留会话与探测",
+				  &entry->node_id);
+			continue;
+		}
 		midr_nds_detach_node(bgp, entry, MIDR_STOP_CLUSTER_CHANGE, true);
 		detached++;
 	}
@@ -1768,7 +1898,16 @@ midr_nds_e1_should_send(const struct midr_link_entry *link,
 	return MIDR_DEBOUNCE_NONE;
 }
 
-static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link)
+/*
+ * ⚠ 轮 2 起本函数**不再由 I-5 直调** —— 去抖放行后走的是上报出口
+ * midr_nds_report_link()，shim 的 link_upsert 再转调回这里（换壳不停发，NLRI
+ * 照旧发出；轮 4 shim 删除时本函数连同这条路一起退役）。
+ *
+ * seqno 由上报层递增后传入（原先在本函数内部自增）：measurement_seqno 与
+ * TLV 1186 里的 seqno 必须是同一个数，否则 shim 期两条路各自计数、日志对不上。
+ */
+static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link,
+				   uint64_t seqno)
 {
 	struct peer *peer;
 	struct bgp_ls_attr *ls_attr;
@@ -1783,21 +1922,48 @@ static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link
 	}
 
 	ls_attr = bgp_ls_attr_alloc();
-	bgp->midr_nds_info->perf_seqno++;
 	midr_tlv_set_link_perf(ls_attr, link->short_term.rtt_us,
 			       (uint32_t)(link->short_term.loss_rate * 1e6),
-			       link->short_term.bw_score,
-			       (uint64_t)bgp->midr_nds_info->perf_seqno);
+			       link->short_term.bw_score, seqno);
 
 	bgp_ls_originate_bgp_link(bgp, peer, ls_attr);
 	bgp_ls_attr_free(ls_attr);
 
 	if (BGP_DEBUG(midr, MIDR))
 		zlog_debug(
-			"MIDR E-1: exported TLV 1186 for link to %pFX (rtt=%uus loss=%.4f bw=%u seqno=%u)",
+			"MIDR E-1: exported TLV 1186 for link to %pFX (rtt=%uus loss=%.4f bw=%u seqno=%" PRIu64
+			")",
 			&link->remote_node_id, link->short_term.rtt_us,
 			link->short_term.loss_rate, link->short_term.bw_score,
-			bgp->midr_nds_info->perf_seqno);
+			seqno);
+}
+
+/*
+ * shim 专用薄封装：按对端 router-id 反查 link_entry 并调 E-1。
+ *
+ * 存在的理由 = E-1 与 global_view 的查找都是本文件的 static，而 shim 的
+ * link_upsert 手上只有 struct midr_link_update（键是 uint32 rid）。轮 4 删 shim
+ * 时把本函数一并删掉。
+ */
+void midr_nds_e1_write_by_rid(struct bgp *bgp, uint32_t remote_rid,
+			      uint64_t seqno)
+{
+	struct prefix node_id = {};
+	struct midr_link_entry *link;
+
+	if (!bgp || !bgp->midr_nds_info || !remote_rid)
+		return;
+
+	node_id.family = AF_INET;
+	node_id.prefixlen = IPV4_MAX_BITLEN;
+	node_id.u.prefix4.s_addr = remote_rid;
+
+	link = midr_global_view_find_link(bgp->midr_nds_info->global_view,
+					  &node_id);
+	if (!link)
+		return;
+
+	midr_e1_write_to_bgpls(bgp, link, seqno);
 }
 
 void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
@@ -1867,9 +2033,18 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 	if (reason == MIDR_DEBOUNCE_NONE)
 		return;
 
-	/* 下游②（对外）：E-1 把短期指标写进 BGP-LS Link NLRI（TLV 1186）。
-	 * seqno 在 E-1 内部自增，条件化之后它自然变成"真发出去才递增"的语义。 */
-	midr_e1_write_to_bgpls(bgp, link);
+	/*
+	 * 下游②（对外）：把短期指标交给上报出口。
+	 *
+	 * ⚠ 轮 2 改造点（**本轮唯一改的一处调用**）：原先这里直调 E-1
+	 * （midr_e1_write_to_bgpls）发 Link NLRI，现改走事实表 + 第二组的
+	 * midr_topology_link_upsert()。shim 期 upsert 内部转调回 E-1，NLRI 照发、
+	 * 行为不变（换壳不停发）；轮 4 换第二组真实现后本行一字不用改。
+	 *
+	 * 该不该报的判断（Established / 热身 / 键合法 / 保底边）全在出口里，
+	 * 探测、I-5、去抖这三层对它一无所知。
+	 */
+	midr_nds_report_link(bgp, link);
 
 	/* 发出即刻记快照：下次比较的基准，以及兜底周期的计时起点。 */
 	link->sent_metrics = link->short_term;

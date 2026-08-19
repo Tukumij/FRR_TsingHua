@@ -214,6 +214,36 @@ void midr_nds_report_node(struct bgp *bgp, enum midr_origin_reason reason)
 		return;
 	}
 
+	/*
+	 * 引导节点不上报自己（专职化：只转发、不自产）。
+	 *
+	 * 与 link 侧那道保险同因：现状引导什么都不发，靠的是"成为引导即自动关
+	 * distribute"，而那道判据只把守旧 NLRI 通道；轮 4 换第二组真实现后上报
+	 * 不再路过它，没有这道守卫引导就会把自己报进拓扑（它群号恒 0，对方还会
+	 * 按"群 0 → withdraw Membership"再撤一次，白跑一趟）。
+	 *
+	 * 报过之后才成为引导（`midr role bootstrap` 现配）的，先把自己撤干净再
+	 * 闭嘴 —— 否则对方视图里留着一条永不刷新的陈旧条目。
+	 */
+	if (midr_nds_is_bootstrap(bgp)) {
+		if (f->node_reported && f->node.node_id) {
+			f->node.version++;
+			ret = midr_topology_node_withdraw(ctx, f->node.node_id,
+							  f->node.version);
+			if (ret) {
+				zlog_warn("MIDR facts: 引导节点撤销自身上报失败 ret=%d (%s)",
+					  ret, why);
+				return;
+			}
+			f->node_reported = false;
+			MIDR_LOG("MIDR facts: 本机是引导节点，撤销自身上报后闭嘴 (%s)",
+				 why);
+			return;
+		}
+		MIDR_LOG("MIDR facts: 本机是引导节点，node 上报跳过 (%s)", why);
+		return;
+	}
+
 	/* 优雅下线期间不上报「我还在」。事实内容照更（上面 refresh 已写入），只是
 	 * 不发出去 —— version 不动、node_reported 保持假，于是 `no midr shutdown`
 	 * 必然重报，且带的正是下线期间攒下的新身份。 */
@@ -382,9 +412,12 @@ bool midr_nds_metrics_to_group2(const struct midr_nds_link_metrics *m,
 	if (!rtt_us)
 		return false;
 
-	/* 全丢：第二组要求转 withdraw，不许 upsert。 */
-	if (m->loss_rate >= 1.0)
-		return false;
+	/*
+	 * 满格丢包（loss_rate >= 1.0）**照报**，不再返回 false 转 withdraw
+	 * （2026-08-19 口径改定，全案见头文件本函数注释）：loss_ppm 已由
+	 * midr_nds_metric_loss_ppm() 夹到 999999，过得了他们的值域校验；链路
+	 * 生死归会话/节点级，指标层只管说"这条现在有多烂"。
+	 */
 
 	memset(out, 0, sizeof(*out));
 	out->has_rtt_us = true;
@@ -398,4 +431,186 @@ bool midr_nds_metrics_to_group2(const struct midr_nds_link_metrics *m,
 	 * 换算层引进时间源。 */
 
 	return true;
+}
+
+/* ===========================================================================
+ * link 上报（轮 2）—— 设计、闸门与调用点见头文件
+ * =========================================================================*/
+
+void midr_nds_report_link(struct bgp *bgp, const struct midr_link_entry *link)
+{
+	struct bgp_midr_nds *mi;
+	struct midr_nds_facts *f;
+	struct midr_context *ctx;
+	struct midr_nds_fact_link *fl;
+	struct midr_link_metrics metrics = {};
+	uint32_t local_rid, remote_rid;
+	uint64_t link_id, seqno;
+	int ret;
+
+	f = facts_of(bgp);
+	if (!f || !link)
+		return;
+
+	mi = bgp->midr_nds_info;
+
+	ctx = midr_nds_group2_ctx(bgp);
+	if (!ctx) {
+		zlog_warn("MIDR facts: topology context 不可用，link 上报跳过 (%pFX)",
+			  &link->remote_node_id);
+		return;
+	}
+
+	/*
+	 * 闸门③ 键合法性。本机 router-id 是他们 midr_validate_link_update() 的
+	 * 第一关（为 0 直接 -ENOENT）；对端 rid 为 0 或等于本机同样 -EINVAL。
+	 * 与 node 是否已上报无关 —— 他们拿的就是 ctx->bgp->router_id.s_addr，
+	 * 不存在"先立户"这道前置。
+	 */
+	local_rid = bgp->router_id.s_addr;
+	remote_rid = link->remote_node_id.u.prefix4.s_addr;
+	if (!local_rid || !remote_rid || local_rid == remote_rid)
+		return;
+
+	/*
+	 * 保险：引导自己不报，连引导/保底边也不报。
+	 *
+	 * 为什么非要在这里再拦一道 —— 现状引导之所以什么都不发，靠的是"成为引导
+	 * 即自动关 distribute"，而那道判据长在 bgp_ls_originate_bgp_node() 里、
+	 * 只把守**旧 NLRI 通道**；轮 4 换第二组真实现后，上报走的是他们的 API、
+	 * 根本不路过 originate，那个开关就管不着了。所以守卫必须落在**我方上报
+	 * 出口**（并且不能写进 bgp_midr_group2_shim.c —— 那个文件轮 4 整份删除）。
+	 *
+	 * 判据见 midr_nds_link_is_backbone()：台账 BACKBONE/ATTACH ∪ 引导候选池
+	 * rid ∪ 节点表 BOOTSTRAP 位。已在《致第二组-引导节点豁免与确认》§2 向
+	 * 对方预告过"连引导的链路我方主动不上报"。
+	 */
+	if (midr_nds_is_bootstrap(bgp)) {
+		MIDR_LOG("MIDR facts: 本机是引导节点，link 上报跳过 (%pFX)",
+			 &link->remote_node_id);
+		return;
+	}
+	if (midr_nds_link_is_backbone(bgp, &link->remote_node_id)) {
+		MIDR_LOG("MIDR facts: 保底边（对端引导），link 上报跳过 (%pFX)",
+			 &link->remote_node_id);
+		return;
+	}
+
+	/*
+	 * 闸门① 会话 Established。会话都没建就上报这条链路等于虚报 —— 何况
+	 * shim 期转调的 E-1 本来也要靠这个 peer 才发得出 Link NLRI（找不到就
+	 * 空转），这道闸门同时保证换壳前后的发送时机一致。
+	 */
+	if (!midr_node_established_peer(bgp, &link->remote_node_id)) {
+		if (BGP_DEBUG(midr, MIDR))
+			zlog_debug("MIDR facts: 无 Established 会话，link 上报跳过 (%pFX)",
+				   &link->remote_node_id);
+		return;
+	}
+
+	link_id = midr_nds_facts_link_id(bgp, remote_rid);
+	fl = midr_nds_facts_link_get(bgp, remote_rid, link_id);
+	if (!fl)
+		return;
+
+	/*
+	 * 闸门② 指标可用。热身期（rtt=0）不报 —— 报了也过不了他们的校验，还会
+	 * 污染视图。满格丢包**不再走这里退出**（口径改定，见 to_group2 注释）。
+	 *
+	 * seqno 先填 0，过了闸门再补真值：递增必须发生在**确定要发**之后，否则
+	 * 热身期被挡下的那几次会白白吃掉序号（实测过：seqno 会恒领先 version 1）。
+	 */
+	if (!midr_nds_metrics_to_group2(&link->short_term, 0, &metrics)) {
+		if (BGP_DEBUG(midr, MIDR))
+			zlog_debug("MIDR facts: 指标尚不可上报（热身/未探到），link 上报跳过 (%pFX)",
+				   &link->remote_node_id);
+		return;
+	}
+
+	/*
+	 * seqno 在这里递增（原先在 E-1 内部）：measurement_seqno 与 TLV 1186 的
+	 * seqno 必须是同一个数，否则 shim 期两条路各自计数、日志对不上。shim 的
+	 * link_upsert 从 link->metrics.measurement_seqno 取回它传给 E-1。
+	 */
+	seqno = ++mi->perf_seqno;
+	metrics.measurement_seqno = seqno;
+
+	/*
+	 * 链路两端地址：他们的校验要求两个都 present 且同族（IPv4）。overlay
+	 * 链路没有"接口地址"这一说，用两端的 locator —— 本端取 transport（没配
+	 * 则回落 router-id，与 midr_node_get_locator 的口径一致）、对端取
+	 * remote_node_id。local_ifindex 恒 0（多跳链路出口由路由表现算，文档
+	 * 约定填 0 = 不适用），XCALLOC 已置 0。
+	 */
+	fl->data.link_local_address.ipa_type = IPADDR_V4;
+	fl->data.link_local_address.ipaddr_v4 = mi->transport_addr_set
+						       ? mi->local_transport_addr
+						       : bgp->router_id;
+	fl->data.link_remote_address.ipa_type = IPADDR_V4;
+	fl->data.link_remote_address.ipaddr_v4 = link->remote_node_id.u.prefix4;
+	fl->data.metrics = metrics;
+	fl->data.policy_state = MIDR_POLICY_ALLOWED;
+
+	/* version 是「上报序号」，发出前递增（理由见 midr_nds_report_node）。 */
+	fl->data.version++;
+
+	ret = midr_topology_link_upsert(ctx, &fl->data);
+	if (ret) {
+		/* -EINVAL 我方填错 / -EAGAIN 对方 resync 中 / -ENOSPC 队列满且
+		 * 对方进 OUT_OF_SYNC。别让失败静默（node 侧同款）。 */
+		zlog_warn("MIDR facts: link_upsert 失败 ret=%d (%pFX)", ret,
+			  &link->remote_node_id);
+		return;
+	}
+
+	fl->reported = true;
+}
+
+void midr_nds_report_link_withdraw(struct bgp *bgp,
+				   const struct prefix *remote_node_id)
+{
+	struct midr_nds_facts *f;
+	struct midr_context *ctx;
+	struct midr_nds_fact_link *fl;
+	uint32_t remote_rid;
+	uint64_t link_id;
+	int ret;
+
+	f = facts_of(bgp);
+	if (!f || !remote_node_id)
+		return;
+
+	remote_rid = remote_node_id->u.prefix4.s_addr;
+	if (!remote_rid)
+		return;
+
+	link_id = midr_nds_facts_link_id(bgp, remote_rid);
+	fl = midr_nds_facts_link_find(bgp, remote_rid, link_id);
+	if (!fl)
+		return; /* 没有事实条目 = 从没报过，无事可做 */
+
+	/* 报过才撤：没报过对方那边压根没有这条，撤了是无中生有。 */
+	if (fl->reported) {
+		ctx = midr_nds_group2_ctx(bgp);
+		if (!ctx) {
+			zlog_warn("MIDR facts: topology context 不可用，link 撤销跳过 (%pFX)",
+				  remote_node_id);
+			return; /* 条目留着，等 context 就绪后还能撤 */
+		}
+
+		/* 撤销同样要带更高的 version，否则被对方当旧事件静默丢弃。 */
+		fl->data.version++;
+		ret = midr_topology_link_withdraw(ctx, &fl->data.key,
+						  fl->data.version);
+		if (ret) {
+			zlog_warn("MIDR facts: link_withdraw 失败 ret=%d (%pFX)",
+				  ret, remote_node_id);
+			return;
+		}
+
+		MIDR_LOG("MIDR facts: link 撤销上报 (%pFX) version=%" PRIu64,
+			 remote_node_id, fl->data.version);
+	}
+
+	midr_nds_facts_link_del(bgp, fl);
 }

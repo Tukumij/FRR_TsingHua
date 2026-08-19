@@ -142,9 +142,11 @@ bash run_test.sh -d 100 --iperf --iperf-start-time 40 --iperf-duration 30 \
 ```bash
 grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
 ```
-- ①基线：`st_rtt_us≈41000`（40ms 设定+转发开销，偏差 ~4% 正常）、`loss=0`、bw score 双侧对称；
+- ①基线：`st_rtt_us≈41000`（40ms 设定+转发开销，偏差 ~4% 正常）、`st_loss≈0.06`、`bw≈120`，双侧对称；
+  > ⚠ **loss 不是 0** —— `midr-pm-test.toml` 双向各注入 5% 丢包（2026-08-19 合入 zhc 版本，此前我方一直跑的是零丢包旧版）。往返叠加后 I-5 实测 ≈6%，bw score 随之从零丢包时的 ~300 掉到 ~120（loss 在 bw_score 的分母里）。**若看到 `loss=0.000000`，说明用的是旧 toml**。
+  > 另一个连带变化：**E-1 发送次数从 3 次升到 ~22 次**（90s 一轮，A/B 各计）——丢包率天然抖动，频繁碰到去抖的 loss 绝对差阈值（0.01）。零丢包时全靠 30s 兜底，故只有 3 次。做"行为等价"类对照时**别跨轮比绝对值**（丢包是随机的），要比同一轮内的自洽关系（如 upsert 次数 == E-1 次数）。
 - ②亚饱和：**应无明显扰动**（不误报劣化才是对的）；
-- ③超饱和：iperf 摘要应见丢包，I-5 的 loss/bw 应现劣化、撤流后回落（PM 感知劣化的正证据）。
+- ③超饱和：iperf 摘要应见丢包，I-5 的 loss/bw 应在基线之上**再现劣化**、撤流后回落（PM 感知劣化的正证据）。
 - ⚠ `bgpd-a.log` **跨轮追加**（坑 5）：按时间戳分轮读，或每轮前手动删。
 - 出图（可选，需 matplotlib）：`python3 plot_pm.py bgpd-a.log --output pm_results.png`
 

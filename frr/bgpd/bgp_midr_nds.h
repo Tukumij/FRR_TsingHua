@@ -850,6 +850,33 @@ midr_nds_attach_mark_failed(struct bgp *bgp, struct in_addr transport);
 extern bool midr_nds_is_bootstrap(struct bgp *bgp);
 
 /*
+ * 这条链路是不是「保底边」——即对端是引导节点（骨干互连 / 挂靠 / 手配指向引导）。
+ *
+ * 用途：轮 2 起 link 上报出口据此跳过保底边（执行总纲"对接第二组携带项"的硬
+ * 要求，已向第二组预告）。他们发送端无闸，我方若把保底链路 upsert 出去，会全网
+ * 泛洪一批各节点 lsdb 最终判 unusable 的无效 NLRI。
+ *
+ * 判据三选一命中即真，**顺序即可靠性**：
+ *   ① 引导候选池按 rid 命中 —— 引导不发 Node NLRI、不在任何人的节点表里，这是
+ *      唯一认得出手配骨干边对端的途径，也正好补上台账认不出的 MANUAL 盲区
+ *      （台账只记"运维手配"、不记对端身份）；
+ *   ② 会话台账 reason ∈ {BACKBONE, ATTACH} —— 自动建的保底边一律有账，按条目
+ *      里的 remote_rid 认人（不用 transport 反查，省一次节点表查询）；
+ *   ③ 节点表条目带 BOOTSTRAP 位 —— 兜底。引导正常不发 NLRI 进不了节点表，留着
+ *      是防"将来放开引导发 NLRI"时这里静默失灵（那件事的触发条件见记档清单）。
+ */
+extern bool midr_nds_link_is_backbone(struct bgp *bgp,
+				      const struct prefix *remote_node_id);
+
+/*
+ * shim 专用（轮 4 随 bgp_midr_group2_shim.c 一并删除）：按对端 router-id 反查
+ * link_entry 并调 E-1 发 Link NLRI。存在的理由 = E-1 与 global_view 查找都是
+ * bgp_midr_nds.c 的 static，而 shim 手上只有 uint32 形式的 rid。
+ */
+extern void midr_nds_e1_write_by_rid(struct bgp *bgp, uint32_t remote_rid,
+				     uint64_t seqno);
+
+/*
  * 把"引导节点该有的样子"坐实（幂等；非引导直接返回）：清群代表位、清群号、
  * 关掉 BGP-LS 本地拓扑导出。冲突配置一律**引导优先**，被清的项各打一条 warn。
  * 调用点两个：`bgp_config_end` 钩子（配置期收尾，治 conf 行序）与 vty 的
