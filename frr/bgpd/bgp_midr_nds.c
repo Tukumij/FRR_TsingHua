@@ -522,7 +522,7 @@ static void midr_nds_ledger_age_scan(struct bgp *bgp)
 			  midr_session_reason_str(aged[i].reason),
 			  MIDR_SESSION_DOWN_AGE);
 		midr_ctrl_detach_transport(bgp, aged[i].transport,
-					   aged[i].rid);
+					   aged[i].rid, false);
 	}
 
 	if (n == MIDR_AGE_SCAN_MAX)
@@ -763,6 +763,18 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 
 	if (!bgp || !bgp->midr_nds_info || !nlri || !ls_attr)
 		return;
+
+	/*
+	 * 退网守卫（决策 midr-shutdown-semantics §3 C-1，退网专题步 2 之一）：
+	 * 退网 = 不再参与 MIDR，收到的远端 Node NLRI 一律丢弃。
+	 * 不拦的后果：对端每 5s 重发一次自身 Node NLRI，十几秒就把刚清空的节点表
+	 * 灌回来，发现链跟着把会话也建回来——退网白做（判据 4 的旧败正样本）。
+	 * `no midr shutdown` 清位即自动恢复，无需任何额外动作。
+	 */
+	if (bgp->midr_nds_info->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃收到的远端 Node NLRI（本机已退网）");
+		return;
+	}
 
 	gv = bgp->midr_nds_info->global_view;
 	midr_prefix_from_in_addr(&key.node_id,
@@ -1315,7 +1327,7 @@ void midr_nds_attach_detach_all(struct bgp *bgp)
 		}
 
 	for (i = 0; i < n; i++)
-		midr_ctrl_detach_transport(bgp, doomed[i], rids[i]);
+		midr_ctrl_detach_transport(bgp, doomed[i], rids[i], false);
 
 	if (n)
 		MIDR_LOG("MIDR 挂靠：已拆除 %u 条挂靠会话（非 ATTACH 的边一律未动）",
@@ -1438,6 +1450,43 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 	return connected;
 }
 
+/*
+ * 清锚点评估的两样上下文：备选群号 anchor_group_id[] 与 60s 热身定时器
+ * t_anchor_probe_done（决策 midr-shutdown-semantics §5.4）。
+ *
+ * ⚠ 锚点（搭桥）全套是 zhc 的交付（合并提交 502007a6），本函数**不碰他的判定
+ * 逻辑**，只补异常路径上的清理时机。为什么要补：这两样目前只在正常路径清零
+ * （RECOMMEND 开头、ANCHOR 执行完），定时器更是只在实例销毁时才 cancel——于是
+ * 退网 / 改组 / 中止 join 之后，迟到的定时器会拿着**过期的备选群**触发
+ * ANCHOR_PROBE_DONE，CL 按陈旧上下文去选锚建连。
+ *
+ * ⚠ 挂点只挂"异常路径"，**绝不挂 midr_group_reconverge**：那个函数正常入网
+ * （I-7 JOIN）也要走，而那一刻锚点评估正合法在途——zhc 自己在本文件
+ * midr_group_reconverge 头注释第 4 步里点明过这个坑（"这两个次优群的代表暂不
+ * 收口……提前删了 link 数据会让锚点评估白算"）。挂那儿 = 群间锚点边永远建不起来。
+ * 四个挂点：退网 / 手动改组 / 重开 join round / 中止 join。
+ */
+void midr_nds_anchor_ctx_clear(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	if (!mi->anchor_group_id[0] && !mi->anchor_group_id[1] &&
+	    !mi->t_anchor_probe_done)
+		return; /* 没有残留，静默 */
+
+	MIDR_LOG("MIDR 锚点：清理评估上下文（备选群 %u/%u，热身定时器 %s）",
+		 mi->anchor_group_id[0], mi->anchor_group_id[1],
+		 mi->t_anchor_probe_done ? "在武装" : "无");
+
+	mi->anchor_group_id[0] = 0;
+	mi->anchor_group_id[1] = 0;
+	event_cancel(&mi->t_anchor_probe_done);
+}
+
 void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 {
 	struct bgp_midr_nds *mi;
@@ -1452,6 +1501,20 @@ void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 	 * RECOMMEND/CREATE 分支与退网回落读到 0、等同于"没配过"。
 	 */
 	mi->config_group_id = new_gid;
+
+	/*
+	 * 退网期只改值、不重收敛（决策 midr-shutdown-semantics §5.1 / 退网专题步 4）。
+	 * 退网态下没有会话、没有节点表，reconverge 三步（重通告 / 与新群成员建连 /
+	 * 拆旧群邻接）全是空转，重通告还会被 propagate_self 的 shutdown 守卫吞掉。
+	 * 运行值跟着配置值走，重入（`no midr shutdown`）时 join 编排按新值起步。
+	 */
+	if (mi->shutdown) {
+		mi->local_group_id = new_gid;
+		midr_nds_local_node_update(bgp);
+		MIDR_LOG("MIDR 换组(手动)：本机处于退网态，只记配置群号 %u（重入时生效，不重收敛）",
+			 new_gid);
+		return;
+	}
 
 	/* old==new 短路：无变化不折腾会话。 */
 	if (mi->local_group_id == new_gid) {
@@ -1474,6 +1537,14 @@ void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid)
 					   * 死掉时守卫（intent+地址匹配）自然忽略 */
 		MIDR_LOG("MIDR 换组(手动)：作废在途加入意图");
 	}
+
+	/*
+	 * 挂点②（配套一）：手动改组 = 运维强制切换，上一轮 RECOMMEND 存的备选锚点
+	 * 群是按旧群号算出来的，已经过期——清掉，免得迟到的定时器按它建连。
+	 * 清在 reconverge **之前**、且只清在这条手动路径上：reconverge 还被 I-7 的
+	 * JOIN/LEAVE 共用，那两条路上锚点评估是合法在途的（见 anchor_ctx_clear 注释）。
+	 */
+	midr_nds_anchor_ctx_clear(bgp);
 
 	MIDR_FLOW_LOG("MIDR 换组(手动)：群 %u -> %u", mi->local_group_id, new_gid);
 	midr_group_reconverge(bgp, new_gid);
@@ -2079,6 +2150,20 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 void midr_nds_notify_cl(struct bgp *bgp, enum midr_trigger_type trigger)
 {
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+
+	/*
+	 * 退网守卫（退网专题步 2 之二）：退网期对 CL 完全静默。一处拦三害——
+	 *   ① 退网清表时每删一个条目的 NODE_CHANGE 噪声（判据 6）；
+	 *   ② periodic_sync 每 30s 的定期递交（退网后 CL 不该再评估留群/退群）；
+	 *   ③ **ISOLATED 自救**：退网后会话全拆，孤岛判定必然命中，CL 会回
+	 *      RECONNECT 清群重走 bootstrap join——等于把刚退的网自动拉回去。
+	 * 放在 I-3 唯一出口上，上游三个触发源一道拦住，不必各自设防。
+	 */
+	if (mi && mi->shutdown) {
+		MIDR_LOG("MIDR 退网：抑制 I-3 递交（trigger=%d，本机已退网）",
+			 trigger);
+		return;
+	}
 
 	if (mi && mi->cl_callback)
 		mi->cl_callback(bgp, trigger, mi->global_view);
@@ -3098,6 +3183,13 @@ static void midr_join_round_start(struct bgp *bgp)
 		return;
 	}
 
+	/*
+	 * 挂点③（配套一）：开新一轮 join = 从头再来，上一段人生留下的锚点评估上下文
+	 * 一律作废。放在这里一处，四个 round 入口（手动 bootstrap / 种子自举 /
+	 * 退网重入 / I-7 LEAVE 后自动重入）全覆盖。
+	 */
+	midr_nds_anchor_ctx_clear(bgp);
+
 	/* 表达一个尚未落定的加入意图：REP_LIST_RESP 到达时凭此放行进入 join。
 	 * 手动换组会作废它，届时迟到的响应被丢弃（见 midr_nds_set_group_id）。 */
 	mi->join_intent = true;
@@ -3261,6 +3353,13 @@ void midr_join_bootstrap_failed(struct bgp *bgp, struct in_addr failed)
 			  listcount(mi->bootstrap_list));
 
 		/*
+		 * 挂点④之二（配套一）：本轮一个 REP_LIST_RESP 都没拿到，手里的锚点
+		 * 备选群只可能是上一轮的残留——清掉再往下走（下面会以空目录触发
+		 * REP_PROBE_DONE 交 CL 判自建群，那之后的 RECOMMEND 会重新存新的）。
+		 */
+		midr_nds_anchor_ctx_clear(bgp);
+
+		/*
 		 * 机制Ⅰ（场景 B，批 5c）：候选耗尽 = 挨个问遍也没问出任何群代表。
 		 * 全网还没有群时目录必空、每台引导都按"空目录沉默"不应答，照样会
 		 * 走到这里——这正是冷启动死锁（第一个节点永远入不了网）。
@@ -3334,6 +3433,12 @@ void midr_bootstrap_clear(struct bgp *bgp)
 		XFREE(MTYPE_MIDR_BOOTSTRAP_ENTRY, b);
 	}
 
+	/*
+	 * 挂点④（配套一）：清空候选 = 中止 join，锚点评估上下文一并作废——否则
+	 * 迟到的热身定时器还会按过期备选群触发 ANCHOR_PROBE_DONE。
+	 */
+	midr_nds_anchor_ctx_clear(bgp);
+
 	/* 连带作废在途加入意图（与手动换组同款中止语义，批注点 C 已拍板）：
 	 * 清空候选 = 运维明确表态"别入网了"，迟到的 REP_LIST_RESP 也被丢弃。 */
 	if (mi->join_intent || mi->join_in_progress) {
@@ -3343,6 +3448,200 @@ void midr_bootstrap_clear(struct bgp *bgp)
 		mi->join_group_id = 0;
 		MIDR_LOG("MIDR bootstrap：清空候选清单并作废在途加入意图");
 	}
+}
+
+/* ===========================================================================
+ * 退网 / 重入（决策 docs/decisions/midr-shutdown-semantics.md）
+ *
+ * `midr shutdown` 的语义是**退网**、不是行政性暂停：本机退化成"只有静态配置、
+ * 尚未入网"的新节点——撤自身通告 + 拆掉自己建的全部 MIDR 会话 + 停掉全部探测 +
+ * 清空节点表 + 群号回落配置值 + 对 CL 静默。bgpd 进程与 underlay BGP **一动不动**
+ * （"只退 MIDR、不退 BGP"是红线）。
+ * `no midr shutdown` 则完全按新节点入网走：清位 + 重新通告 + 经引导 join，零特判。
+ * =========================================================================*/
+
+unsigned int midr_nds_shutdown_enter(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+	struct listnode *node;
+	struct midr_session_ledger_entry *e;
+	struct midr_node_entry *entry;
+	struct in_addr *doomed_t = NULL;
+	struct in_addr *doomed_rid = NULL;
+	bool *doomed_manual = NULL;
+	unsigned int n = 0, i, manual = 0, cleared = 0, reps;
+	int stopped;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return 0;
+	mi = bgp->midr_nds_info;
+
+	/*
+	 * ① 置位必须是第一动作：两道守卫（收包 midr_nds_on_node_nlri / I-3 出口
+	 * midr_nds_notify_cl）与 propagate_self 的 keepalive 抑制全靠它，下面每一步
+	 * 的连锁反应都被它压住——否则清表会喷 NODE_CHANGE、拆会话会引来重建。
+	 */
+	mi->shutdown = true;
+
+	/*
+	 * ② 撤自身通告。LEAVE 分支在 propagate_self 里排在 shutdown 判断**之前**，
+	 * 所以先置位不会把自己这发 withdraw 吞掉（读码核实，退网专题答 2）。
+	 */
+	midr_nds_report_node(bgp, MIDR_ORIGIN_LEAVE);
+
+	/*
+	 * ③ 拆会话：**凭台账认边**，不遍历节点表——纯锚点边不置 is_adjacent，
+	 * 按节点表遍历会漏拆（结论 1"拆边凭台账认边"）。
+	 *
+	 * MANUAL 也拆（2026-08-21 拍板，推翻"本端也豁免"的原案）：退网是运维显式
+	 * 敲的命令、与手配同级，留一条还在收发 BGP-LS 的会话，对上层（CL / 第二组
+	 * 拓扑视图）的影响说不清，拆干净是保守方向；拆时提醒运维重入后重敲。
+	 * 对端那半边不受影响——它收到的是 withdraw、走自动路径，仍被 α 豁免拦下
+	 * （只 warn 不拆，判据 1）。
+	 *
+	 * 先快照再拆：拆边内部要销账（改的正是脚下这张链表），边遍历边改必崩
+	 * ——与 midr_nds_attach_detach_all 同款写法。
+	 * 复用静态会话的直连邻接、frr.conf 手写的静态邻居都不在台账，天然不碰
+	 * （判据 3 守的就是这条）。
+	 */
+	if (mi->session_ledger && !list_isempty(mi->session_ledger)) {
+		unsigned int cnt = listcount(mi->session_ledger);
+
+		doomed_t = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_t));
+		doomed_rid = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_rid));
+		doomed_manual = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_manual));
+
+		for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, e)) {
+			doomed_t[n] = e->transport;
+			doomed_rid[n] = e->remote_rid;
+			doomed_manual[n] = (e->reason == MIDR_SESSION_MANUAL);
+			n++;
+		}
+
+		for (i = 0; i < n; i++) {
+			if (doomed_manual[i]) {
+				manual++;
+				zlog_warn("MIDR 退网：拆除运维手配会话 %pI4（台账 MANUAL）——重入后如仍需要，请重敲 midr session",
+					  &doomed_t[i]);
+			}
+			midr_ctrl_detach_transport(bgp, doomed_t[i],
+						   doomed_rid[i], true);
+		}
+
+		XFREE(MTYPE_TMP, doomed_t);
+		XFREE(MTYPE_TMP, doomed_rid);
+		XFREE(MTYPE_TMP, doomed_manual);
+	}
+
+	/*
+	 * ④ 全量停探（I-2）。不逐边配对：join 期对群代表/成员起的探测、锚点评估对
+	 * 次优群代表起的探测都不在节点表里，逐节点停会漏，漏掉的就是停不下来的探测流。
+	 */
+	stopped = midr_pm_remove_all_targets(bgp, MIDR_STOP_GRACEFUL_SHUTDOWN);
+
+	/*
+	 * ⑤ 清节点表，**self 条目除外**（它由本机运行态刷新、不是学来的）。
+	 * 逐个先走 detach 全套再删条目：停探（与 ④ 重复但幂等）、链路事实 withdraw、
+	 * 删本地链路、清邻接位。必须走 detach 的关键是 withdraw 那件——轮 3 定的
+	 * **墓碑口径**（撤销留墓碑、reported 置假、version 就地延续）在它里面，绕开
+	 * 自己写会让重入后重报的 version 从头起、被对端按"不比墓碑新"静默吞掉
+	 * （判据 7 验的正是这个）。
+	 * teardown_session 传 false：会话已在 ③ 按台账处理完，这里再拆会绕开台账。
+	 */
+	frr_each_safe (midr_node_hash, &mi->global_view->nodes, entry) {
+		if (entry->is_self)
+			continue;
+		midr_nds_detach_node(bgp, entry, MIDR_STOP_GRACEFUL_SHUTDOWN,
+				     false);
+		midr_node_hash_del(&mi->global_view->nodes, entry);
+		XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
+		cleared++;
+	}
+
+	/*
+	 * ⑥ 身份回落成"尚未入网的新节点"。
+	 * 群号：回落到配置值——JOIN 来的群号清掉、手配的保留（config_group_id 就是
+	 * 为这件事而与运行值分离的，见其字段注释）。
+	 * 群代表位：一律清。它没有"出处存底"字段可回落，手配过的按"退网清运行态、
+	 * 手配的提醒重敲"处置（与 MANUAL 会话同口径，结论 3）；重入后要不要再当代表，
+	 * 由 join 落定规则重判。经 setter 清是为了走它那条统一出口（卸任钩子会顺带
+	 * 拆挂靠边，此刻台账已空、空转无害；它内部的重通告被 shutdown 守卫吞掉）。
+	 * join / 锚点残留：一并清干净，免得重入时踩到上一段人生的状态。
+	 */
+	mi->local_group_id = mi->config_group_id;
+	if (mi->local_capabilities & MIDR_CAP_GROUP_REP)
+		midr_nds_set_capability(bgp, mi->local_capabilities &
+						     ~MIDR_CAP_GROUP_REP);
+
+	mi->join_intent = false;
+	mi->join_in_progress = false;
+	mi->join_phase = MIDR_JOIN_IDLE;
+	mi->join_group_id = 0;
+	mi->bootstrap_cur = NULL;
+	midr_nds_anchor_ctx_clear(bgp); /* 挂点①（配套一） */
+
+	/*
+	 * 群代表目录也清（2026-08-21 补）：它是上一段人生学来的网络状态——目录条目
+	 * 由 REP_LIST_RESP 灌入 + 按能力位推导，全都描述"网里现在有哪些群、代表是谁"。
+	 * 退网 = 退化成尚未入网的新节点，而新节点的目录本来就是空的；留着它，重入时
+	 * CL 可能读到早已不存在的群/代表（`midr_rep_dir_add` 按群更新，那些群若已解散
+	 * 就永远没人来覆盖），`show midr reps` 也会显示过期条目。
+	 * 放在步④全量停探**之后**：目录里的代表在 join 期起过探测，先停探再清目录，
+	 * 不会留下没人认领的探测上下文。
+	 * ⚠ 这份目录自 2026-08-11（批 1.5 删 `midr rep group`）起**不再有任何 show 命令
+	 * 展示**（`show midr reps` 只剩从节点表推导的那段），所以清没清全靠这条日志看。
+	 */
+	reps = mi->rep_dir ? listcount(mi->rep_dir) : 0;
+	midr_rep_dir_clear(bgp);
+	if (reps)
+		MIDR_LOG("MIDR 退网：清空群代表目录 %u 条（join 时收来的死快照，重入会重新问引导要）",
+			 reps);
+
+	/* self 条目跟着运行态刷一次，否则 `show midr nodes` 里自己那行还挂着旧群号
+	 * 和旧能力位（它不在上面的清表范围内）。 */
+	midr_nds_local_node_update(bgp);
+
+	zlog_info("MIDR 退网：已撤销自身通告，拆除会话 %u 条（其中运维手配 %u 条）、停探 %d 个目标、清空节点表 %u 个条目，群号回落 %u",
+		  n, manual, stopped, cleared, mi->local_group_id);
+
+	/* ⑦ bgpd 与 underlay 一动不动——本函数不碰任何非 MIDR 的 peer/路由。 */
+
+	return manual;
+}
+
+bool midr_nds_shutdown_exit(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return false;
+	mi = bgp->midr_nds_info;
+
+	/* ① 清位：两道守卫随之解除，keepalive 下一拍自动恢复重发。 */
+	mi->shutdown = false;
+
+	/* ② 重新通告自己（群号 = 退网时回落的配置值）。 */
+	midr_nds_report_node(bgp, MIDR_ORIGIN_REJOIN);
+
+	/*
+	 * ③ 重新入网。退网把节点表和群号都清了，光恢复通告等于一个谁也不认识的孤
+	 * 节点——必须像新节点一样从引导候选问起（决策 §3 C-2：走与新节点完全相同的
+	 * join、零特判）。编排复用 midr_join_round_start（手动 bootstrap / 种子自举
+	 * 共用的那条路），"群号听配置还是听 CL"的分岔 08-06 已在 join 里落地。
+	 *
+	 * 候选清单为空 = 没有引导可问，入不了网：打 warn 等运维补候选，**不保留**
+	 * "退回自己直接通告等人来捞"——那正是退网语义要去掉的东西（移交后通告归第二
+	 * 组、我方无权自发，孤岛状态发了也传不出去）。
+	 */
+	if (!mi->bootstrap_list || list_isempty(mi->bootstrap_list)) {
+		zlog_warn("MIDR 重入：已恢复通告，但引导候选清单为空、无法发起加入——请先配 midr bootstrap <IP> remote-as <ASN>");
+		return false;
+	}
+
+	zlog_info("MIDR 重入：恢复通告，按新节点流程重新经引导加入（%u 个候选）",
+		  listcount(mi->bootstrap_list));
+	midr_join_round_start(bgp);
+	return true;
 }
 
 /* ===========================================================================
@@ -3807,7 +4106,7 @@ void midr_nds_attach_on_session_down(struct bgp *bgp, struct in_addr transport)
 
 	zlog_info("MIDR 挂靠：到引导 %pI4（rid %pI4）的挂靠会话掉线——先拆旧边，再拉新名单重挑",
 		  &transport, &rid);
-	midr_ctrl_detach_transport(bgp, transport, rid);
+	midr_ctrl_detach_transport(bgp, transport, rid, false);
 
 	/* 已卸任就只拆不补（名单回来时 attach_pick 也会再兜一道）。 */
 	if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP))

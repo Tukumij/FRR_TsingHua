@@ -263,9 +263,13 @@ extern void midr_ctrl_on_node_remove(struct bgp *bgp,
  * 对端是引导节点时节点表里没有它的条目，故不走 on_node_remove 那条路；内部拼
  * 临时条目后复用同一套拆除逻辑（MANUAL 豁免 + 销账 + ⑦ 归属守卫）。
  * rid 只用于日志可读，可为 0。
+ *
+ * force：真则跳过 MANUAL 豁免（α）。**只有本端 `midr shutdown` 退网传 true**
+ * ——那是运维显式命令、与手配同级；自动路径（挂靠卸任、B1 老化、换台先拆旧）
+ * 一律传 false。判据与理由见 midr_try_disconnect 内 α 注释。
  */
 extern void midr_ctrl_detach_transport(struct bgp *bgp, struct in_addr transport,
-				       struct in_addr rid);
+				       struct in_addr rid, bool force);
 
 /*
  * Initiate BGP sessions to every non-self node in the given group (used by

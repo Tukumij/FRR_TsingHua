@@ -742,26 +742,51 @@ DEFUN(no_midr_transport_address,
 }
 
 /* ------------------------------------------------------------------ */
-/* midr shutdown   (graceful departure: withdraw self + stop keepalive) */
+/* midr shutdown   (退网：撤通告 + 拆会话 + 停探 + 清表 + 群号回落)      */
+/*                                                                      */
+/* 语义是**退网**不是暂停：本机退化成"只有静态配置、尚未入网"的新节点，  */
+/* bgpd 与 underlay 一动不动。动作全在 NDS 层，本命令只置状态并回显      */
+/* （"midr 命令只置状态"的规矩：动作交事件 / 收敛机器 / config_end）。   */
+/* 决策 docs/decisions/midr-shutdown-semantics.md                        */
 /* ------------------------------------------------------------------ */
 
 DEFUN(midr_shutdown,
       midr_shutdown_cmd,
       "midr shutdown",
       "MIDR configuration\n"
-      "Gracefully leave MIDR: withdraw our Node NLRI and stop advertising\n")
+      "Leave the MIDR fabric: withdraw, tear down MIDR sessions, stop probing\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	bool was_rep;
+	unsigned int manual;
 
 	if (!bgp->midr_nds_info) {
 		vty_out(vty, "%% MIDR not initialized\n");
 		return CMD_WARNING;
 	}
 
-	bgp->midr_nds_info->shutdown = true; /* keepalive will stop re-originating */
-	midr_nds_report_node(bgp, MIDR_ORIGIN_LEAVE); /* withdraw: we are leaving */
+	if (bgp->midr_nds_info->shutdown) {
+		vty_out(vty, "MIDR: 已处于退网状态，无动作\n");
+		return CMD_SUCCESS;
+	}
 
-	vty_out(vty, "MIDR: gracefully shut down (Node NLRI withdrawn)\n");
+	/* 角色位在 enter 里会被清掉，提醒要用的信息先取。 */
+	was_rep = !!(bgp->midr_nds_info->local_capabilities &
+		     MIDR_CAP_GROUP_REP);
+
+	manual = midr_nds_shutdown_enter(bgp);
+
+	vty_out(vty,
+		"MIDR: 已退网（撤销自身通告、拆除 MIDR 会话、停止探测、清空节点表；群号回落 %u）\n",
+		bgp->midr_nds_info->local_group_id);
+	/* 运维手配过的两样：退网清运行态，提醒重入后自己重敲（不替运维记账）。 */
+	if (manual)
+		vty_out(vty,
+			"%% 其中 %u 条是运维手配会话——重入后如仍需要，请重敲 `midr session <IP> remote-as <ASN>`\n",
+			manual);
+	if (was_rep)
+		vty_out(vty,
+			"%% 已卸掉群代表角色——重入后如仍需要，请重敲 `midr role group-rep`\n");
 	return CMD_SUCCESS;
 }
 
@@ -770,7 +795,7 @@ DEFUN(no_midr_shutdown,
       "no midr shutdown",
       NO_STR
       "MIDR configuration\n"
-      "Rejoin MIDR: resume advertising our Node NLRI\n")
+      "Rejoin the MIDR fabric: re-advertise and join via a bootstrap node\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
@@ -779,10 +804,17 @@ DEFUN(no_midr_shutdown,
 		return CMD_WARNING;
 	}
 
-	bgp->midr_nds_info->shutdown = false;
-	midr_nds_report_node(bgp, MIDR_ORIGIN_REJOIN); /* re-announce ourselves */
+	if (!bgp->midr_nds_info->shutdown) {
+		vty_out(vty, "MIDR: 当前未退网，无动作\n");
+		return CMD_SUCCESS;
+	}
 
-	vty_out(vty, "MIDR: resumed (Node NLRI re-originated)\n");
+	if (midr_nds_shutdown_exit(bgp))
+		vty_out(vty,
+			"MIDR: 已重入（恢复通告，按新节点流程重新经引导加入）\n");
+	else
+		vty_out(vty,
+			"%% MIDR: 已恢复通告，但引导候选清单为空、未发起加入——请先配 `midr bootstrap <IP> remote-as <ASN>`\n");
 	return CMD_SUCCESS;
 }
 

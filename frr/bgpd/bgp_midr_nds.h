@@ -679,6 +679,28 @@ extern void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps);
 extern void midr_nds_set_group_id(struct bgp *bgp, uint32_t new_gid);
 
 /*
+ * 清锚点评估上下文（备选群号 + 60s 热身定时器）。挂在**异常路径**收尾：退网、
+ * 手动改组、重开 join round、中止 join。
+ * ⚠ 绝不能挂 midr_group_reconverge——I-7 JOIN 正常入网也走它，那时锚点评估
+ * 合法在途，清了等于群间锚点边永远建不起来。详见函数定义处注释。
+ */
+extern void midr_nds_anchor_ctx_clear(struct bgp *bgp);
+
+/*
+ * 退网 / 重入（决策 midr-shutdown-semantics）。`[no] midr shutdown` 的全部动作，
+ * vty 层只负责回显。
+ *
+ * enter：置 shutdown 位 → 撤自身通告 → 凭台账拆光自建会话（含 MANUAL，运维意志）
+ *        → 全量停探 → 清节点表（除 self）→ 群号回落配置值 + 清群代表位 / join /
+ *        锚点残留。bgpd 与 underlay 一动不动。
+ *        返回**被拆掉的 MANUAL 会话条数**，供 vty 提醒运维重入后重敲。
+ * exit ：清位 → 重新通告 → 走与新节点相同的 join。
+ *        返回是否真的发起了加入（候选清单为空时只 warn 并返回 false）。
+ */
+extern unsigned int midr_nds_shutdown_enter(struct bgp *bgp);
+extern bool midr_nds_shutdown_exit(struct bgp *bgp);
+
+/*
  * Single entry point for advertising/withdrawing our own Node NLRI to the
  * fabric.  Centralises the shutdown guard and debug logging that were
  * previously scattered across every bgp_ls_originate_bgp_node() call site.

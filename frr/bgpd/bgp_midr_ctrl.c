@@ -1144,6 +1144,14 @@ struct stream *midr_ctrl_on_tcp_request(struct bgp *bgp, const uint8_t *payload,
 	if (msg.version != MIDR_CTRL_MSG_VERSION)
 		return NULL;
 
+	/* 退网守卫（TCP 请求侧，同 UDP 那道的理由）：退网了就不再以引导/代表身份
+	 * 应答任何列表请求。返回 NULL = 沉默不回包，与闸门不过时同款处置。 */
+	if (mi->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃控制通道 TCP 请求 type=%u（本机已退网）",
+			 msg.type);
+		return NULL;
+	}
+
 	switch (msg.type) {
 	case MIDR_CTRL_REP_LIST_REQ:
 		/* Only a bootstrap node answers (闸门照 MEMBER_LIST 的
@@ -1237,6 +1245,15 @@ void midr_ctrl_on_tcp_response(struct bgp *bgp, uint8_t req_type,
 	if (hdr->version != MIDR_CTRL_MSG_VERSION)
 		return;
 
+	/* 退网守卫（TCP 响应侧）：退网时 join 状态已清空，迟到的 REP/MEMBER_LIST_RESP
+	 * 不该再灌视图、更不该推进一个已经不存在的 join（join_intent 那道守卫只拦
+	 * REP_LIST_RESP 那一路，这里一并堵死）。 */
+	if (bgp->midr_nds_info && bgp->midr_nds_info->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃控制通道 TCP 响应 type=%u（本机已退网）",
+			 hdr->type);
+		return;
+	}
+
 	switch (hdr->type) {
 	case MIDR_CTRL_REP_LIST_RESP:
 		if (req_type != MIDR_CTRL_REP_LIST_REQ) {
@@ -1291,6 +1308,26 @@ static void midr_ctrl_udp_recv(struct event *t)
 	}
 	if (buf[0] != MIDR_CTRL_MSG_VERSION)
 		return;
+
+	/*
+	 * 退网守卫之三（控制通道入站）。**必须放在 recvfrom 之后**：提前 return
+	 * 数据报还赖在缓冲区里，读事件会立刻再触发，转成忙等。
+	 *
+	 * 为什么需要这一道（实测挖出，2026-08-21 骨干台子）：退网本体把会话拆净、
+	 * 节点表清空之后，对端的 PEER_REQUEST 一到，本机照旧"应邀回配"，当场把会话
+	 * 又建了回来——日志实录：退网收尾行的**下一行**就是 `PEER_REQUEST … peering
+	 * back` + 台账重新登记。只堵 BGP-LS 收包与 I-3 递交两条路是不够的，5859
+	 * 控制通道是第三条独立入站路径。
+	 *
+	 * 一律丢弃、不分类型：退网 = 不再参与 MIDR。回配建连（PEER_REQUEST /
+	 * ATTACH_REQUEST）是参与；以引导/代表身份应答目录（REP/MEMBER/BOOTSTRAP_LIST
+	 * _REQ）也是参与；迟到的 *_RESP 更不该推进一个已经不存在的 join。
+	 */
+	if (mi->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃控制通道 UDP 消息 type=%u（本机已退网）",
+			 buf[1]);
+		return;
+	}
 
 	switch (buf[1]) {
 	case MIDR_CTRL_PEER_REQUEST:
@@ -1780,7 +1817,8 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 }
 
 static void midr_try_disconnect(struct bgp *bgp,
-				const struct midr_node_entry *entry)
+				const struct midr_node_entry *entry,
+				bool force)
 {
 	union sockunion su;
 	struct prefix locator;
@@ -1807,8 +1845,15 @@ static void midr_try_disconnect(struct bgp *bgp,
 	 * 换成第二组的 withdraw 回调后，这道守卫照旧生效。
 	 *
 	 * warn 级、不带 debug 门控：本案的"静默拆边"正是两处日志都 debug 级害的。
+	 *
+	 * force 旁路（退网专题，2026-08-21）：α 防的是**自动侧**越权拆运维的账，
+	 * 而本端 `midr shutdown` 是运维显式敲的命令、与手配同级——退网要把本机的
+	 * MIDR 会话拆净（留一条还在收发 LS 的会话，对上层的影响说不清），故那一条
+	 * 路径传 force=true 走旁路。**除退网外一律传 false**：expire / 对端 withdraw /
+	 * 换组 / 挂靠卸任 / B1 老化都是自动侧，豁免照旧。对端那半边收到的是
+	 * withdraw、走的正是自动路径，所以仍被 α 拦下（只 warn 不拆，判据 1）。
 	 */
-	if (locator.family == AF_INET) {
+	if (locator.family == AF_INET && !force) {
 		const struct midr_session_ledger_entry *led =
 			midr_nds_ledger_lookup(bgp, locator.u.prefix4);
 
@@ -1855,7 +1900,8 @@ static void midr_try_disconnect(struct bgp *bgp,
 
 void midr_ctrl_on_node_remove(struct bgp *bgp, struct midr_node_entry *entry)
 {
-	midr_try_disconnect(bgp, entry);
+	/* 自动路径（expire / 对端 withdraw / 换组清理）：α 豁免照旧生效。 */
+	midr_try_disconnect(bgp, entry, false);
 }
 
 /*
@@ -1867,9 +1913,12 @@ void midr_ctrl_on_node_remove(struct bgp *bgp, struct midr_node_entry *entry)
  * try_disconnect：MANUAL 豁免（α）、销账、⑦ 归属守卫，一个都不绕过。
  *
  * rid 用于日志可读（"拆的是谁"）；给 0 也能工作（locator 由 transport 决定）。
+ *
+ * force 见 midr_try_disconnect 内的 α 说明：只有本端退网（运维显式命令）传 true，
+ * 自动路径一律 false。
  */
 void midr_ctrl_detach_transport(struct bgp *bgp, struct in_addr transport,
-				struct in_addr rid)
+				struct in_addr rid, bool force)
 {
 	struct midr_node_entry e = {};
 
@@ -1882,7 +1931,7 @@ void midr_ctrl_detach_transport(struct bgp *bgp, struct in_addr transport,
 	e.transport_addr = transport;
 	e.has_transport_addr = true;
 
-	midr_try_disconnect(bgp, &e);
+	midr_try_disconnect(bgp, &e, force);
 }
 
 void midr_mark_topology(struct bgp *bgp, const struct midr_node_entry *entry)
