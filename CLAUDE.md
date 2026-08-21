@@ -105,7 +105,9 @@ clab deploy -t containerlab/topo.clab.yaml
 
 **netns 快速回归（2026-07-18 增，不依赖 containerlab）**：`frr/midr-test/` 含两套脚本——cl-test（8 节点 join/CL 全链验证）与 pm-test（rattan 弱网下 PM 指标验证），跑法/依赖/全部坑见 `docs/midr-test运行手册.md`。⚠ 跑前必须 `systemctl stop frr`：宿主常驻 FRR 的 zebra/socket 会穿透 netns 毁掉测试（症状=TCP 通但 BGP 会话全灭）。
 
-**12 节点 clab 回归（2026-07-21 判据适配真 CL）**：`containerlab/midr-join.clab.yaml`——群 1 五台（真 CL ≥5 好链路才 JOIN）、g2a/g3a netem 25/45ms（RECOMMEND 确定性）、g1a 手配目录按群 3→2→1 排序（防"取首条"退化假阳性）。双轮判据（轮 A=JOIN 群 1 / 轮 B=停 g1d/g1e 后 CREATE 群 4）、部署一条龙与坑见 `docs/midr-clab-regression.md`。⚠ 镜像自带的 bgpd **和 vtysh 都是旧版，两个都要 cp**——只换 bgpd 的话，旧 vtysh 启动灌配置会把 frr.conf 里的新 MIDR 命令全灌失败（`processing failure`，MIDR 静默没配上）。
+**15 节点骨干台子 = 当前唯一回归基线（2026-08-21 拍板）**：`containerlab/midr-backbone.clab.yaml` + `configs-backbone/`——真多跳（t1–t3 过境不跑 MIDR）+ 真分离（静态邻居走链路地址不载 LS、overlay 走 transport 载 LS）+ 骨干边天然 MANUAL。**跑法、启动顺序、对照实验方法学见 `docs/midr-backbone运行手册.md`**。⚠ 两条最容易翻车的：① **启动顺序必须 t→b→r→m→z**，用 `sort` 会把 member 排在 rep 前面 → 成员先起 → CREATE + 自任代表、视图畸形（与代码无关，旧码同样中招）；② **换代码做对照必须"全停 → 确认零存活 → 清日志 → 冷启动"**，滚动 restart 时先重启的节点会从没重启的老状态节点学到过期身份，整轮作废。判据脚本 = `frr/midr-test/backbone-discovery/`（发现链 10 条）与 `backbone-shutdown/`（退网）。
+
+**~~12 节点 clab 回归~~（2026-08-21 作废，判据设计留作历史）**：`containerlab/midr-join.clab.yaml`——群 1 五台（真 CL ≥5 好链路才 JOIN）、g2a/g3a netem 25/45ms（RECOMMEND 确定性）、g1a 手配目录按群 3→2→1 排序（防"取首条"退化假阳性）。双轮判据（轮 A=JOIN 群 1 / 轮 B=停 g1d/g1e 后 CREATE 群 4）、部署一条龙与坑见 `docs/midr-clab-regression.md`。⚠ 镜像自带的 bgpd **和 vtysh 都是旧版，两个都要 cp**——只换 bgpd 的话，旧 vtysh 启动灌配置会把 frr.conf 里的新 MIDR 命令全灌失败（`processing failure`，MIDR 静默没配上）。
 
 ## 设计决策记录
 

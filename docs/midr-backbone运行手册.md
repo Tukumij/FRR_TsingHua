@@ -1,0 +1,170 @@
+# 15 节点骨干台子（midr-backbone）运行手册
+
+> **当前唯一的回归基线**（2026-08-21 用户拍板；12 节点 `midr-join` 已作废，`containerlab/部署手册.md`
+> 是给那套写的、只剩历史价值）。cl-test netns 仍可用作快速回归，但它是星形两跳 + 静态会话载 LS 的
+> 旧形态，跨"多跳/真分离"的结论不能只靠它。
+>
+> 这份手册的重点是**怎么把实验跑对**——尤其是启动顺序和对照实验的做法，这两件在本轮踩了整整一天。
+
+## 1. 台子长什么样
+
+15 个容器，`clab-midr-backbone-<名字>`：
+
+| 组 | 节点 | 角色 | 关键配置 |
+|---|---|---|---|
+| 过境 | t1 t2 t3 | **不跑 MIDR**，只提供 underlay 转发 | `frr.conf` 里零 `midr` 关键字 |
+| 引导 | b1–b5 | 专职引导，群号恒 0 | `midr role bootstrap`，**不配** `midr group-id` |
+| 代表 | r1 r2 | 群 1 / 群 2 的代表，带挂靠 | `midr role group-rep` + `midr group-id` |
+| 成员 | m1a m1b m2a | 普通成员 | `midr group-id` + 5 条 `midr bootstrap` |
+| 新节点 | z1 z2 | **无配置群号**，靠引导 join | 只有 `midr bootstrap` |
+
+地址规范：transport(loopback) `10.99.0.<X>`、router-id `10.0.0.<X>`、ASN `65<X>`
+（X：b1–b5=101..105、r1/r2=111/121、m1a/m1b=112/113、m2a=122、z1/z2=191/192、t1–t3=201..203）。
+
+**为什么这套台子能当基线**（12 lab 做不到的三件）：
+- **真多跳**：成员之间没有直连，全靠 t1–t3 过境转发；
+- **真分离**：静态邻居走链路地址（`10.10.x.x`）且**不 activate LS**，MIDR 的 overlay 走 transport（`10.99.0.x`）载 LS，两层各行其道；
+- **骨干边天然 MANUAL**：b1–b5 两两手工互指，是运维手配边的真实样本。
+
+## 2. 编译
+
+```bash
+cd /home/scripts/TsingHua/frr
+make -j$(nproc) bgpd/bgpd          # 只改了内部实现时
+```
+
+真二进制在 `bgpd/.libs/bgpd`（`bgpd/bgpd` 只是 libtool 包装脚本，拷错了不生效）。
+
+**什么时候必须全量 `make` 并连 vtysh 一起拷**：改动里含 `DEFUN` / `DEFPY` / `ALIAS` / `install_element`
+（即动了 CLI 命令表）。判断方法：
+
+```bash
+git diff -- bgpd/ | grep -E "DEFUN|DEFPY|ALIAS|install_element"
+```
+
+有命中就走全量 `make -j$(nproc)` + 两个二进制都拷。只换 bgpd 的话，旧 vtysh 会把新命令全判成语法错误、
+**静默灌不上**（2026-07-21 栽过一次，报错极具迷惑性）。
+
+## 3. 部署 + 冷启动（对照实验必须用这个）
+
+```bash
+cd /home/scripts/TsingHua/frr
+
+# ① 全停（逆序：先停业务节点，再停 underlay）
+for n in z2 z1 m2a m1b m1a r2 r1 b5 b4 b3 b2 b1 t3 t2 t1; do
+  docker exec -u root clab-midr-backbone-$n /usr/lib/frr/frrinit.sh stop
+done
+sleep 8
+
+# ② 确认零存活（不查这步，残留进程会污染整轮实验）
+for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
+  docker exec clab-midr-backbone-$n pgrep -x bgpd >/dev/null 2>&1 && echo "⚠ $n 还活着"
+done
+
+# ③ 换二进制 + 清日志（日志是 append 的，不清会造成假阳性）
+for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
+  docker cp bgpd/.libs/bgpd clab-midr-backbone-$n:/usr/lib/frr/bgpd
+  docker exec clab-midr-backbone-$n sh -c "> /etc/frr/logs/frr.log"
+done
+
+# ④ 按依赖顺序冷启动
+for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
+  docker exec -u root clab-midr-backbone-$n /usr/lib/frr/frrinit.sh start
+  sleep 2
+done
+```
+
+收敛要等 **2.5 分钟左右**（一次 join = RECOMMEND 60s 热身 + MEMBER 60s 热身）。
+
+### 3.1 启动顺序为什么是 `t → b → r → m → z`
+
+按依赖链：**underlay 先通 → 引导能被找到 → 代表先在位 → 成员才问得到群友 → 新节点最后加入**。
+
+⚠ **千万别用 `sort` 排容器名**。字母序是 `b* → m1a,m1b,m2a → r1,r2 → t* → z*`，把 **m**ember 排在
+**r**ep 前面 = 成员先于代表启动。后果是成员问引导要代表目录时群里还没有代表，走
+`目录中无群 N 的代表，跳过探成员直接按配置群号落定` → **CREATE + 自任代表**，整个视图畸形（群 1 会
+冒出三个 GroupRep）。
+
+⚠ 这个现象**与代码无关**——旧码在同样顺序下同样中招（2026-08-21 对照实测确认）。别把它当成 bug 去查。
+
+### 3.2 为什么必须"全停冷启动"而不是滚动 restart
+
+滚动 restart（挨个 `frrinit.sh restart`）会被**上一轮的残留状态污染**：先重启的节点会从**还没重启的
+老状态节点**那里学到过期身份。
+
+实测的翻车现场：b1–b5 重启时 z2 还没重启、仍带着上一轮"群 1 + GroupRep"的身份，引导就把这个过期身份
+学进目录，再喂给后面重启的 m1a/m1b —— 它们于是去向一个根本不是代表的节点要成员表，卡在
+`MEMBER_LIST_REQ 尝试 5 次无响应`，整轮实验作废。
+
+**换代码做 A/B 对照时尤其致命**：两轮的启动条件不一样，结论就不可比。本轮曾据此误判"双代表是新码引入的"，
+换成同顺序冷启动后才发现旧码同样中招。
+
+## 4. 开 debug 频道（restart 会清掉，每轮都要重开）
+
+debug 配置不进 `frr.conf`，进程一重启就没了。判据里凡是 grep `MIDR_LOG` / `MIDR_FLOW_LOG` 级别日志的，
+跑之前必须先开：
+
+```bash
+docker exec clab-midr-backbone-m1a vtysh -c "configure terminal" \
+  -c "log file /etc/frr/logs/frr.log debugging" \
+  -c "debug bgp midr" -c "debug bgp midr discovery"
+```
+
+`zlog_info` / `warn` / `err` 是裸调，不受频道影响、始终输出——判据尽量往这一档靠，省得漏开频道就白跑。
+
+## 5. 观察命令速查
+
+```bash
+v() { docker exec clab-midr-backbone-$1 vtysh -c "$2"; }
+
+v r1 "show midr self"           # 本机群号/能力位/transport（引导查状态只能用它）
+v r1 "show midr nodes"          # 节点表（学到了谁）
+v r1 "show midr neighbors"      # 会话台账，看 Origin 列判断边的来历
+v r1 "show midr join"           # join 进度、bootstrap 候选、正在评估哪些备选群
+v r1 "show bgp summary"         # 静态(10.10.x.x) 与 overlay(10.99.0.x) 两层并存
+v b1 "show midr reps"           # 引导侧：代表目录（推导出来的）
+```
+
+⚠ `show midr neighbors` **混列 Established 与 Active**，判据别数行数、要按 State 判。
+
+## 6. 对照实验方法学（本轮血泪，五条）
+
+1. **换二进制做对照必须固定启动顺序 + 全停冷启动**（见 §3.1、§3.2）。两轮条件不同 = 结论不可比。
+2. **验证某条清理路径时，得先把其它路径全堵死**。例：`is_adjacent` 有三条清理路径（withdraw 的
+   detach、对端改组的 detach、死心清位），本轮验"死心清位"连续三次构造失败，全是被另外两条抢先清了。
+3. **造"建连失败"要两个方向都挡，而且要挡 179 不能只挡 5859**。只挡 5859：BGP 会话（179）照样建成，
+   pending 被"反向会话 Established"信号摘队，走不到死心。只挡入站：对端会主动连过来（双向补边），
+   照样建成。正确做法：
+   ```bash
+   docker exec -u root clab-midr-backbone-m1a iptables -A INPUT -s 10.99.0.113 -p tcp --dport 179  -j DROP
+   docker exec -u root clab-midr-backbone-m1a iptables -A INPUT -s 10.99.0.113 -p udp --dport 5859 -j DROP
+   # 反方向同样来一遍，实验完 iptables -F INPUT
+   ```
+4. **日志是 append 的，实验前必清**，否则历史记录会匹配上判据、造成假阳性。取基线行号也行
+   （`wc -l < frr.log` 存下来，之后 `tail -n +$BASE`）。
+5. **判据要认机制不认结果**：条目在不在、位置上没置上这类结果，旧码也能凑出来，必须连"是谁干的"日志
+   一起认。**拿不到正样本就不算过**——脚本要显式区分"验证通过"与"这轮没造出场景"，后者报 exit 3。
+
+### 6.1 两个常见的假象，先排除再排查
+
+- **withdraw 与 update 多路径赛跑**：某节点快速重启时，它的 withdraw（由各邻居分别发出）与它自己重新
+  通告的 update 会在网里交替到达，导致对端节点表条目**同一秒内反复删建**（实测四轮）。这是 BGP 的固有
+  现象，不是 MIDR 的 bug。收敛条件 = withdraw 全部传播完（秒级）。
+- **`show running-config` 里的 `activate` 不都是配置来的**：MIDR overlay 会话是代码动态 activate 的
+  （`setup_overlay_peer` 必然要激活 LS），也会出现在 running-config 里。查"静态邻居残留"要看**磁盘
+  `frr.conf`**，或者只匹配链路地址：`grep "neighbor 10\.10\."`。
+
+## 7. 判据脚本
+
+- `frr/midr-test/backbone-discovery/run_backbone_discovery.sh` —— 发现链专题 10 条判据（补边、死心清理、
+  退网零实害、引导不被波及、真分离…）
+- `frr/midr-test/backbone-shutdown/*.sh` —— 退网专题判据
+
+两套都遵循同一形态：开 debug 频道 → 取日志基线行号 → 造场景 → `tail -n +$BASE` 抓证据 →
+`pass/fail/nosam` 三态计数 → 有 `nosam` 报 exit 3。写新判据照抄这个骨架。
+
+## 8. 相关文档
+
+- 配置约定（必配 bootstrap、会话分层）→ `containerlab/部署手册.md` §7
+- 发现链改造的全部结论与实验证据 → `docs/decisions/midr-discovery-chain-removal.md`（§5 是本手册 §6 的出处）
+- cl-test / pm-test 的跑法 → `docs/midr-test运行手册.md`（⚠ 跑前必须 `systemctl stop frr`）
