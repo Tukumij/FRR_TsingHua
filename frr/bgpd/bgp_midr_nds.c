@@ -200,6 +200,32 @@ static void midr_global_view_free(struct midr_global_view *gv)
 	XFREE(MTYPE_MIDR_GLOBAL_VIEW, gv);
 }
 
+/*
+ * CL 特供 getter：滤掉群号 0 的节点（引导 + 尚未入群的），CL 读节点表只走这里。
+ *
+ * 判据取群号而非 BOOTSTRAP 能力位：能力位在 TLV 1187、带 seqno 后到，条目可能
+ * 先进表后补位；群号随 NLRI 一起到，没有这个空窗。
+ * 返回值恒非 NULL（无条目就是空表），调用方遍历完 list_delete()——元素是节点表
+ * 条目的**借用指针**，只释放链表本身。
+ */
+struct list *midr_nds_cl_nodes_getter(const struct midr_global_view *gv)
+{
+	struct list *out = list_new();
+	struct midr_node_entry *entry;
+
+	if (!gv)
+		return out;
+
+	frr_each (midr_node_hash, (struct midr_node_hash_head *)&gv->nodes,
+		  entry) {
+		if (entry->group_id == 0)
+			continue;
+		listnode_add(out, entry);
+	}
+
+	return out;
+}
+
 static struct midr_link_entry *
 midr_global_view_find_link(struct midr_global_view *gv,
 			   const struct prefix *node_id)
@@ -425,12 +451,11 @@ void midr_nds_ledger_drop(struct bgp *bgp, struct in_addr transport)
  *
  * 补的是节点表 expire 够不着的那一族："节点还在、只是这条边断了"（对端单侧排
  * 除我之后我这边的残留半边、群代表卸任后引导侧的回配半边），以及"对端压根不在
- * 节点表里"（引导——5b 后不发 Node NLRI，无从过期）。expire 按"节点"判，这里
- * 按"边"判，两条路互补。
+ * 节点表里"的残留。expire 按"节点"判，这里按"边"判，两条路互补。
  *
  * MANUAL 豁免（批 4 的 α 同一条规矩、两个生效点）：手配的边不计时、不进扫描，
- * 只在掉线那一刻 warn 一句——5b 后引导不进节点表，没有任何机制会来拆骨干边，
- * 不吭这一声就是全网静默，运维只能自己去翻 show midr neighbors 才发现。
+ * 只在掉线那一刻 warn 一句——手配边没有任何自动机制会来拆，不吭这一声就是全网
+ * 静默，运维只能自己去翻 show midr neighbors 才发现。
  */
 static void midr_ledger_note_down(struct bgp *bgp, struct in_addr transport)
 {
@@ -1157,35 +1182,6 @@ bool midr_nds_link_is_backbone(struct bgp *bgp,
 
 
 /*
- * 引导专职化（5b）：把 BGP-LS 的本地拓扑导出开关关掉。
- *
- * **为什么必须主动关，而不是指望运维在 conf 里别写**（08-13 实测的一串后果）：
- * 引导一旦 distribute，`bgp_ls_export_bgp_topology()` 会在 router-id 设置那一刻
- * 把本机 Node/Link/Prefix NLRI 导出进本地 BGP-LS RIB；挂靠会话一建，BGP 按常规
- * 把整个 RIB 同步给群代表；代表于是把引导当普通节点学进节点表，而**此后再没有
- * 任何刷新源**（MIDR keepalive 不替引导通告自身），15s 后条目老化，expire 顺手
- * 把该节点名下的**挂靠会话一并拆掉**——挂靠边活不过 20 秒，代表永远挂不上。
- *
- * 三步照抄 `no distribute bgp-fabric-link-state` 的实现（bgp_vty.c 同名 DEFPY）：
- * 关开关 + 清 instance-id + 撤回已经 originate 出去的那些。
- * ⚠ 只影响**本机生成自己的** LS NLRI；**转发他人 NLRI 不受影响**（那靠地址族激活
- * 与 BGP 标准传播，与本开关无关），所以引导照旧是跨群情报的中转站。
- */
-static void midr_nds_bootstrap_stop_distribute(struct bgp *bgp)
-{
-	if (!bgp || !bgp->ls_info)
-		return;
-	if (!bgp->ls_info->enable_distribution)
-		return; /* 幂等：已经关着就什么都不做 */
-
-	bgp->ls_info->enable_distribution = false;
-	bgp->ls_info->instance_id = 0;
-	bgp_ls_withdraw_all(bgp);
-
-	zlog_info("MIDR：本机是引导节点，已关闭 BGP-LS 本地拓扑导出（distribute bgp-fabric-link-state）——引导不进普通节点视野；转发他人 NLRI 不受影响");
-}
-
-/*
  * 把引导节点该有的样子**一次性坐实**（幂等；非引导直接返回）。
  *
  * 治的是 conf 行序——frr.conf 逐行执行，命令层的守卫只挡得住"`midr role
@@ -1224,9 +1220,6 @@ void midr_nds_bootstrap_enforce(struct bgp *bgp)
 		mi->config_group_id = 0;
 		midr_nds_set_group_id(bgp, 0);
 	}
-
-	/* ③ BGP-LS 本地拓扑导出（见 midr_nds_bootstrap_stop_distribute 头注释）。 */
-	midr_nds_bootstrap_stop_distribute(bgp);
 }
 
 /* bgp_config_end 钩子的适配壳（hook 要求 int 返回值）。 */
@@ -1240,7 +1233,7 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 {
 	struct bgp_midr_nds *mi;
 	bool was_rep, is_rep;
-	bool was_boot, is_boot;
+	bool is_boot;
 
 	if (!bgp || !bgp->midr_nds_info)
 		return;
@@ -1248,7 +1241,6 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 	mi = bgp->midr_nds_info;
 	was_rep = !!(mi->local_capabilities & MIDR_CAP_GROUP_REP);
 	is_rep = !!(new_caps & MIDR_CAP_GROUP_REP);
-	was_boot = !!(mi->local_capabilities & MIDR_CAP_BOOTSTRAP);
 	is_boot = !!(new_caps & MIDR_CAP_BOOTSTRAP);
 
 	/*
@@ -1304,20 +1296,6 @@ void midr_nds_set_capability(struct bgp *bgp, uint32_t new_caps)
 		midr_nds_attach_detach_all(bgp);
 	}
 
-	/*
-	 * 引导专职化（5b）：成为引导 → 关掉 BGP-LS 本地拓扑导出。
-	 * 与挂靠钩子同款的两件套：配置期只置位（否则 conf 里 `distribute` 排在
-	 * `midr role bootstrap` 之后就会把刚关的又打开），真正动手交给
-	 * midr_nds_bootstrap_after_cfg；运行期敲命令则当场关。
-	 * 不处理翻假（引导卸角色走"下线 → 改 conf → 重启"，`midr role bootstrap`
-	 * 的取消是既定红线之外的动作）。
-	 */
-	if (is_boot && !was_boot) {
-		if (bgp_config_inprocess())
-			zlog_info("MIDR：本机成为引导节点，配置仍在加载中——关闭 BGP-LS 本地拓扑导出推迟到配置读完");
-		else
-			midr_nds_bootstrap_stop_distribute(bgp);
-	}
 }
 
 /*
@@ -1626,15 +1604,12 @@ const char *midr_origin_reason_str(enum midr_origin_reason reason)
  * (2026-07-10 全树盘点确认无旁路; 详见 docs/decisions/
  * midr-propagation-plane-and-gossip.md)。
  *
- * ⚠ **这三个单点说的是「MIDR 层」, 不覆盖 BGP-LS 自己的通告出口**——
+ * ⚠ **这三个单点只管「MIDR 层」, 不覆盖 BGP-LS 自己的通告出口**——
  * bgp_ls_export_bgp_topology() (`distribute bgp-fabric-link-state`, 由 router-id
- * 设置触发) 同样会调 bgp_ls_originate_bgp_node()/_link()/_prefix()。2026-08-13
- * 批 5b 正是栽在这个盲区: "引导不发 Node NLRI" 的守卫只加在本函数里, 结果引导
- * 经 export 那条路照发一次、之后再不刷新, 对端 15s 后 expire 连坐拆光挂靠边。
- * 所以凡是"本机不该发某类 NLRI"的规矩, 别只在本函数上把关——要么落到
- * originate 族的入口, 要么关掉 enable_distribution (5b 采用后者, 见
- * midr_nds_bootstrap_stop_distribute)。全案 docs/群间保底连接/轮2/批次记录/
- * 5b-引导仍在发NLRI定位档.md。
+ * 设置触发) 同样会调 bgp_ls_originate_bgp_node()/_link()/_prefix()。所以凡是
+ * "本机不该发某类 NLRI"的规矩, 别只在本函数上把关, 两条路都要堵 (08-13 批 5b
+ * 的守卫只加在这里, 结果引导经 export 照发一次、之后再不刷新, 对端 15s 后
+ * expire 连坐拆光挂靠边)。
  *
  * ⚠ 轮 1（对接第二组）改动了「谁调本函数」：身份变化点（set_capability /
  * originate_group_update / transport 设置清除 / midr shutdown / rejoin）已全部
@@ -1660,15 +1635,8 @@ void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
 					   midr_origin_reason_str(reason));
 			return;
 		}
-		/*
-		 * 引导专职化（5b）的守卫**不在这里**：曾在此加过一道 BOOTSTRAP 判据，
-		 * 08-13 实测发现它只堵住了 MIDR 这条自通告路，BGP-LS 原生的
-		 * bgp_ls_export_bgp_topology() 那条照发（引导仍进别人视野、15s 后老化
-		 * 连坐拆掉挂靠边）。现改为在源头统一处置：引导一成为引导就关掉
-		 * enable_distribution（midr_nds_bootstrap_stop_distribute），
-		 * bgp_ls_originate_bgp_node() 恢复 BGP 原生判据后自己就把两条路都拦住了。
-		 * 全案见 docs/群间保底连接/轮2/批次记录/5b-引导仍在发NLRI定位档.md。
-		 */
+		/* 引导不作特判（08-21）：照发自身 Node NLRI，群号恒 0；
+		 * 消费侧由 CL getter 滤群 0 兜住（见 midr_nds_cl_nodes_getter）。 */
 		bgp_ls_originate_bgp_node(bgp);
 	}
 
@@ -4547,7 +4515,7 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	/* 这几个 hook 都是**进程级**的（不随实例），只注册一次：
 	 *   peer_status_changed → 钩子 (b) 挂靠会话掉线；
 	 *   bgp_config_end      → D1 配置读完后的挂靠补拉；
-	 *                       → 5b 配置读完后关掉引导的 BGP-LS 导出。 */
+	 *                       → 引导专职化收尾（清群代表位 / 群号）。 */
 	if (!hooks_registered) {
 		hook_register(peer_status_changed, midr_nds_peer_status_hook);
 		hook_register(bgp_config_end, midr_nds_attach_after_cfg);

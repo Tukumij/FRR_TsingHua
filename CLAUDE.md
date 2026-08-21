@@ -26,7 +26,8 @@ make -j$(nproc) bgpd/bgpd                        # 仅重建 bgpd（真二进制
 ```
 
 - **新增或改动 `bgpd/*.c`、`bgpd/*.h` 必须同步登记进 `bgpd/subdir.am`**（SOURCES 与 HEADERS 两处），改完直接 `make`。
-- 动了 `DEFUN`/`DEFPY`/`ALIAS`/`install_element` 时**必须全量 make 并连 vtysh 一起部署**——只换 bgpd 的话旧 vtysh 会把新命令判成语法错误、**静默灌不上**。判断：`git diff -- bgpd/ | grep -E "DEFUN|DEFPY|ALIAS|install_element"`。
+- 动了 `DEFUN`/`DEFPY`/`ALIAS`/`install_element` 时**必须全量 make**（否则 vtysh 命令表不重生成）。判断：`git diff -- bgpd/ | grep -E "DEFUN|DEFPY|ALIAS|install_element"`。
+- 部署到 clab 时**永远拷 bgpd + vtysh 两个**，别按"改没改 CLI"判断——漏拷时 bgpd 与 BGP 会话都正常，**只有 MIDR 配置静默没灌上**，极难查（07-21 实踩）。
 
 ## 架构
 

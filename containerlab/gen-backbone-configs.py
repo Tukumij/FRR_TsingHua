@@ -109,13 +109,9 @@ def gen_conf(name):
     A(" !")
     if role != "transit":
         A(" address-family link-state link-state")
-        # 引导节点不导出本地拓扑（5b 引导专职化）：一旦 distribute，引导会把自己的
-        # Node/Link/Prefix NLRI 通告给挂靠它的群代表，代表把它当普通节点学进节点表，
-        # 而此后无人刷新，15s 老化时 expire 会连带拆掉挂靠会话（08-13 实测）。
-        # 代码侧另有兜底（成为引导即关闭 enable_distribution），这里删掉只是让
-        # 配置与实际状态一致；地址族本身要留着——转发他人 NLRI 靠它。
-        if role != "bootstrap":
-            A("  distribute bgp-fabric-link-state")
+        # 引导也 distribute（08-21）：引导照发自身 Node NLRI、群号恒 0，消费侧由
+        # CL getter 滤群 0 兜住。原先"引导不 distribute"那套已随代码一起撤。
+        A("  distribute bgp-fabric-link-state")
         A("  ! 静态邻居（过境）一律**不** activate：过境不跑 MIDR，LS 只走 overlay 多跳")
         A("  ! 会话——这就是新台子相对 12 lab 的\"真分离\"。")
         A(" exit-address-family")

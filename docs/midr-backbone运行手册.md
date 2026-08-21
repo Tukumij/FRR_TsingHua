@@ -35,15 +35,10 @@ make -j$(nproc) bgpd/bgpd          # 只改了内部实现时
 
 真二进制在 `bgpd/.libs/bgpd`（`bgpd/bgpd` 只是 libtool 包装脚本，拷错了不生效）。
 
-**什么时候必须全量 `make` 并连 vtysh 一起拷**：改动里含 `DEFUN` / `DEFPY` / `ALIAS` / `install_element`
-（即动了 CLI 命令表）。判断方法：
+**动了 CLI（`DEFUN`/`DEFPY`/`ALIAS`/`install_element`）就得全量 `make -j$(nproc)`**，否则 vtysh 的命令表
+不会重新生成。判断：`git diff -- bgpd/ | grep -E "DEFUN|DEFPY|ALIAS|install_element"`。
 
-```bash
-git diff -- bgpd/ | grep -E "DEFUN|DEFPY|ALIAS|install_element"
-```
-
-有命中就走全量 `make -j$(nproc)` + 两个二进制都拷。只换 bgpd 的话，旧 vtysh 会把新命令全判成语法错误、
-**静默灌不上**（2026-07-21 栽过一次，报错极具迷惑性）。
+⚠ 部署时**永远拷 bgpd + vtysh 两个**，别按"这次改没改 CLI"去判断——理由见 §3.1。
 
 ## 3. 部署 + 冷启动（对照实验必须用这个）
 
@@ -62,8 +57,10 @@ for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
 done
 
 # ③ 换二进制 + 清日志（日志是 append 的，不清会造成假阳性）
+#    ⚠ bgpd 和 vtysh 两个都拷，别省那一行——见 §3.1
 for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
-  docker cp bgpd/.libs/bgpd clab-midr-backbone-$n:/usr/lib/frr/bgpd
+  docker cp bgpd/.libs/bgpd   clab-midr-backbone-$n:/usr/lib/frr/bgpd
+  docker cp vtysh/.libs/vtysh clab-midr-backbone-$n:/usr/bin/vtysh
   docker exec clab-midr-backbone-$n sh -c "> /etc/frr/logs/frr.log"
 done
 
@@ -76,7 +73,22 @@ done
 
 收敛要等 **2.5 分钟左右**（一次 join = RECOMMEND 60s 热身 + MEMBER 60s 热身）。
 
-### 3.1 启动顺序为什么是 `t → b → r → m → z`
+### 3.1 为什么 vtysh 也要一起拷（哪怕这次没改 CLI）
+
+**拷是一行 `docker cp` 的事，漏拷的代价是"配置静默灌不上、且报错极具迷惑性"**——所以别做"这次改没改 DEFUN"的判断，无脑拷两个。
+
+机理：容器启动时 vtysh 负责把 `frr.conf` 灌进各 daemon，它**只认自己编译期生成的命令表**。旧 vtysh 遇到不认识的新 MIDR 命令会当语法错误丢弃，结果是 bgpd 跑得好好的、BGP 会话也正常，**只有 MIDR 那部分静默没配上**（2026-07-21 实踩：`midr rep`/`midr role` 全灌失败、目录空、GROUP_REP 位全无，查了很久）。
+
+判断只影响 **make 的范围**，不影响拷不拷：
+
+| 改动 | make | 拷 |
+|---|---|---|
+| 动了 `DEFUN`/`DEFPY`/`ALIAS`/`install_element` | **必须全量** `make -j$(nproc)`（才会重新生成 vtysh 命令表） | 两个 |
+| 只改内部实现 | `make -j$(nproc) bgpd/bgpd` 即可 | 两个（vtysh 没重编，拷的是同一个文件，无害） |
+
+判断命令：`git diff -- bgpd/ | grep -E "DEFUN|DEFPY|ALIAS|install_element"`，有命中就走全量 make。
+
+### 3.2 启动顺序为什么是 `t → b → r → m → z`
 
 按依赖链：**underlay 先通 → 引导能被找到 → 代表先在位 → 成员才问得到群友 → 新节点最后加入**。
 
@@ -87,7 +99,7 @@ done
 
 ⚠ 这个现象**与代码无关**——旧码在同样顺序下同样中招（2026-08-21 对照实测确认）。别把它当成 bug 去查。
 
-### 3.2 为什么必须"全停冷启动"而不是滚动 restart
+### 3.3 为什么必须"全停冷启动"而不是滚动 restart
 
 滚动 restart（挨个 `frrinit.sh restart`）会被**上一轮的残留状态污染**：先重启的节点会从**还没重启的
 老状态节点**那里学到过期身份。
@@ -129,7 +141,7 @@ v b1 "show midr reps"           # 引导侧：代表目录（推导出来的）
 
 ## 6. 对照实验方法学（本轮血泪，五条）
 
-1. **换二进制做对照必须固定启动顺序 + 全停冷启动**（见 §3.1、§3.2）。两轮条件不同 = 结论不可比。
+1. **换二进制做对照必须固定启动顺序 + 全停冷启动**（见 §3.2、§3.3）。两轮条件不同 = 结论不可比。
 2. **验证某条清理路径时，得先把其它路径全堵死**。例：`is_adjacent` 有三条清理路径（withdraw 的
    detach、对端改组的 detach、死心清位），本轮验"死心清位"连续三次构造失败，全是被另外两条抢先清了。
 3. **造"建连失败"要两个方向都挡，而且要挡 179 不能只挡 5859**。只挡 5859：BGP 会话（179）照样建成，

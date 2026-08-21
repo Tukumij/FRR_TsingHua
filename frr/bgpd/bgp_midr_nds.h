@@ -759,6 +759,11 @@ extern void midr_nds_on_link_update(struct bgp *bgp,
 extern void midr_nds_notify_cl(struct bgp *bgp,
 			       enum midr_trigger_type trigger);
 
+/* CL 读节点表的唯一入口：返回滤掉群号 0（引导 / 尚未入群）后的节点清单。
+ * 恒非 NULL；元素是节点表条目的借用指针，用完 list_delete() 只释放链表本身。 */
+extern struct list *
+midr_nds_cl_nodes_getter(const struct midr_global_view *gv);
+
 /* Find the Established BGP peer whose router-id matches node_id; NULL if none.
  * Shared by E-1 (Link NLRI origination) and the periodic PM probe. */
 extern struct peer *midr_node_established_peer(struct bgp *bgp,
