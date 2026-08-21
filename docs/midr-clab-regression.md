@@ -1,7 +1,19 @@
-# MIDR clab 回归手册（12 节点，真 CL 判据）
+# ⛔ 已作废（2026-08-21）——MIDR clab 回归手册（12 节点，真 CL 判据）
 
-> 2026-07-21 起用。取代 `midr-join-fix-verification.md` 的老判据（假 CL 时代产物：秒级拍板、
-> "CREATE 走不到"——真 CL 合并后全部失效）。本手册按真 CL 的节奏（两段各 60s 热身）与
+> **本手册已作废，勿按它跑回归。** 12 节点 `midr-join.clab.yaml` 拓扑随之退役：它是
+> "静态会话直接载 BGP-LS"的旧形态（静态邻居用 transport 地址且 activate link-state），
+> 与现行基线的 **overlay / underlay 真分离**相反，据它验出的结论对现在的代码不成立。
+>
+> **现行回归基线 = 15 节点骨干台子** `containerlab/midr-backbone.clab.yaml`
+> （真多跳过境 t1–t3 + 真分离：静态邻居配链路地址、不 activate LS，LS 只走 overlay
+> 多跳会话）。判据脚本在 `frr/midr-test/backbone-*/`，部署一条龙见 `containerlab/部署手册.md`。
+>
+> 保留本文件只为回看当年的**判据设计思路**（真 CL 两段 60s 热身、JOIN/CREATE 分界线
+> 双向钉死的构造法），那套方法仍可借鉴；其中的拓扑、地址、命令、期望输出一概过时。
+
+---
+
+> 〔以下为 2026-07-21 原文，未再维护〕本手册按真 CL 的节奏（两段各 60s 热身）与
 > 阈值（长期 RTT<20ms、loss<5%、好链路 ≥5 条）设计，两轮判据把 JOIN / CREATE 分界线双向钉死。
 
 ## 1. 拓扑与设计依据（12 节点）

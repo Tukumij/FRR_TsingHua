@@ -370,23 +370,15 @@ void midr_nds_ledger_note(struct bgp *bgp, struct in_addr transport,
 	e = midr_ledger_find(mi, transport);
 	if (e) {
 		/*
-		 * 原因改写规则，两条"不许降级"（事实字段 rid/群号照更新，
-		 * 粘的只是原因）：
-		 *
-		 * 家规②：MANUAL 粘性——运维点名建的边不被后续自动流程（同群重
-		 * 收敛、挂靠、ANCHOR）改写，否则自动拆除判据会把运维的边当自动边。
-		 *
-		 * PEER_REQ_REPLY 只填不改——它是双向建连握手的**回声**，不是需求
-		 * 来源：A 因同群连 B，B 回敬一个 PEER_REQUEST，A 这边再走一次
-		 * connect。若允许改写，A 的账就从 SAME_GROUP 变成 PEER_REQ_REPLY，
-		 * 离群清理"只拆 SAME_GROUP 的边"便找不到它、会话泄漏。
-		 * 【实测挖出】批 1 首跑：newnode 同群 5 条全被改写成 PEER_REQ_REPLY。
-		 * 无账时照记——批 2 放开跨群回配后，那种边确实只知道"有人请我回连"。
+		 * 原因改写规则（事实字段 rid/群号照更新，粘的只是原因）：MANUAL
+		 * 覆盖一切且不被覆盖——运维的边被改写，自动拆除判据就把它当自动边；
+		 * 其余一律不改写既有账——账记的是这条边最初为什么要。
+		 * 原先只挡 PEER_REQ_REPLY，于是锚点边一进本群就被改成 SAME_GROUP，
+		 * midr_nds_edge_is_anchor() 再也查不到、锚点豁免整个失效（实测轨迹
+		 * CL_ANCHOR -> SAME_GROUP -> PEER_REQ_REPLY）。认错方向安全：顶多
+		 * 多留一条边，不会误拆。
 		 */
-		if (reason == MIDR_SESSION_PEER_REQ_REPLY)
-			; /* 回声不改写既有原因 */
-		else if (e->reason != MIDR_SESSION_MANUAL ||
-			 reason == MIDR_SESSION_MANUAL)
+		if (reason == MIDR_SESSION_MANUAL)
 			e->reason = reason;
 		if (remote_rid.s_addr != INADDR_ANY)
 			e->remote_rid = remote_rid;
@@ -535,21 +527,6 @@ static void midr_nds_ledger_age_scan(struct bgp *bgp)
  * =========================================================================*/
 
 /*
- * Coarse pre-filter for a freshly discovered remote node: decide whether it is
- * even worth probing.  Skeleton accepts every non-self node; real policy (path
- * crosses a tier-1 node, capability match, cross-group dedup, ...) lands later.
- * Note: this only gates whether we PROBE — the connect decision is separate.
- */
-static bool midr_discovery_filter(struct bgp *bgp, struct midr_node_entry *entry)
-{
-	(void)bgp;
-	if (entry->is_self)
-		return false;
-	/* TODO：真实粗筛规则（暂为 stub）。 */
-	return true;
-}
-
-/*
  * 判定一个【发现阶段】学到的节点是否属于"本节点应与之建会话"的集合。
  *
  * 这是派生函数、不是决策函数（责任划分见 docs/decisions/
@@ -570,9 +547,10 @@ bool midr_discovery_should_peer(struct bgp *bgp,
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
 	/*
-	 * 自己不是自己的邻居。三个老调用点都在外面先挡了 is_self（发现链经粗筛
-	 * midr_discovery_filter、on_node_nlri 在 `if (!entry->is_self)` 块内、
-	 * reconverge 拆旧群的循环头跳过 self），所以这道判据原先"看起来"在函数体
+	 * 自己不是自己的邻居。三个老调用点都在外面先挡了 is_self（收包侧
+	 * on_node_nlri 在 `if (!entry->is_self)` 块内、reconverge 拆旧群的循环头
+	 * 跳过 self、粗筛 midr_discovery_filter 已随探测 A 删除），故这道判据原先
+	 * "看起来"在函数体
 	 * 里——08-11 批 2 让 connect_group 改为逐成员过本函数时露了馅：那条路
 	 * 没有外部 is_self 前置，本机于是给自己建了条会话、还朝自己发 PEER_REQUEST
 	 * （实测：`建连 6 个成员`——群里明明只有 5 台）。判据收进函数体，"统一入口"
@@ -695,47 +673,20 @@ static void midr_nds_detach_node(struct bgp *bgp, struct midr_node_entry *entry,
 }
 
 /*
- * 收到一条经 BGP-LS 泛洪学到的节点后的接收侧反应（相当于 bootstrap 加入编排
- * 的单节点镜像版）。次序：粗筛 → 测性能 → 判断是否 peer → 直连：
- *
- *   1. 粗筛       -> 是否值得探测？（midr_discovery_filter，stub）
- *   2. 测性能     -> I-1 启动探测（同步把指标灌进 link_entry，供下一步判断）
- *   3. 是否 peer  -> midr_discovery_should_peer（派生：本群成员，详见函数头）
- *   4. 成为邻居   -> 标记 is_adjacent + 直连 midr_ctrl_connect + 显式 notify
- *
- * is_adjacent 只在【确定 peer 后】才置 true（语义="已决定纳入为邻居"，而非
- * "已探测过"）；不通过则保持 false。探测的 I-5 回灌只更新 link_entry、不 notify，
- * 故这里在确定建邻居后显式 notify(NODE_CHANGE) 让 CL 重评估。
+ * 收包侧反应：同群且还没纳入邻居就建边。发现链专题（08-21）在此只删了**无差别
+ * 起探**那一半（探测改由 connect 的 SAME_GROUP 分支只对同群起），建连保留——
+ * connect_group 只连落定那刻表里已有的成员，两台成员 join 窗口一重叠就互相错过、
+ * 落定后无人补（m1a↔m1b 双向零会话实测，见 轮3/plan-同群补边.md）。
  */
 static void midr_nds_on_node_discovered(struct bgp *bgp,
 					struct midr_node_entry *entry)
 {
-	/* 1. 探测前粗筛（用户的 stub，现仅排除 self）。 */
-	if (!midr_discovery_filter(bgp, entry))
+	if (entry->is_adjacent || !midr_discovery_should_peer(bgp, entry))
 		return;
 
-	/* 2. 测性能：I-1 以 router-id（node_id）为探测上下文的 key；PM 从
-	 * global_view 条目取 transport_addr 作为实际探测目标。 */
-	midr_pm_add_target(bgp, &entry->node_id, MIDR_SRC_GOSSIP,
-			   entry->capabilities);
-
-	/* 3. 判断是否建邻居（派生自 membership，不读指标——见函数头注释）。 */
-	if (!midr_discovery_should_peer(bgp, entry)) {
-		MIDR_LOG("MIDR 发现：节点 %pFX 群 %u -> 仅探测，不建邻居",
-			 &entry->node_id, entry->group_id);
-		/* 不建邻居：I-2 停探 + 清掉刚探测建的残留 link_entry（不拆会话，
-		 * 本就没建）。否则跨群/非邻居节点探测后 link 永久堆积。 */
-		midr_nds_detach_node(bgp, entry, MIDR_STOP_CLUSTER_CHANGE, false);
-		return;
-	}
-
-	/* 4. 成为邻居：确定 peer 后才标 is_adjacent，直连，并显式通知 CL。 */
-	entry->is_adjacent = true;
-	midr_ctrl_connect(bgp, entry, MIDR_SESSION_SAME_GROUP);
-	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
-
-	MIDR_FLOW_LOG("MIDR 发现：节点 %pFX 群 %u -> 建邻居（探测+建连）",
+	MIDR_FLOW_LOG("MIDR 发现：节点 %pFX 群 %u -> 同群未邻接，建边",
 		      &entry->node_id, entry->group_id);
+	midr_ctrl_connect(bgp, entry, MIDR_SESSION_SAME_GROUP, true);
 }
 
 /*
@@ -837,10 +788,10 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 			midr_maybe_save_bootstrap_seed(bgp, entry);
 
 		if (is_new) {
+			/* 同群就补边（见函数头）；随后统一告知 CL 视图变了。 */
 			midr_nds_on_node_discovered(bgp, entry);
+			midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
 		} else if (changed) {
-			bool handled_by_discovery = false;
-
 			/*
 			 * 对端改组对称反应：远端把自己的群号改了，本地动态会话要
 			 * 跟着重收敛，不必等 CL。判据复用 should_peer（本群且群号非 0）。
@@ -882,20 +833,17 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 							  entry->group_id);
 					}
 				} else if (now_mine && !entry->is_adjacent) {
-					/* 现进本群、尚未邻接：走发现全链建连
-					 * （其内部建邻居后自会 notify CL）。 */
+					/* 现进本群、尚未邻接：建边。 */
 					midr_nds_on_node_discovered(bgp, entry);
-					handled_by_discovery = true;
 					zlog_info("MIDR 对端改组：%pFX 群 %u -> %u（进本群），建连",
 						  &entry->node_id, prev_gid,
 						  entry->group_id);
 				}
 			}
 
-			/* 发现路径已自带 notify；其余变更在此统一 notify 一次。 */
-			if (!handled_by_discovery)
-				midr_nds_notify_cl(bgp,
-						   MIDR_TRIGGER_NODE_CHANGE);
+			/* 收包侧只更新事实，动作交给对端的 PEER_REQUEST；此处统一
+			 * 通知 CL 一次（成员视图变了，与建没建邻居无关）。 */
+			midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
 		}
 	}
 }
@@ -1008,6 +956,85 @@ void midr_nds_learn_anchor_candidate(struct bgp *bgp, struct in_addr rid,
 	/* I-1: probe by node_id; PM resolves transport_addr from global_view. */
 	midr_pm_add_target(bgp, &entry->node_id, MIDR_SRC_BOOTSTRAP,
 			   entry->capabilities);
+}
+
+/*
+ * 把一个同群对端纳入本群邻居：查建条目 + 标 is_adjacent + I-1 起探。由
+ * midr_ctrl_connect() 的 SAME_GROUP 分支单点调用，回配与 connect_group 共用。
+ *
+ * 删探测 A 后这是老成员对新成员唯一的起探来源；缺了它老成员拿不到 link_entry，
+ * CL 下一拍 periodic_sync 会集体误判 LEAVE 散群。
+ * ⚠ 先建条目再起探：midr_pm_add_target() 查不到条目直接返回 -1。
+ */
+void midr_nds_adopt_group_peer(struct bgp *bgp, struct in_addr rid, as_t asn,
+			       struct in_addr transport, uint32_t group_id)
+{
+	struct midr_global_view *gv;
+	struct midr_node_entry key = {};
+	struct midr_node_entry *entry;
+
+	if (!bgp || !bgp->midr_nds_info || rid.s_addr == INADDR_ANY)
+		return;
+
+	gv = bgp->midr_nds_info->global_view;
+	midr_prefix_from_in_addr(&key.node_id, rid);
+
+	entry = midr_node_hash_find(&gv->nodes, &key);
+	if (!entry) {
+		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
+		entry->node_id = key.node_id;
+		midr_node_hash_add(&gv->nodes, entry);
+	}
+	/* 给了才覆盖：回配帧偶有缺项，零值会抹掉已知事实。 */
+	if (asn)
+		entry->asn = asn;
+	if (group_id)
+		entry->group_id = group_id;
+	if (transport.s_addr != INADDR_ANY) {
+		entry->transport_addr = transport;
+		entry->has_transport_addr = true;
+	}
+	entry->last_seen = monotime(NULL);
+	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
+
+	/* 自己不是自己的邻居（纯防御：两个调用点各自已挡过 self）。 */
+	if (entry->is_self)
+		return;
+
+	entry->is_adjacent = true;
+
+	/* I-1：键用 node_id（与 I-2 停探配对），PM 自己从条目取 transport。 */
+	midr_pm_add_target(bgp, &entry->node_id, MIDR_SRC_GOSSIP,
+			   entry->capabilities);
+}
+
+/*
+ * 一条边没了之后按 transport 反查节点表做完整清理（会话由调用方拆，各有各的
+ * force 语义）。死心与拆边两处共用。不清的话 CL 还把它当好边数、PM 还对着它探
+ * 到 loss 100%、link 事实还在上报。对端是引导（不在表里）时反查落空、天然 no-op。
+ */
+void midr_nds_cleanup_by_transport(struct bgp *bgp, struct in_addr transport)
+{
+	struct midr_node_entry *entry;
+
+	if (!bgp || !bgp->midr_nds_info || transport.s_addr == INADDR_ANY)
+		return;
+
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes,
+		  entry) {
+		if (!entry->has_transport_addr ||
+		    entry->transport_addr.s_addr != transport.s_addr)
+			continue;
+		if (!entry->is_adjacent)
+			return; /* 已清过，幂等 */
+
+		zlog_info("MIDR 边注销：%pFX 的本群邻居身份已撤（会话没了，停探并不再计入 CL 统计）",
+			  &entry->node_id);
+		midr_nds_detach_node(bgp, entry, MIDR_STOP_KEEPALIVE_TIMEOUT,
+				     false);
+		midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+		return;
+	}
 }
 
 /*
@@ -1447,6 +1474,12 @@ static uint32_t midr_group_reconverge(struct bgp *bgp, uint32_t new_gid)
 
 	zlog_info("MIDR 换组重收敛：群 %u -> %u（建连 %u 个新群成员，拆除 %u 个旧群邻接，停探 %u 个非本群代表）",
 		  old_gid, new_gid, connected, detached, reps_stopped);
+
+	/* 第 2 步的 connect 已逐条把新群成员纳入邻居（置位 + 起探），视图变了要
+	 * 告知 CL。按"一批建完"发一次，不在循环里逐成员发（发现链专题）。 */
+	if (connected)
+		midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+
 	return connected;
 }
 
@@ -1813,6 +1846,56 @@ static void midr_isolation_check(struct bgp *bgp)
 	midr_nds_notify_cl(bgp, MIDR_TRIGGER_ISOLATED);
 }
 
+/*
+ * 同群补边兜底：收包侧只在状态跳变（is_new / 改群号）时建边，一旦那次建连失败
+ * 就再没有下一次机会——实测两端各自僵住、边永久缺失（一侧死心清位后不再触发，
+ * 另一侧 is_adjacent 还挂着也不触发）。这里按**边的实际状态**兜底重连。
+ *
+ * 判据用"transport 上有没有通着的 overlay 会话"，不用 is_adjacent（它可能停在
+ * 任一侧的旧值），也不用 midr_node_established_peer()（那个按 router-id 找，
+ * 分不清运维静态会话与 overlay，直连场景会误判成"已有会话"而不建 LS 通道）。
+ *
+ * 照 ledger_age_scan 的规矩先收集后动作：connect 会往台账链表追加，边遍历边改必崩。
+ */
+static void midr_nds_reconnect_missing_peers(struct bgp *bgp)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct midr_node_entry *entry;
+	struct midr_node_entry *missing[MIDR_AGE_SCAN_MAX];
+	int n = 0, i;
+
+	/* 退网中不建边；join 在途时编排层自己会连，别插一脚。 */
+	if (mi->shutdown || mi->join_phase != MIDR_JOIN_IDLE)
+		return;
+
+	frr_each (midr_node_hash, &mi->global_view->nodes, entry) {
+		union sockunion su;
+		struct prefix locator;
+		struct peer *peer;
+
+		if (n >= MIDR_AGE_SCAN_MAX)
+			break;
+		if (!midr_discovery_should_peer(bgp, entry))
+			continue;
+
+		midr_node_get_locator(entry, &locator);
+		prefix2sockunion(&locator, &su);
+		peer = peer_lookup(bgp, &su);
+		if (peer && peer->connection->status == Established &&
+		    midr_nds_peer_is_overlay(peer))
+			continue; /* overlay 通着 */
+
+		missing[n++] = entry;
+	}
+
+	for (i = 0; i < n; i++) {
+		zlog_info("MIDR 补边兜底：同群 %pFX 的 overlay 会话未通，重连",
+			  &missing[i]->node_id);
+		midr_ctrl_connect(bgp, missing[i], MIDR_SESSION_SAME_GROUP,
+				  true);
+	}
+}
+
 static void midr_periodic_sync_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
@@ -1832,6 +1915,9 @@ static void midr_periodic_sync_timer(struct event *t)
 
 	/* 失联自救：会话全断时没有任何别的机制会反应（见函数头注释）。 */
 	midr_isolation_check(bgp);
+
+	/* 同群补边兜底：收包侧那条路只在状态跳变时触发，失败就没有下一次。 */
+	midr_nds_reconnect_missing_peers(bgp);
 
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
 			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
@@ -2689,9 +2775,11 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 				}
 				/* 台账：CL 群间锚点边——这条边对端不同群，
 				 * should_peer 推不出来，清理时全靠账认。
-				 * 【我方改动，需知会 zhc】本行原为两参调用。 */
+				 * 【我方改动，需知会 zhc】本行原为两参调用，
+				 * 现为四参（末参 = 发 nudge，发起类传 true）。 */
 				midr_ctrl_connect(bgp, entry,
-						  MIDR_SESSION_CL_ANCHOR);
+						  MIDR_SESSION_CL_ANCHOR,
+						  true);
 				connected++;
 			}
 		zlog_info("MIDR I-7：ANCHOR 处理 %u 个锚点候选，尝试建连 %u 个",
@@ -3923,7 +4011,7 @@ static unsigned int midr_attach_pick_pass(struct bgp *bgp,
 			  second ? "第二批：不在最新活引导名单里"
 				 : "第一批：在最新活引导名单里",
 			  (start + i) % n, n, start);
-		midr_ctrl_connect(bgp, &e, MIDR_SESSION_ATTACH);
+		midr_ctrl_connect(bgp, &e, MIDR_SESSION_ATTACH, true);
 		/*
 		 * 第二批压重传预算（批 6 的 A-2）。放在 connect **之后**：预算改的是
 		 * connect 刚入队的那条 pending；若 connect 因去重没入队（不该发生

@@ -658,6 +658,17 @@ extern void midr_nds_learn_anchor_candidate(struct bgp *bgp,
 					    struct in_addr transport,
 					    uint32_t group_id);
 
+/* 把一个同群对端纳入本群邻居：查建条目 + 标 is_adjacent + I-1 起探。删探测 A 后
+ * "老成员认识新成员"的唯一入口；详见定义处。 */
+extern void midr_nds_adopt_group_peer(struct bgp *bgp, struct in_addr rid,
+				      as_t asn, struct in_addr transport,
+				      uint32_t group_id);
+
+/* 反面：一条边没了之后按 transport 反查节点表做完整清理（停探 + 撤链路上报 +
+ * 清 link_entry + 清 is_adjacent，不拆会话）。死心与拆边两处共用。 */
+extern void midr_nds_cleanup_by_transport(struct bgp *bgp,
+					  struct in_addr transport);
+
 /*
  * 收到 REP_LIST_REQ / MEMBER_LIST_REQ 时，为请求方灌入一条最小 global_view
  * 条目（仅 transport_addr，用于 PM 的 pm_is_known_transport 来源校验），不置
