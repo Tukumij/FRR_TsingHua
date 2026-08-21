@@ -155,9 +155,8 @@ static void midr_maybe_save_bootstrap_seed(struct bgp *bgp,
 	 * bootstrap_list"的缺口——否则它只有等下次重启读种子才成为可试候选。
 	 * 去重键 = transport，已在池中则只刷 ASN（MANUAL 条目不会被降级）。
 	 * rid 取节点表条目的 node_id（本路的料就是一条 Node NLRI，天然有真名）。
-	 * ⚠ 这条路引导不发 NLRI 后自然断料、将来由清理批删（批 3 既定）；但在它
-	 * 退休之前照样往池里塞条目，所以必须和别的路一样带 rid，否则"池内 rid 恒
-	 * 非 0"的规矩会被它一条路破功（12 lab 的 g1a 兼任引导、长期走这条）。 */
+	 * 08-21 起引导照发 Node NLRI，这条路是全网自动学引导的正路（原"引导不发
+	 * NLRI 后断料、由清理批删"的计划随之作废）。 */
 	midr_bootstrap_list_add(bgp->midr_nds_info, entry->transport_addr,
 				entry->asn, rid, MIDR_BOOTSTRAP_SEED);
 }
@@ -3046,9 +3045,9 @@ struct in_addr midr_nds_rid_by_transport(struct bgp *bgp,
 /*
  * 同款反查的候选池版（批 5 R 系列）：按 transport 在 bootstrap 候选池里找 rid。
  * 它是 `no midr session <IP>` 反查链的**第三级**——前两级（会话 remote_id、
- * 节点表）对引导节点都翻不到：引导不发 Node NLRI，节点表里永远没有它；挂靠
- * 没建成的半边也没有 remote_id。池内每条都带运维手配的 rid（"rid 恒非 0"不
- * 变量），正好补上。查不到返回 0。
+ * 节点表）对引导节点不保证翻得到：节点表要等它的 Node NLRI 传过来，挂靠没建成
+ * 的半边也没有 remote_id。池内每条都带 rid（"rid 恒非 0"不变量），正好补上。
+ * 查不到返回 0。
  */
 struct in_addr midr_nds_bootstrap_rid_by_transport(struct bgp *bgp,
 						   struct in_addr transport)
@@ -3332,9 +3331,8 @@ void midr_join_via_bootstrap(struct bgp *bgp, const union sockunion *su,
 	}
 
 	/* §8.32：命令语义 = 追加候选（不再是覆盖单值）。
-	 * rid 由命令必选参数带入（批 5 R 系列）——引导不发 Node NLRI，谁也学不到
-	 * 它的 router-id，只能靠运维配；而挂靠挑台排环、按 rid 拉黑、台账认人三处
-	 * 都指着它。 */
+	 * rid 由命令必选参数带入（批 5 R 系列）：手配这一刻还没跟对方通上，学不到
+	 * 它的 router-id，而挂靠挑台排环、按 rid 拉黑、台账认人三处都指着它。 */
 	midr_bootstrap_list_add(mi, su->sin.sin_addr, asn, rid,
 				MIDR_BOOTSTRAP_MANUAL);
 

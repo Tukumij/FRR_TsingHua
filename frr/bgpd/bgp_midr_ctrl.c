@@ -847,8 +847,8 @@ static struct stream *midr_ctrl_build_member_list(struct bgp *bgp,
  *
  * 内容 = **手配名单 ∩ 自己骨干会话活性** + **本机自己**：
  *   - 手配名单 = 本机 bootstrap_list（`midr bootstrap` 逐条配的，引导之间互配）。
- *     引导不发 Node NLRI（批 5）、也没人替它泛洪，"天下有哪些引导"从头到尾只有
- *     运维登记这一个来源，不存在自动学来的部分。
+ *     运维登记是主来源；08-21 起引导也发 Node NLRI，学到带 BOOTSTRAP 位的条目会
+ *     以 SEED 身份补进同一个池（midr_maybe_save_bootstrap_seed），本函数一视同仁。
  *   - 活性过滤 = 到该地址的 BGP 会话是否 Established（判活统一走会话状态，子稿
  *     §1 前提二）。运维 `no midr session` 拆掉的骨干边，会话一没就自然掉出名单，
  *     不必另查排除名单（排除只管建连、不管发名单，答疑 69）。

@@ -149,10 +149,10 @@ static struct in_addr midr_vty_rid_for_session_addr(struct bgp *bgp,
 		return rid;
 	/*
 	 * 第三本字典：bootstrap 候选池（批 5 R 系列）。
-	 * 前两本对**引导节点**都翻不到——引导不发 Node NLRI，节点表里永远没有它；
-	 * 而挂靠没建成的半边（对方死了/拒了、会话停在 Active）也没有 remote_id。
-	 * 于是"拆掉这条挂靠边顺便把这台引导拉黑"就落空（报"未能持久排除"）。
-	 * 候选池里每条都带运维手配的 rid，正好补上这一级。
+	 * 前两本对**引导节点**不保证翻得到——节点表要等它的 Node NLRI 传过来（刚起
+	 * 或链路不通时就没有），而挂靠没建成的半边（对方死了/拒了、会话停在 Active）
+	 * 也没有 remote_id。于是"拆掉这条挂靠边顺便把这台引导拉黑"就落空（报"未能
+	 * 持久排除"）。候选池里每条都带运维手配的 rid，正好补上这一级。
 	 */
 	return midr_nds_bootstrap_rid_by_transport(bgp, addr);
 }
@@ -1359,16 +1359,14 @@ DEFUN(show_midr_self,
 	vty_out(vty, "Shutdown          : %s\n", mi->shutdown ? "yes" : "no");
 
 	/*
-	 * BGP-LS 本地拓扑导出开关。放在这里是因为它直接决定"本机发不发得出去
-	 * Node/Link/Prefix NLRI"——引导上它由 MIDR 自动关闭，排查"别人为什么看不到
-	 * 我"时第一眼就该看它。
+	 * BGP-LS 本地拓扑导出开关：直接决定"本机发不发得出去 Node/Link/Prefix
+	 * NLRI"，排查"别人为什么看不到我"时第一眼就该看它。引导也一样要开
+	 * （08-21 起引导照发自身 NLRI，群号恒 0）。
 	 */
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
 		vty_out(vty, "BGP-LS distribute : enabled（本机 NLRI 正常通告）\n");
-	else if (mi->local_capabilities & MIDR_CAP_BOOTSTRAP)
-		vty_out(vty, "BGP-LS distribute : disabled（引导专职化：本机不通告自身，转发他人不受影响）\n");
 	else
-		vty_out(vty, "BGP-LS distribute : disabled（⚠ 本机不是引导却未开启，MIDR 身份无法通告——检查 distribute bgp-fabric-link-state）\n");
+		vty_out(vty, "BGP-LS distribute : disabled（⚠ 未开启，MIDR 身份无法通告——检查 distribute bgp-fabric-link-state）\n");
 
 	return CMD_SUCCESS;
 }

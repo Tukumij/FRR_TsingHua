@@ -895,13 +895,13 @@ extern bool midr_nds_is_bootstrap(struct bgp *bgp);
  * 泛洪一批各节点 lsdb 最终判 unusable 的无效 NLRI。
  *
  * 判据三选一命中即真，**顺序即可靠性**：
- *   ① 引导候选池按 rid 命中 —— 引导不发 Node NLRI、不在任何人的节点表里，这是
- *      唯一认得出手配骨干边对端的途径，也正好补上台账认不出的 MANUAL 盲区
- *      （台账只记"运维手配"、不记对端身份）；
+ *   ① 引导候选池按 rid 命中 —— 不依赖 NLRI 传播时机（引导刚起、链路没通时节点表
+ *      里还没有它），也正好补上台账认不出的 MANUAL 盲区（台账只记"运维手配"、
+ *      不记对端身份）；
  *   ② 会话台账 reason ∈ {BACKBONE, ATTACH} —— 自动建的保底边一律有账，按条目
  *      里的 remote_rid 认人（不用 transport 反查，省一次节点表查询）；
- *   ③ 节点表条目带 BOOTSTRAP 位 —— 兜底。引导正常不发 NLRI 进不了节点表，留着
- *      是防"将来放开引导发 NLRI"时这里静默失灵（那件事的触发条件见记档清单）。
+ *   ③ 节点表条目带 BOOTSTRAP 位 —— 08-21 起引导照发 Node NLRI，本条实际可命中
+ *      （在此之前引导进不了节点表，这条恒假）。
  */
 extern bool midr_nds_link_is_backbone(struct bgp *bgp,
 				      const struct prefix *remote_node_id);

@@ -110,6 +110,8 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 
 `docs/decisions/` 一决策一文件（含候选方案、选择与理由）。下面是索引，判断"这次任务要不要打开它"用；细节一律去看原文。
 
+> 实验的**过程与原始数据**不进决策档，另放 `docs/experiments/`（一实验一文，`日期-主题.md`，写完即冻结）。只收机制被查清的 / 方法可复用的 / 结论反直觉的；例行回归归运行手册与判据脚本。
+
 **会话与建连**
 - `midr-discovery-chain-removal.md` —— 删探测 A 只删"无差别起探"那半、同群建连保留；配套回配接棒、刹车参数 `send_nudge`、台账覆盖规则、补边兜底扫描、拆边完整清理。⚠ 文末 §5 是骨干台子实验方法学五条。
 - `midr-connect-responsibility.md` —— 建连判定权三层划分（结构保底归我方、保底之上归 CL）；保底形态四层结构定稿。全案见 `docs/群间保底连接/`。
@@ -125,6 +127,7 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 - `midr-propagation-plane-and-gossip.md` —— 传播面抽象层 + gossip 降为 C 计划；三个 backend 替换边界；角色目录自动化。
 - `midr-rep-list-rid.md` —— REP_LIST 条目加 rid 真名栏，根治 dual-ctx 假失败（协议 v1→v2）。
 - `midr-bootstrap-resilience.md` —— bootstrap 多候选 failover + 种子持久化。⚠ 文内 §5 有 4 个 cl-test 脚手架坑，跑 cl-test 前必看。
+- `midr-bootstrap-nlri-visibility.md` —— 引导**照发** Node NLRI（群号仍 0），过滤从产出侧挪到消费侧：CL 读节点表统一走 `midr_nds_cl_nodes_getter()`（滤群 0）。含伪下线形态的定性（不修）与震荡机制。
 - `SUPERSEDED-midr-periodic-discovery.md` —— 已废止，仅留档。
 
 **指标与对接**
