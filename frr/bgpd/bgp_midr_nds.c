@@ -900,6 +900,10 @@ void midr_nds_on_node_withdraw(struct bgp *bgp, struct bgp_ls_nlri *nlri)
 	if (!entry)
 		return;
 
+	/* 与 remote-view 回调那条成对，双源期靠它俩分辨是谁拆的会话。 */
+	MIDR_LOG("MIDR 收包：node 撤销 %pFX（旧 NLRI 线）→ 走 detach 清理链",
+		 &entry->node_id);
+
 	/* I-2 停探 + 清 link_entry + 拆动态会话（必须在删 node 之前，detach
 	 * 内部要读 entry 的 locator）。 */
 	midr_nds_detach_node(bgp, entry, MIDR_STOP_GRACEFUL_SHUTDOWN, true);
@@ -4752,6 +4756,12 @@ static void midr_nds_remote_node_update(const struct midr_remote_node_info *node
 	entry->last_seen = monotime(NULL);
 	entry->is_self = false; /* 上面已 return，走到这里必非本机 */
 
+	/* 只在新建/有变化时出声——稳态每拍都有回调，全打会淹掉日志。 */
+	if (is_new || changed)
+		MIDR_LOG("MIDR 远端视图：node %pI4 群 %u caps=0x%x（第二组回调，%s）",
+			 &rid, node->group_id, caps,
+			 is_new ? "新建" : "更新");
+
 	midr_nds_remote_seen_update(bgp, rid);
 
 	midr_nds_node_react(bgp, entry, is_new, changed, group_changed,
@@ -4788,6 +4798,12 @@ static void midr_nds_remote_node_withdraw(uint32_t node_id, uint64_t ls_sequence
 		return;
 
 	midr_nds_remote_note_withdraw(bgp, rid);
+
+	/* ⚠ 这条日志是双源期分辨"谁拆的会话"的唯一手段：本回调与旧线的
+	 * midr_nds_on_node_withdraw 走同一条 detach（GRACEFUL_SHUTDOWN + 拆会话），
+	 * 日志里认不出是哪条路就没法定位。 */
+	MIDR_LOG("MIDR 远端视图：node 撤销 %pI4（第二组回调）→ 走 detach 清理链",
+		 &rid);
 
 	/* 清理链零重写：与 NLRI withdraw 同一条路（停探 / 清 link / 拆会话 /
 	 * 删条目 / 通知 CL），只是叫醒者换了。 */
