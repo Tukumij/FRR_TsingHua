@@ -1383,6 +1383,8 @@ DEFUN(show_midr_group2,
 	vty_out(vty, "  [下行] 远端视图回调\n");
 	vty_out(vty, "    回调注册        : %s\n",
 		mi->remote_view_registered ? "已注册" : "未注册");
+	vty_out(vty, "    node 事件       : %llu（update + withdraw）\n",
+		(unsigned long long)mi->remote_node_events);
 	vty_out(vty, "    link 事件       : %llu（本轮只观察不消费）\n",
 		(unsigned long long)mi->remote_link_events);
 	vty_out(vty, "    双源不一致      : %llu\n",

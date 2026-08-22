@@ -66,14 +66,32 @@ for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
   docker exec clab-midr-backbone-$n sh -c "> /etc/frr/logs/frr.log"
 done
 
-# ④ 按依赖顺序冷启动
-for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
+# ④ 分两阶段冷启动 —— 阶段一：13 台底座（t/b/r/m），z1/z2 先不起
+for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a; do
+  docker exec -u root clab-midr-backbone-$n /usr/lib/frr/frrinit.sh start
+  sleep 2
+done
+
+# ⑤ 等底座收敛（判据 = 群 2 代表 r2 已认识成员 m2a），再起两个新节点
+until docker exec clab-midr-backbone-r2 vtysh -c "show midr nodes" \
+        2>/dev/null | grep -q "10.0.0.122.*  2  "; do sleep 10; done
+for n in z1 z2; do
   docker exec -u root clab-midr-backbone-$n /usr/lib/frr/frrinit.sh start
   sleep 2
 done
 ```
 
-收敛要等 **2.5 分钟左右**（一次 join = RECOMMEND 60s 热身 + MEMBER 60s 热身）。
+收敛要等 **2.5 分钟左右**（一次 join = RECOMMEND 60s 热身 + MEMBER 60s 热身）；两阶段合计约 4～5 分钟。
+
+### 3.0 ⚠ 为什么要分两阶段（2026-08-23 加，判据 4-c 的稳定性根因）
+
+**z1/z2 必须等 13 台底座收敛后再起**，否则锚点判据时好时坏。机理：
+
+z1 的锚点评估要先问群 2 的代表 r2 要成员名单。15 台一起冷启动时，m2a（群 2 成员）自己也在 join、还要熬 60s 热身，**z1 问的那一刻 r2 还不知道 m2a**——实测 `sent MEMBER_LIST_RESP (1 members)`，名单里只有 r2 自己，于是 z1 只探到 1 个锚点候选、只建 1 条锚点边，而判据 4-c 要 2 条。
+
+分两阶段后实测 `sent MEMBER_LIST_RESP (2 members)`、`共选出 2 个锚点候选`，判据的期望值就稳了。这也更贴近真实场景：新节点加入的是一个**已收敛**的网络，而不是跟所有人一起抢跑。
+
+⚠ 顺带一提，分阶段后会暴露另一个**既有缺口**（记档第 48 条）：5 条会话同秒建立时双向撞车全掉一次，同群边有兜底能重建、**锚点边没有兜底，掉了就永久没了**。所以"锚点边 2 条"这个判据即使名单对了也可能落空——看到 0 条锚点边时先查是不是撞在这上面，别误当成名单问题。
 
 ### 3.1 为什么 vtysh 也要一起拷（哪怕这次没改 CLI）
 
@@ -92,7 +110,7 @@ done
 
 ### 3.2 启动顺序为什么是 `t → b → r → m → z`
 
-按依赖链：**underlay 先通 → 引导能被找到 → 代表先在位 → 成员才问得到群友 → 新节点最后加入**。
+按依赖链：**underlay 先通 → 引导能被找到 → 代表先在位 → 成员才问得到群友 → 新节点最后加入**。阶段一内部照此顺序，`z` 单独成阶段二（理由见 §3.0）。
 
 ⚠ **千万别用 `sort` 排容器名**。字母序是 `b* → m1a,m1b,m2a → r1,r2 → t* → z*`，把 **m**ember 排在
 **r**ep 前面 = 成员先于代表启动。后果是成员问引导要代表目录时群里还没有代表，走

@@ -4703,6 +4703,8 @@ static void midr_nds_remote_node_update(const struct midr_remote_node_info *node
 	if (midr_prefix_is_self(bgp, &key.node_id))
 		return;
 
+	bgp->midr_nds_info->remote_node_events++;
+
 	caps = (uint32_t)node->cap_flags; /* 低 32 位放能力位，与上行口径一致 */
 	has_transport = node->has_transport_address &&
 			node->transport_address.ipa_type == IPADDR_V4;
@@ -4777,6 +4779,8 @@ static void midr_nds_remote_node_withdraw(uint32_t node_id, uint64_t ls_sequence
 	midr_prefix_from_in_addr(&key.node_id, rid);
 	if (midr_prefix_is_self(bgp, &key.node_id))
 		return;
+
+	bgp->midr_nds_info->remote_node_events++;
 
 	gv = bgp->midr_nds_info->global_view;
 	entry = midr_node_hash_find(&gv->nodes, &key);

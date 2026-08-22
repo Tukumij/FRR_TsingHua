@@ -560,6 +560,7 @@ struct bgp_midr_nds {
 	 */
 	struct list *remote_withdrawn;
 	bool remote_view_registered;   /* 回调已注册（幂等闸，见 register 函数） */
+	uint64_t remote_node_events;   /* node 回调到达数（update + withdraw） */
 	uint64_t remote_link_events;   /* link 回调到达数（本轮只观察不消费） */
 	uint64_t remote_suspect_count; /* 疑似虚报撤销（撤后短窗内又 update） */
 	uint64_t remote_mismatch_count; /* 双源字段不一致次数（档 2 对照用） */
