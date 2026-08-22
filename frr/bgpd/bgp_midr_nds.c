@@ -4513,11 +4513,17 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	/* 这几个 hook 都是**进程级**的（不随实例），只注册一次：
 	 *   peer_status_changed → 钩子 (b) 挂靠会话掉线；
 	 *   bgp_config_end      → D1 配置读完后的挂靠补拉；
-	 *                       → 引导专职化收尾（清群代表位 / 群号）。 */
+	 *                       → 引导专职化收尾（清群代表位 / 群号）；
+	 *                       → 配置期被抑制的 node 上报补一笔（**必须排在引导
+	 *                         收尾之后**，否则报出的身份马上作废）；
+	 *   bgp_routerid_update → rid 就绪后重放一笔（守卫要求 rid 非 0）。 */
 	if (!hooks_registered) {
 		hook_register(peer_status_changed, midr_nds_peer_status_hook);
 		hook_register(bgp_config_end, midr_nds_attach_after_cfg);
 		hook_register(bgp_config_end, midr_nds_bootstrap_after_cfg);
+		hook_register(bgp_config_end, midr_nds_facts_report_after_cfg);
+		hook_register(bgp_routerid_update,
+			      midr_nds_facts_report_after_rid);
 		hooks_registered = true;
 	}
 

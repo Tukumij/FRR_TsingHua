@@ -84,6 +84,15 @@ DEFUN(midr_group_id,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	/* 群 0 = 「未入网」这一个语义（上报资格守卫拿它当入网判据），不接受当配置值
+	 * 写进来。不做 no form —— "清配置"不留命令语义；内部 config_group_id = 0 的
+	 * 路径不经本命令，不受影响。 */
+	if (gid == 0) {
+		vty_out(vty,
+			"%% 群号 0 保留给「未入网」状态，不得配置——如需退网请用 `midr shutdown`\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
 	midr_nds_set_group_id(bgp, gid);
 
 	vty_out(vty, "MIDR group-id set to %u\n", gid);
