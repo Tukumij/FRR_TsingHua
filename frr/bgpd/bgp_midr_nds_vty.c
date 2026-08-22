@@ -1331,6 +1331,68 @@ static const char *midr_join_phase_str(enum midr_join_phase phase)
  * 不再更新，"我是谁"这件最基本的事反而在表里查不到。本命令直接读运行态实例
  * （bgp->midr_nds_info），与"发不发得出去"彻底解耦。
  */
+/*
+ * 对第二组接口的状态汇总（轮 4 联调用）：上行（facts 上报）+ 下行（remote-view
+ * 回调）两个方向各自的账。判据脚本可直接 grep 这些行。
+ */
+DEFUN(show_midr_group2,
+      show_midr_group2_cmd,
+      "show midr group2",
+      SHOW_STR
+      "MIDR information\n"
+      "第二组接口对接状态（上报线 + 远端视图回调）\n")
+{
+	struct bgp *bgp = bgp_get_default();
+	struct bgp_midr_nds *mi;
+	struct midr_nds_facts *f;
+	struct listnode *node;
+	struct midr_nds_fact_link *fl;
+	uint32_t link_reported = 0, link_pending = 0, link_total = 0;
+
+	if (!bgp || !bgp->midr_nds_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+	mi = bgp->midr_nds_info;
+	f = mi->facts;
+
+	vty_out(vty, "MIDR <-> 第二组接口状态\n");
+	vty_out(vty, "  context           : %s\n",
+		mi->g2_ctx ? "已取得" : "未就绪");
+
+	vty_out(vty, "  [上行] 本地事实上报\n");
+	if (!f) {
+		vty_out(vty, "    事实表          : 未就绪\n");
+	} else {
+		for (ALL_LIST_ELEMENTS_RO(f->links, node, fl)) {
+			link_total++;
+			if (fl->reported)
+				link_reported++;
+			if (fl->pending)
+				link_pending++;
+		}
+		vty_out(vty, "    node            : valid=%d reported=%d pending=%d version=%llu\n",
+			f->node_valid, f->node_reported, f->node_pending,
+			(unsigned long long)f->node.version);
+		vty_out(vty, "    link            : 条目 %u（reported %u / pending %u）\n",
+			link_total, link_reported, link_pending);
+		vty_out(vty, "    snapshot_version: %llu\n",
+			(unsigned long long)f->snapshot_version);
+	}
+
+	vty_out(vty, "  [下行] 远端视图回调\n");
+	vty_out(vty, "    回调注册        : %s\n",
+		mi->remote_view_registered ? "已注册" : "未注册");
+	vty_out(vty, "    link 事件       : %llu（本轮只观察不消费）\n",
+		(unsigned long long)mi->remote_link_events);
+	vty_out(vty, "    双源不一致      : %llu\n",
+		(unsigned long long)mi->remote_mismatch_count);
+	vty_out(vty, "    疑似虚报撤销    : %llu\n",
+		(unsigned long long)mi->remote_suspect_count);
+
+	return CMD_SUCCESS;
+}
+
 DEFUN(show_midr_self,
       show_midr_self_cmd,
       "show midr self",
@@ -1811,6 +1873,7 @@ void bgp_midr_nds_vty_init(void)
 	 * "duplicate install_element call?" 告警。 */
 	install_element(VIEW_NODE, &midr_help_cmd);
 	install_element(VIEW_NODE, &show_midr_self_cmd);
+	install_element(VIEW_NODE, &show_midr_group2_cmd);
 	install_element(VIEW_NODE, &show_midr_nodes_cmd);
 	install_element(VIEW_NODE, &show_midr_reps_cmd);
 	install_element(VIEW_NODE, &show_midr_bootstraps_cmd);

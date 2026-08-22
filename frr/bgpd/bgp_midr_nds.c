@@ -131,7 +131,8 @@ static void midr_maybe_save_bootstrap_seed(struct bgp *bgp,
 		return;
 	if (!(entry->capabilities & MIDR_CAP_BOOTSTRAP))
 		return;
-	if (!entry->has_transport_addr || entry->asn == 0)
+	/* transport 必需（种子就是"重启后往这个地址建连"）；asn 不必需，存 0 即可。 */
+	if (!entry->has_transport_addr)
 		return;
 	/* 真名取节点表条目的键（node_id）。非 IPv4 键理论上不该出现在本路（Node
 	 * NLRI 恒以 IPv4 router-id 为键），保险起见跳过而不是塞个 0 进池。 */
@@ -799,12 +800,21 @@ void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 	entry->last_seen = monotime(NULL);
 	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
 
-	/*
-	 * Receive-side reaction.  A keepalive refresh of an already-known node
-	 * (neither new nor changed) only bumps last_seen above and is ignored
-	 * here, so the reaction chain is not re-run every 5s.  Our own NLRI
-	 * (looped back) is skipped too.
-	 */
+	midr_nds_node_react(bgp, entry, is_new, changed, group_changed,
+			    prev_gid);
+}
+
+/*
+ * 收包侧反应链，**数据源无关**——旧 Node NLRI 与第二组 remote_node_update 回调
+ * 共用（轮 4 件③抽出）。字段解包各源自己做，本函数只管"表变了之后做什么"。
+ *
+ * 已知节点的 keepalive 刷新（既非 new 也非 changed）只更新 last_seen，不进这里，
+ * 所以反应链不会每 5s 重跑一遍。自己的回声（is_self）同样跳过。
+ */
+void midr_nds_node_react(struct bgp *bgp, struct midr_node_entry *entry,
+			 bool is_new, bool changed, bool group_changed,
+			 uint32_t prev_gid)
+{
 	if (!entry->is_self) {
 		/* §8.31：学到/变更了引导节点就记一笔种子（keepalive 刷新不触发，
 		 * 因为下面两分支只在 is_new/changed 进入）。 */
@@ -2969,8 +2979,8 @@ void midr_rep_candidates(struct bgp *bgp, struct list *out)
 		if (!entry->is_self &&
 		    (now - entry->last_seen) > MIDR_NODE_EXPIRE_TIME)
 			continue;
-		if (entry->group_id == 0 || entry->asn == 0 ||
-		    !entry->has_transport_addr) {
+		/* asn 不再列为必需（轮 4 放宽，见 midr_ctrl_connect）。 */
+		if (entry->group_id == 0 || !entry->has_transport_addr) {
 			MIDR_LOG("MIDR: rep 候选 %pI4 跳过 (group=%u asn=%u has_transport=%d)",
 				 &entry->node_id.u.prefix4, entry->group_id,
 				 entry->asn, entry->has_transport_addr);
@@ -3732,7 +3742,9 @@ void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
 
 	if (!bgp || !bgp->midr_nds_info)
 		return;
-	if (transport.s_addr == INADDR_ANY || asn == 0)
+	/* asn 不再列为必需（轮 4 放宽，见 midr_ctrl_connect）：换源后对端表里的
+	 * asn 也会是 0，名单条目照收。 */
+	if (transport.s_addr == INADDR_ANY)
 		return;
 	/* 无名条目不吸收（"池内 rid 恒非 0"不变量，批 5 R 系列）：v3 起 wire 条目
 	 * 必带 rid，收到 0 说明对端实现有误或包被改坏——告警留证后跳过该条，其余
@@ -3923,7 +3935,8 @@ static unsigned int midr_attach_pick_pass(struct bgp *bgp,
 		const struct midr_session_ledger_entry *led;
 		struct midr_node_entry e = {};
 
-		if (cand->transport.s_addr == INADDR_ANY || cand->asn == 0)
+		/* asn 不再列为必需（轮 4 放宽，见 midr_ctrl_connect）。 */
+		if (cand->transport.s_addr == INADDR_ANY)
 			continue;
 		/*
 		 * 本轮已试过且挂不上的跳过（D2 failover），这才谈得上"绕环一圈"。
@@ -4454,6 +4467,51 @@ static void midr_nds_attach_note_down(struct bgp *bgp, struct in_addr transport)
 }
 
 /*
+ * 会话建立上沿的 link 首报（轮 4 A-2）。
+ *
+ * PM 要 60s 热身才有真值，这段空窗里第二组视图看不到这条边。上沿先报一条占位
+ * 指标把边亮出来，PM 真值一到即覆盖（version 就地递增）。已有真值就报真值。
+ *
+ * 占位值刻意取得很差（100ms / 10%），远超 CL 的入群门槛（20ms / 5%）——覆盖前
+ * 不至于被当成优质链路选中；同时都在第二组值域内（loss_ppm < 1e6、bw 非 0）。
+ */
+#define MIDR_LINK_PLACEHOLDER_RTT_US 100000 /* 100ms */
+#define MIDR_LINK_PLACEHOLDER_LOSS 0.10	    /* 10% */
+
+static void midr_nds_report_link_on_established(struct bgp *bgp,
+						struct in_addr peer_addr)
+{
+	struct midr_node_entry *entry;
+
+	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes,
+		  entry) {
+		struct midr_link_entry *le;
+		struct midr_link_entry placeholder = {};
+		struct prefix loc;
+
+		midr_node_get_locator(entry, &loc);
+		if (loc.family != AF_INET ||
+		    loc.u.prefix4.s_addr != peer_addr.s_addr)
+			continue;
+
+		le = midr_global_view_find_link(bgp->midr_nds_info->global_view,
+						&entry->node_id);
+		if (le && le->short_term.rtt_us) {
+			midr_nds_report_link(bgp, le);
+			return;
+		}
+
+		placeholder.remote_node_id = entry->node_id;
+		placeholder.short_term.rtt_us = MIDR_LINK_PLACEHOLDER_RTT_US;
+		placeholder.short_term.loss_rate = MIDR_LINK_PLACEHOLDER_LOSS;
+		midr_nds_report_link(bgp, &placeholder);
+		MIDR_LOG("MIDR facts: 会话建立，link 首报占位指标 (%pFX)",
+			 &entry->node_id);
+		return;
+	}
+}
+
+/*
  * 钩子 (b) 与 B1 断连老化共用的触发源：FRR 自带的 peer 状态变化钩子
  * （bgp_fsm.c 的 DEFINE_HOOK(peer_status_changed)，bmp/dump/snmp 三处先例）。
  * 结构 = 先认人（是不是 MIDR 建的会话）后分流（连上了 / 断了），两个消费者：
@@ -4482,6 +4540,8 @@ static int midr_nds_peer_status_hook(struct peer *peer)
 
 	if (peer->connection->status == Established) {
 		midr_ledger_note_up(peer->bgp, su->sin.sin_addr);
+		midr_nds_report_link_on_established(peer->bgp,
+						    su->sin.sin_addr);
 		return 0;
 	}
 
@@ -4499,6 +4559,320 @@ static int midr_nds_peer_status_hook(struct peer *peer)
 
 	midr_ledger_note_down(peer->bgp, su->sin.sin_addr);
 	midr_nds_attach_note_down(peer->bgp, su->sin.sin_addr);
+	return 0;
+}
+
+/* ===========================================================================
+ * 件③：第二组 remote-view 回调（轮 4）—— 节点表的第二个数据源
+ *
+ * 与旧 Node NLRI 源**并存**（双源期），两条路写同一张表、共用 midr_nds_node_react
+ * 的反应链。回调侧在写入前把"回调值 vs 表内现值"逐字段比一遍并打对照日志，档 2
+ * 的对照脚本 grep 它即可，不必另建影子表。件② 删旧线后本源单干。
+ *
+ * ⚠ 回调签名不带 bgp（第二组接口所定），只能取默认实例。
+ * ⚠ asn 他们的对象里没有（membership 只有 group/transport/caps），故换源后
+ *    entry->asn 恒 0 —— 相关守卫已在本轮放宽，见 midr_ctrl_connect。
+ * =========================================================================*/
+
+static struct bgp *midr_nds_remote_bgp(void)
+{
+	struct bgp *bgp = bgp_get_default();
+
+	return (bgp && bgp->midr_nds_info) ? bgp : NULL;
+}
+
+/*
+ * 双源对照（档 2 判据）：拿回调值与表内现值逐字段比。表内值此刻可能来自任一源，
+ * 两源一致就永远不出声，不一致才报——正是要抓的形态（transport 串号一眼可辨）。
+ */
+static void midr_nds_remote_compare(struct bgp *bgp,
+				    const struct midr_node_entry *entry,
+				    uint32_t group_id, uint32_t caps,
+				    struct in_addr transport, bool has_transport)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+
+	/*
+	 * 只比"两源都有值"的字段。表内 0 = 这一项还没填过（条目可能刚由 5859 名单
+	 * 或 NLRI 建出来、字段未齐），拿它当"不一致"是误报——实测启动窗口里满屏
+	 * 「NLRI 源 0 / 第二组 N」全是这种。宁可漏报也不误报：对照的用途是抓真冲突
+	 * （尤其 transport 串号）。
+	 */
+	if (entry->group_id && entry->group_id != group_id) {
+		mi->remote_mismatch_count++;
+		zlog_warn("MIDR 双源对照：%pFX group 不一致（NLRI 源 %u / 第二组 %u）",
+			  &entry->node_id, entry->group_id, group_id);
+	}
+	if (entry->capabilities && entry->capabilities != caps) {
+		mi->remote_mismatch_count++;
+		zlog_warn("MIDR 双源对照：%pFX caps 不一致（NLRI 源 0x%x / 第二组 0x%x）",
+			  &entry->node_id, entry->capabilities, caps);
+	}
+	if (has_transport && entry->has_transport_addr &&
+	    entry->transport_addr.s_addr != transport.s_addr) {
+		mi->remote_mismatch_count++;
+		zlog_warn("MIDR 双源对照：%pFX transport 不一致（NLRI 源 %pI4 / 第二组 %pI4）",
+			  &entry->node_id, &entry->transport_addr, &transport);
+	}
+}
+
+/* 撤销时记一笔（虚报观察探针）。同 rid 只留最近一次。 */
+static void midr_nds_remote_note_withdraw(struct bgp *bgp, struct in_addr rid)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct listnode *node, *nnode;
+	struct midr_remote_withdrawn *w;
+
+	if (!mi->remote_withdrawn)
+		return;
+
+	for (ALL_LIST_ELEMENTS(mi->remote_withdrawn, node, nnode, w)) {
+		if (w->rid.s_addr == rid.s_addr) {
+			w->at = monotime(NULL);
+			return;
+		}
+	}
+
+	w = XCALLOC(MTYPE_BGP_MIDR, sizeof(*w));
+	w->rid = rid;
+	w->at = monotime(NULL);
+	listnode_add(mi->remote_withdrawn, w);
+}
+
+/* update 到达时查探针：撤销后短窗内又出现即计一次疑似虚报，顺手清过期条目。 */
+static void midr_nds_remote_seen_update(struct bgp *bgp, struct in_addr rid)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct listnode *node, *nnode;
+	struct midr_remote_withdrawn *w;
+	time_t now = monotime(NULL);
+
+	if (!mi->remote_withdrawn)
+		return;
+
+	for (ALL_LIST_ELEMENTS(mi->remote_withdrawn, node, nnode, w)) {
+		if (w->rid.s_addr != rid.s_addr) {
+			if (now - w->at > MIDR_REMOTE_SUSPECT_WINDOW) {
+				listnode_delete(mi->remote_withdrawn, w);
+				XFREE(MTYPE_BGP_MIDR, w);
+			}
+			continue;
+		}
+
+		if (now - w->at <= MIDR_REMOTE_SUSPECT_WINDOW) {
+			mi->remote_suspect_count++;
+			zlog_info("MIDR 远端视图：%pI4 撤销后 %lds 内又被通告，疑似虚报（累计 %" PRIu64 " 次）",
+				  &rid, (long)(now - w->at),
+				  mi->remote_suspect_count);
+		}
+		listnode_delete(mi->remote_withdrawn, w);
+		XFREE(MTYPE_BGP_MIDR, w);
+		return;
+	}
+}
+
+static void midr_nds_remote_node_update(const struct midr_remote_node_info *node)
+{
+	struct bgp *bgp = midr_nds_remote_bgp();
+	struct midr_global_view *gv;
+	struct midr_node_entry key = {};
+	struct midr_node_entry *entry;
+	struct in_addr rid;
+	uint32_t caps;
+	struct in_addr transport = {};
+	bool has_transport;
+	bool is_new = false, changed = false, group_changed = false;
+	uint32_t prev_gid = 0;
+
+	if (!bgp || !node)
+		return;
+
+	/* 退网守卫（与 on_node_nlri 开头那道同源，一字不改的语义）：本机退网期间
+	 * 一律不吃远端节点事实，否则刚清空的节点表会被回调灌回来。 */
+	if (bgp->midr_nds_info->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃收到的远端 Node NLRI（本机已退网）");
+		return;
+	}
+
+	/* node_id 是网络序 s_addr 原值（与我方上行同口径），**勿再套 htonl**。 */
+	rid.s_addr = node->node_id;
+	midr_prefix_from_in_addr(&key.node_id, rid);
+
+	/* is_self：防自己的回声。他们那侧也按 originator == router_id 滤过一道
+	 * （bgp_midr_lsdb.c），这里是不依赖对方实现的第二道。 */
+	if (midr_prefix_is_self(bgp, &key.node_id))
+		return;
+
+	caps = (uint32_t)node->cap_flags; /* 低 32 位放能力位，与上行口径一致 */
+	has_transport = node->has_transport_address &&
+			node->transport_address.ipa_type == IPADDR_V4;
+	if (has_transport)
+		transport = node->transport_address.ipaddr_v4;
+
+	gv = bgp->midr_nds_info->global_view;
+	entry = midr_node_hash_find(&gv->nodes, &key);
+
+	/* 双源对照（档 2 判据用）：只在两源都有值且不一致时出声。 */
+	if (entry)
+		midr_nds_remote_compare(bgp, entry, node->group_id, caps,
+					transport, has_transport);
+
+	if (!entry) {
+		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
+		entry->node_id = key.node_id;
+		midr_node_hash_add(&gv->nodes, entry);
+		is_new = true;
+	}
+
+	if (entry->group_id != node->group_id) {
+		changed = true;
+		group_changed = true;
+		prev_gid = entry->group_id;
+		entry->group_id = node->group_id;
+	}
+
+	/* ls_sequence 当能力位的序号用（与 TLV 1187 的 seqno 同语义：只收更新的）。 */
+	if (node->ls_sequence >= entry->cap_seqno) {
+		if (entry->capabilities != caps)
+			changed = true;
+		entry->capabilities = caps;
+		entry->cap_seqno = node->ls_sequence;
+	}
+
+	if (has_transport) {
+		if (!entry->has_transport_addr ||
+		    entry->transport_addr.s_addr != transport.s_addr)
+			changed = true;
+		entry->transport_addr = transport;
+		entry->has_transport_addr = true;
+	}
+
+	entry->last_seen = monotime(NULL);
+	entry->is_self = false; /* 上面已 return，走到这里必非本机 */
+
+	midr_nds_remote_seen_update(bgp, rid);
+
+	midr_nds_node_react(bgp, entry, is_new, changed, group_changed,
+			    prev_gid);
+}
+
+static void midr_nds_remote_node_withdraw(uint32_t node_id, uint64_t ls_sequence)
+{
+	struct bgp *bgp = midr_nds_remote_bgp();
+	struct midr_global_view *gv;
+	struct midr_node_entry key = {};
+	struct midr_node_entry *entry;
+	struct in_addr rid;
+
+	(void)ls_sequence;
+
+	if (!bgp)
+		return;
+	if (bgp->midr_nds_info->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃收到的远端 Node NLRI（本机已退网）");
+		return;
+	}
+
+	rid.s_addr = node_id;
+	midr_prefix_from_in_addr(&key.node_id, rid);
+	if (midr_prefix_is_self(bgp, &key.node_id))
+		return;
+
+	gv = bgp->midr_nds_info->global_view;
+	entry = midr_node_hash_find(&gv->nodes, &key);
+	if (!entry)
+		return;
+
+	midr_nds_remote_note_withdraw(bgp, rid);
+
+	/* 清理链零重写：与 NLRI withdraw 同一条路（停探 / 清 link / 拆会话 /
+	 * 删条目 / 通知 CL），只是叫醒者换了。 */
+	midr_nds_detach_node(bgp, entry, MIDR_STOP_GRACEFUL_SHUTDOWN, true);
+	midr_node_hash_del(&gv->nodes, entry);
+	XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
+	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
+}
+
+/*
+ * link 两个回调本轮**只观察不消费**：我方 link_entry 是本机 PM 的测量结果，
+ * 与"别人报的链路"不是一回事；远端链路的消费者是 CL 的全局拓扑，接不接、怎么接
+ * 归 CL 定。先接上计数与日志，联调期看清到达情况再议（plan 件③ 范围只到节点表）。
+ */
+static void midr_nds_remote_link_update(const struct midr_remote_link_info *link)
+{
+	struct bgp *bgp = midr_nds_remote_bgp();
+	struct in_addr local, remote;
+
+	if (!bgp || !link)
+		return;
+
+	local.s_addr = link->key.local_node_id;
+	remote.s_addr = link->key.remote_node_id;
+	bgp->midr_nds_info->remote_link_events++;
+	MIDR_LOG("MIDR 远端视图：link %pI4 -> %pI4 rtt=%uus loss=%uppm（本轮只观察）",
+		 &local, &remote, link->metrics.rtt_us, link->metrics.loss_ppm);
+}
+
+static void midr_nds_remote_link_withdraw(const struct midr_link_key *key,
+					  uint64_t ls_sequence)
+{
+	struct bgp *bgp = midr_nds_remote_bgp();
+	struct in_addr local, remote;
+
+	(void)ls_sequence;
+
+	if (!bgp || !key)
+		return;
+
+	local.s_addr = key->local_node_id;
+	remote.s_addr = key->remote_node_id;
+	bgp->midr_nds_info->remote_link_events++;
+	MIDR_LOG("MIDR 远端视图：link 撤销 %pI4 -> %pI4（本轮只观察）", &local,
+		 &remote);
+}
+
+/*
+ * 回调注册。幂等，可多次调 —— 因为 bgp_midr_nds_init 那一刻**取不到 ctx**：
+ * midr_context_get_default() 走的是 bgp_get_default()，而我方 init 在 bgp_create()
+ * 执行期间跑，默认实例那时还没挂上去（他们自己的 init 不受影响，用的是传入的
+ * bgp 参数）。所以 init 试一次（将来若早就绪即生效），配置读完再补一次。
+ */
+static void midr_nds_remote_view_register(struct bgp *bgp)
+{
+	static const struct midr_remote_view_callbacks cbs = {
+		.remote_node_update = midr_nds_remote_node_update,
+		.remote_node_withdraw = midr_nds_remote_node_withdraw,
+		.remote_link_update = midr_nds_remote_link_update,
+		.remote_link_withdraw = midr_nds_remote_link_withdraw,
+	};
+	struct bgp_midr_nds *mi;
+	struct midr_context *ctx;
+	int ret;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+	if (mi->remote_view_registered)
+		return;
+
+	ctx = midr_nds_group2_ctx(bgp);
+	if (!ctx)
+		return; /* 还没就绪，等 config_end 那次；init 期属预期，不告警 */
+
+	ret = midr_remote_view_callbacks_register(ctx, &cbs);
+	if (ret) {
+		zlog_warn("MIDR 远端视图：回调注册失败 ret=%d", ret);
+		return;
+	}
+
+	mi->remote_view_registered = true;
+	zlog_info("MIDR 远端视图：已向第二组注册 node/link 回调（双源期，与 Node NLRI 并存）");
+}
+
+/* config_end 补注册（init 期 ctx 尚未就绪，见上）。 */
+static int midr_nds_remote_view_after_cfg(struct bgp *bgp)
+{
+	midr_nds_remote_view_register(bgp);
 	return 0;
 }
 
@@ -4521,6 +4895,7 @@ void bgp_midr_nds_init(struct bgp *bgp)
 		hook_register(peer_status_changed, midr_nds_peer_status_hook);
 		hook_register(bgp_config_end, midr_nds_attach_after_cfg);
 		hook_register(bgp_config_end, midr_nds_bootstrap_after_cfg);
+		hook_register(bgp_config_end, midr_nds_remote_view_after_cfg);
 		hook_register(bgp_config_end, midr_nds_facts_report_after_cfg);
 		hook_register(bgp_routerid_update,
 			      midr_nds_facts_report_after_rid);
@@ -4538,6 +4913,7 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	mi->session_blacklist = list_new(); /* 会话排除名单 */
 	mi->session_ledger = list_new();    /* 会话台账（结论 20） */
 	mi->attach_down_pending = list_new(); /* 钩子 (b) 待处理掉线（D4） */
+	mi->remote_withdrawn = list_new();    /* 件③ 虚报观察探针 */
 	mi->perf_seqno = 0;
 	mi->cap_seqno = 0;
 
@@ -4547,6 +4923,10 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	 * 再建本地事实表（轮 1 起由 midr_nds_report_node 写入并上报）。 */
 	mi->g2_ctx = midr_context_get_default();
 	midr_nds_facts_init(bgp);
+
+	/* 件③：注册 remote-view 回调（节点表的第二个数据源，与 Node NLRI 并存）。
+	 * 排在 facts_init 之后、各子模块之前——回调一旦注册就可能立刻被叫。 */
+	midr_nds_remote_view_register(bgp);
 
 	/* CL registers its global-view callback */
 	midr_cl_init(bgp);
@@ -4643,6 +5023,14 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 		for (ALL_LIST_ELEMENTS(mi->attach_down_pending, node, nnode, a))
 			XFREE(MTYPE_MIDR_ATTACH_DOWN, a);
 		list_delete(&mi->attach_down_pending);
+	}
+	if (mi->remote_withdrawn) { /* 件③ 虚报观察探针 */
+		struct listnode *node, *nnode;
+		struct midr_remote_withdrawn *w;
+
+		for (ALL_LIST_ELEMENTS(mi->remote_withdrawn, node, nnode, w))
+			XFREE(MTYPE_BGP_MIDR, w);
+		list_delete(&mi->remote_withdrawn);
 	}
 
 	XFREE(MTYPE_BGP_MIDR, mi);

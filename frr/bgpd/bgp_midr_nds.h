@@ -552,6 +552,18 @@ struct bgp_midr_nds {
 	 */
 	struct list *attach_down_pending;
 
+	/*
+	 * === 件③ 第二组 remote-view（轮 4，双源期）===
+	 * remote_withdrawn: 最近被回调撤销的对象（struct midr_remote_withdrawn *），
+	 *   用于"虚报观察"——撤销后短窗内同对象又 update 就计一笔。它只是探针：
+	 *   我方按 07-30 定案走纯 BGP 判活、不为虚报预建缓冲，先看频率高不高。
+	 */
+	struct list *remote_withdrawn;
+	bool remote_view_registered;   /* 回调已注册（幂等闸，见 register 函数） */
+	uint64_t remote_link_events;   /* link 回调到达数（本轮只观察不消费） */
+	uint64_t remote_suspect_count; /* 疑似虚报撤销（撤后短窗内又 update） */
+	uint64_t remote_mismatch_count; /* 双源字段不一致次数（档 2 对照用） */
+
 	/* === New-node join (bootstrap, UDP hierarchical discovery) === */
 	struct list *bootstrap_list;	/* 候选引导节点（struct midr_bootstrap_entry），
 					 * 手配在前、种子在后，次序即尝试优先级（§8.32） */
@@ -647,6 +659,19 @@ extern void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 /* Remove entry on a Node NLRI WITHDRAW */
 extern void midr_nds_on_node_withdraw(struct bgp *bgp,
 				      struct bgp_ls_nlri *nlri);
+
+/* 收包侧反应链（数据源无关）：旧 NLRI 与第二组 remote-view 回调共用。 */
+extern void midr_nds_node_react(struct bgp *bgp, struct midr_node_entry *entry,
+				bool is_new, bool changed, bool group_changed,
+				uint32_t prev_gid);
+
+/* 虚报观察：被 remote-view 回调撤销过的对象，撤销时刻记一笔（墙钟无关，用
+ * monotime）。撤后 MIDR_REMOTE_SUSPECT_WINDOW 内同对象又 update 即计一次疑似虚报。 */
+struct midr_remote_withdrawn {
+	struct in_addr rid;
+	time_t at;
+};
+#define MIDR_REMOTE_SUSPECT_WINDOW 30
 
 /* 把一个群成员（MEMBER_LIST_RESP）灌入 global_view、标记邻居并 I-1 探测 */
 extern void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,

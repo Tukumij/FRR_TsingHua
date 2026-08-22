@@ -1673,6 +1673,9 @@ void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
 		peer_update_source_addr_set(peer, &local_su);
 	}
 	peer_activate(peer, AFI_BGP_LS, SAFI_BGP_LS);
+	/* 双源期两族并载：(4,8) 载旧 Node/Link NLRI，(4,9) 载第二组的 MIDR LS——
+	 * 不提前激活 (4,9)，件③"他们回调"那个源就没有数据。件② 退役 (4,8)。 */
+	peer_activate(peer, AFI_BGP_LS, SAFI_MIDR_LS);
 	peer_deactivate(peer, AFI_IP, SAFI_UNICAST);
 }
 
@@ -1712,11 +1715,10 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 	as_t asn = entry->asn;
 	int ret;
 
-	if (asn == 0) {
-		MIDR_LOG("MIDR ctrl: skipping %pFX — ASN not yet known",
-			 &entry->node_id);
-		return;
-	}
+	/* 轮 4 放宽：不再要求 asn 非 0。建连走 AS_EXTERNAL，只校验"对端 AS ≠ 本机
+	 * AS"、随后用对端 OPEN 的真实 AS 覆盖（bgp_packet.c:2037），传什么都不参与
+	 * 校验；而第二组的 membership 对象不含 ASN，换源后这道守卫会永远挡住建连。
+	 * 真必需的是 transport（建连目标地址）。 */
 
 	/* Peer with the node's real reachable address (TLV 1188), not its
 	 * router-id; router-id is only an identity and may be unroutable. */
