@@ -58,6 +58,8 @@ done
 
 # ③ 换二进制 + 清日志（日志是 append 的，不清会造成假阳性）
 #    ⚠ bgpd 和 vtysh 两个都拷，别省那一行——见 §3.1
+#    ⚠⚠ 合栈（对接轮 4）之后这两个不够了，必须换 FRR 全套 + 三个库，且②要查五个
+#        daemon——**照本段旧口径跑会得到"只有 bgpd 全网缺席"的迷惑现象**，见 §3.4
 for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
   docker cp bgpd/.libs/bgpd   clab-midr-backbone-$n:/usr/lib/frr/bgpd
   docker cp vtysh/.libs/vtysh clab-midr-backbone-$n:/usr/bin/vtysh
@@ -110,6 +112,53 @@ done
 
 **换代码做 A/B 对照时尤其致命**：两轮的启动条件不一样，结论就不可比。本轮曾据此误判"双代表是新码引入的"，
 换成同顺序冷启动后才发现旧码同样中招。
+
+### 3.4 ⚠ 合栈之后（对接轮 4 起）：换全套，不是换两个二进制
+
+**§3 那段四步流程从对接轮 4 起不够用了**，照旧跑的现象是"zebra/staticd 都在、唯独 bgpd 15/15 全缺席"。两条口径变更：
+
+**① 拷贝范围：bgpd + vtysh → FRR 全套 + 三个库。**
+第二组的代码改了 `lib/libfrr.c`（新增 `frr_daemon_state_load_status` 等），新 bgpd 引用这些新符号，而**容器镜像自带的 libfrr 是旧的** → `undefined symbol: frr_daemon_state_load_status`，bgpd 直接起不来。
+但只换 libfrr 也不行：宿主编译时没启用 Lua scripting，而**镜像自带的 zebra 需要 22 个 `frrscript_*` / `lua_*` 符号**（实测符号差集），换了 libfrr 就轮到 zebra 起不来（`undefined symbol: frrscript_names_config_write`）。
+根子是台子长期处于**混合态**——镜像的 zebra/libfrr + 宿主编的 bgpd，以前能跑只是因为宿主 bgpd 恰好没用到镜像 libfrr 之外的符号，第二组动 lib 层打破了这个平衡。**解法 = 整套换成宿主编译产物**，不再混用：
+
+```bash
+cd /home/scripts/TsingHua/frr
+for n in t1 t2 t3 b1 b2 b3 b4 b5 r1 r2 m1a m1b m2a z1 z2; do
+  # 宿主 libfrr 依赖、但镜像没有/版本不同的两个库（镜像是 libyang3，宿主编的要 libyang2）
+  docker cp /usr/lib/x86_64-linux-gnu/libunwind.so.8.0.1 clab-midr-backbone-$n:/lib/x86_64-linux-gnu/
+  docker cp /usr/lib/x86_64-linux-gnu/libyang.so.2.41.0  clab-midr-backbone-$n:/lib/x86_64-linux-gnu/
+  docker cp lib/.libs/libfrr.so.0.0.0 clab-midr-backbone-$n:/lib/libfrr.so.0.0.0
+  docker exec -u root clab-midr-backbone-$n sh -c \
+    'ln -sf libunwind.so.8.0.1 /lib/x86_64-linux-gnu/libunwind.so.8; \
+     ln -sf libyang.so.2.41.0  /lib/x86_64-linux-gnu/libyang.so.2; ldconfig'
+  # daemon 全套（zebra 必须跟着换，理由见上）
+  for d in zebra bgpd staticd mgmtd watchfrr; do
+    docker cp $d/.libs/$d clab-midr-backbone-$n:/usr/lib/frr/$d
+  done
+  docker cp vtysh/.libs/vtysh clab-midr-backbone-$n:/usr/bin/vtysh
+done
+```
+
+**② 零存活检查必须查五个 daemon，不能只查 bgpd。**
+`frrinit.sh stop` 之后 **watchfrr 可能残留**，它持着 `/var/run/frr/watchfrr.pid` 的锁 → 新 watchfrr 启动即
+`Could not lock pid_file ... exiting` → 而那个老 watchfrr 恰好在"二进制正被替换"的窗口里试过拉 bgpd、失败后进入退避，
+就不再重试了。**现象极具迷惑性**：zebra/staticd/mgmtd 全都在（老 watchfrr 拉起来的），单单 bgpd 一个不在，
+看起来像"新 bgpd 代码有问题"，实际上手动 `bgpd -d` 跑得好好的。所以停机那步要强杀 + 清 pid，检查要覆盖五个：
+
+```bash
+# 全停（逆序）后追加强杀
+docker exec -u root clab-midr-backbone-$n sh -c \
+  'pkill -9 -x watchfrr; pkill -9 -x bgpd; pkill -9 -x zebra; pkill -9 -x staticd; pkill -9 -x mgmtd;
+   rm -f /var/run/frr/*.pid /var/run/frr/*.vty'
+
+# 零存活检查覆盖五个 daemon
+for d in watchfrr bgpd zebra staticd mgmtd; do
+  docker exec clab-midr-backbone-$n pgrep -x $d >/dev/null 2>&1 && echo "⚠ $n/$d 还活着"
+done
+```
+
+〔两条都是 2026-08-22 对接轮 4 步 0 实撞并定位的；完整可复用脚本见 `docs/对接第二组/轮4/` 的执行记录。〕
 
 ## 4. 开 debug 频道（restart 会清掉，每轮都要重开）
 

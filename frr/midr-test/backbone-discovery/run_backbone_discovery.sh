@@ -33,6 +33,10 @@ fail()  { echo "  ✗ $1"; FAIL=$((FAIL+1)); }
 nosam() { echo "  ⚠ 没造出场景：$1"; NOSAMPLE=$((NOSAMPLE+1)); }
 
 v()        { docker exec "$1" vtysh -c "$2" 2>/dev/null; }
+# 判据补 2 用它改群号造死心场景。本函数原先缺失（脚本第 276/277 行直接调用了
+# 未定义的 conf，报 "command not found" → 改群号没执行 → 判据补2-a 恒 NOSAMPLE）。
+# 2026-08-22 轮 4 步 0 回归时发现并补上，写法照抄 backbone-shutdown/ 同名函数。
+conf()     { docker exec "$1" vtysh -c "configure terminal" -c "router bgp $2" -c "$3" 2>/dev/null; }
 loglines() { docker exec "$1" sh -c "wc -l < $LOG" 2>/dev/null | tr -d ' '; }
 logtail()  { docker exec "$1" sh -c "tail -n +$2 $LOG" 2>/dev/null; }
 dbgon()    { docker exec "$1" vtysh -c "configure terminal" -c "log file $LOG debugging" \
