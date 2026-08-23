@@ -24,6 +24,7 @@
 #include "bgpd/bgp_ls_nlri.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_midr.h" /* 第二组接口结构（remote view 回调与逆换算用） */
+#include "bgpd/bgp_midr_pm.h" /* enum midr_stop_reason（I-2 停探原因） */
 
 /*
  * MIDR 日志两件事，别混：**级别**决定"够不够格写出去"，**频道**决定"这类啰嗦
@@ -64,9 +65,6 @@
 	} while (0)
 
 /* Timer intervals (seconds) */
-#define MIDR_KEEPALIVE_INTERVAL	    5  /* re-originate self Node NLRI */
-#define MIDR_NODE_EXPIRE_TIME	   15  /* mark gone after this long */
-#define MIDR_EXPIRE_CHECK_INTERVAL  5  /* scan period for expired nodes */
 #define MIDR_PERIODIC_SYNC_INTERVAL 30 /* CL periodic re-evaluation */
 /* Consecutive MIDR_PERIODIC_SYNC_INTERVAL ticks of zero established sessions
  * (group members + anchors alike) required before a node is declared
@@ -114,7 +112,6 @@
 					   * RTT 的绝对差免疫开旁路（07-23 实测假
 					   * 触发）。bw 改独立测量后再启用，理由
 					   * 见 bgp_midr_nds.c 判断函数内注释。 */
-#define MIDR_DEBOUNCE_MAX_SILENCE   30	  /* 兜底：距上次发送满此秒数必发一次 */
 
 /* -------------------------------------------------------------------------
  * 挂靠（群代表 → 引导）调参，保底轮 2 批 5。
@@ -186,7 +183,6 @@ struct midr_link_entry {
 	 * 平滑不在这一层：进来的 short_term 已是 PM 侧 EWMA 的产物。
 	 */
 	struct midr_nds_link_metrics sent_metrics; /* 上次发出的指标快照 */
-	time_t last_sent_time;		       /* 上次发出的时刻（兜底周期用） */
 	bool sent_once;			       /* 是否发过（首条必发） */
 };
 
@@ -218,7 +214,12 @@ struct midr_node_entry {
 	 */
 	struct in_addr transport_addr;
 	bool has_transport_addr;
-	time_t last_seen;	/* last keepalive timestamp (local clock) */
+	/*
+	 * 上次收到关于该节点的消息（第二组回调 / 5859 名单 / PM 回包），monotime。
+	 * ⚠ **纯观测量**：件④ 起条目生死归第二组 withdraw 回调，任何判死或过滤
+	 * 都不许读它（`now - last_update > X` 这种判据一律不许再写回来）。
+	 */
+	time_t last_update;
 	/*
 	 * 接口设计文档 §2.3 原有一个 is_group_rep 布尔字段，2026-07-23 裁撤：
 	 * 它与 capabilities 的 GROUP_REP 位是同一事实的两个真值源，而全树只写
@@ -526,32 +527,22 @@ struct bgp_midr_nds {
 	struct in_addr local_transport_addr; /* our reachable locator */
 	bool transport_addr_set;	     /* operator configured one */
 	bool shutdown;			     /* graceful shutdown: stop advertising self */
-	/*
-	 * 保活抑制（保底轮 2 批 6 的 ④ 保活验证专用，隐藏命令
-	 * `[no] midr keepalive-suppress`，不进 conf 样板、不写用户文档）。
-	 * 为真时 keepalive（5s 重发本地 Node NLRI）与 expire-check（15s 判失效）
-	 * 两个定时器都停摆——用来实测"撤掉 MIDR 自建心跳后，BGP 自带的
-	 * keepalive/holdtime 能否独力判死、节点表能否被清理"。
-	 * ⚠ **只加开关、不真删定时器**：真删排在对接轮 4/5（那批把这两个定时器
-	 *   整个删掉，开关跟着消失——别留命令残壳）。实验做完把开关 `no` 回去。
-	 */
-	bool keepalive_suppressed;
-
 	/* === TLV sequence numbers === */
 	uint32_t perf_seqno; /* TLV 1186 seqno */
 	uint32_t cap_seqno;  /* TLV 1187 seqno */
 
 	/* === Timers === */
+	/* ⚠ 件④ 删了 keepalive/expire，**这个不能跟着删**：它还扛着递交 CL、
+	 * 刷种子库、B1 超龄扫描、孤岛自救、补边兜底扫描五件事。 */
 	struct event *t_periodic_sync;	  /* CL periodic re-evaluation */
 	struct event *t_probe_timeout;	  /* PM probe timeout */
-	struct event *t_keepalive;	  /* re-originate self Node NLRI */
-	struct event *t_expire_check;	  /* scan for expired nodes */
 	struct event *t_pm_probe;	  /* periodic PM probe of connected nodes */
 	struct event *t_rep_probe_done;	  /* deferred REP_PROBE_DONE after EWMA warm-up */
 	struct event *t_member_probe_done; /* deferred MEMBER_PROBE_DONE after EWMA warm-up */
 	struct event *t_anchor_probe_done; /* deferred ANCHOR_PROBE_DONE，见 anchor_group_id */
 	struct event *t_bootstrap_boot;	  /* §8.31 一次性种子自举定时器 */
 	struct event *t_attach_reap;	  /* 钩子 (b) 掉线的"下一拍"处理（D4） */
+	struct event *t_session_reap;	  /* 掉沿清账的"下一拍"处理（件④） */
 	struct event *t_shutdown_teardown; /* 退网延时拆会话（见 MIDR_SHUTDOWN_TEARDOWN_DELAY） */
 	/*
 	 * 钩子 (b) 记下的待处理掉线 transport（struct in_addr *；同时掉线最多 K 条）。
@@ -561,6 +552,10 @@ struct bgp_midr_nds {
 	 * 下一拍事件里再动手（微秒级延迟，行为不变）。
 	 */
 	struct list *attach_down_pending;
+
+	/* 件④：掉沿清账的待处理会话（struct midr_session_down *）。不在钩子里
+	 * 当场拆的理由同上。 */
+	struct list *session_down_pending;
 
 	/*
 	 * === 件③ 第二组 remote-view（轮 4，双源期）===
@@ -573,7 +568,6 @@ struct bgp_midr_nds {
 	uint64_t remote_node_events;   /* node 回调到达数（update + withdraw） */
 	uint64_t remote_link_events;   /* link 回调到达数（本轮只观察不消费） */
 	uint64_t remote_suspect_count; /* 疑似虚报撤销（撤后短窗内又 update） */
-	uint64_t remote_mismatch_count; /* 双源字段不一致次数（档 2 对照用） */
 
 	/* === New-node join (bootstrap, UDP hierarchical discovery) === */
 	struct list *bootstrap_list;	/* 候选引导节点（struct midr_bootstrap_entry），
@@ -705,9 +699,11 @@ extern void midr_nds_adopt_group_peer(struct bgp *bgp, struct in_addr rid,
 				      uint32_t group_id);
 
 /* 反面：一条边没了之后按 transport 反查节点表做完整清理（停探 + 撤链路上报 +
- * 清 link_entry + 清 is_adjacent，不拆会话）。死心与拆边两处共用。 */
+ * 清 link_entry + 清 is_adjacent，不拆会话）。死心与拆边两处共用。
+ * reason 只透传给 I-2 停探进日志。 */
 extern void midr_nds_cleanup_by_transport(struct bgp *bgp,
-					  struct in_addr transport);
+					  struct in_addr transport,
+					  enum midr_stop_reason reason);
 
 /*
  * 收到 REP_LIST_REQ / MEMBER_LIST_REQ 时，为请求方灌入一条最小 global_view
@@ -760,9 +756,6 @@ extern bool midr_nds_shutdown_exit(struct bgp *bgp);
  */
 enum midr_origin_reason {
 	MIDR_ORIGIN_INIT,
-	/* 件②起零使用（keepalive 定时器已不再重发自身 NLRI）；枚举值随件④ 删
-	 * keepalive 定时器时一并清除。 */
-	MIDR_ORIGIN_KEEPALIVE,
 	MIDR_ORIGIN_GROUP_UPDATE,
 	MIDR_ORIGIN_CAP_UPDATE,
 	MIDR_ORIGIN_TRANSPORT_UPDATE,
@@ -876,13 +869,6 @@ extern void midr_nds_bootstrap_learn(struct bgp *bgp, struct in_addr transport,
  *   刚学到的一起清了）。
  */
 extern void midr_nds_bootstrap_list_begin(struct bgp *bgp);
-
-/*
- * 开/关保活抑制（批 6 ④ 保活验证）：on = 停 keepalive 与 expire-check 两个
- * 定时器；off = 立即重新武装，并补发一次本地 Node NLRI（免得等满一个周期，
- * 抑制期间对端已把我们 expire 掉的话要尽快回到视野）。
- */
-extern void midr_nds_set_keepalive_suppress(struct bgp *bgp, bool on);
 
 /* 一份名单收完后的汇总回调（src = 应答方，count = 条目数）。批 5 在此接
  * "哈希顺次取 K 台挂靠"。 */

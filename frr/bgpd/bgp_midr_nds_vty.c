@@ -809,53 +809,6 @@ DEFUN(no_midr_shutdown,
 }
 
 /* ------------------------------------------------------------------ */
-/* [no] midr keepalive-suppress  —— 隐藏命令，保底轮 2 批 6 的 ④ 保活验证 */
-/* ------------------------------------------------------------------ */
-/*
- * 停掉 MIDR 自建的两个定时器（keepalive 5s 重发自身 NLRI / expire-check 15s
- * 判他人失效），好实测"只靠 BGP 自带 keepalive+holdtime，会话判死与视图清理
- * 还成不成立"——那正是对接轮 4/5 要删掉这两个定时器的前提。
- * 隐藏 = 不进 conf 样板、不写用户文档：这是实验会话手敲的开关，**跑完要 no 回去**
- * （Q4 定案；备选"编译宏"被否——每拨一次要重编重灌全部容器）。
- */
-DEFUN_HIDDEN(midr_keepalive_suppress,
-	     midr_keepalive_suppress_cmd,
-	     "midr keepalive-suppress",
-	     "MIDR configuration\n"
-	     "Suppress MIDR's own keepalive/expire timers (experiment only)\n")
-{
-	VTY_DECLVAR_CONTEXT(bgp, bgp);
-
-	if (!bgp->midr_nds_info) {
-		vty_out(vty, "%% MIDR not initialized\n");
-		return CMD_WARNING;
-	}
-
-	midr_nds_set_keepalive_suppress(bgp, true);
-	vty_out(vty, "MIDR: keepalive/expire 定时器已抑制（实验开关，记得 no 回去）\n");
-	return CMD_SUCCESS;
-}
-
-DEFUN_HIDDEN(no_midr_keepalive_suppress,
-	     no_midr_keepalive_suppress_cmd,
-	     "no midr keepalive-suppress",
-	     NO_STR
-	     "MIDR configuration\n"
-	     "Resume MIDR's own keepalive/expire timers\n")
-{
-	VTY_DECLVAR_CONTEXT(bgp, bgp);
-
-	if (!bgp->midr_nds_info) {
-		vty_out(vty, "%% MIDR not initialized\n");
-		return CMD_WARNING;
-	}
-
-	midr_nds_set_keepalive_suppress(bgp, false);
-	vty_out(vty, "MIDR: keepalive/expire 定时器已恢复\n");
-	return CMD_SUCCESS;
-}
-
-/* ------------------------------------------------------------------ */
 /* show midr nodes                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -883,6 +836,24 @@ static const char *midr_caps_str(uint32_t caps, char *buf, size_t len)
  * 张表的过滤视图, 含 expired 条目 (诊断命令要能看见异常; 协议侧 REP_LIST 组
  * 装另用严过滤, 见 midr_rep_candidates)。
  */
+/* 年龄格式化：show midr nodes 的 Age 列与 bootstrap-seeds 共用一把尺。 */
+static void midr_seed_age_str(time_t age, char *buf, size_t len)
+{
+	if (age < 0)
+		snprintf(buf, len, "(未来?)"); /* 钟被调过；只提示不猜 */
+	else if (age < 60)
+		snprintf(buf, len, "%llds", (long long)age);
+	else if (age < 3600)
+		snprintf(buf, len, "%lldm%llds", (long long)(age / 60),
+			 (long long)(age % 60));
+	else if (age < 86400)
+		snprintf(buf, len, "%lldh%lldm", (long long)(age / 3600),
+			 (long long)((age % 3600) / 60));
+	else
+		snprintf(buf, len, "%lldd%lldh", (long long)(age / 86400),
+			 (long long)((age % 86400) / 3600));
+}
+
 static void midr_show_node_table(struct vty *vty, struct bgp *bgp,
 				 uint32_t required_caps)
 {
@@ -891,16 +862,15 @@ static void midr_show_node_table(struct vty *vty, struct bgp *bgp,
 	time_t now = monotime(NULL);
 
 	vty_out(vty, "%-18s %-18s %-8s %-10s %-8s %s\n",
-		"Router-ID", "Transport-Addr", "ASN", "Group-ID", "Status",
+		"Router-ID", "Transport-Addr", "ASN", "Group-ID", "Age",
 		"Capabilities");
 	vty_out(vty, "%-18s %-18s %-8s %-10s %-8s %s\n",
 		"------------------", "------------------", "--------",
 		"----------", "--------", "------------");
 
 	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
-		bool active = entry->is_self ||
-			      (now - entry->last_seen) <= MIDR_NODE_EXPIRE_TIME;
 		char taddr[INET_ADDRSTRLEN];
+		char age[32];
 
 		if ((entry->capabilities & required_caps) != required_caps)
 			continue;
@@ -911,12 +881,20 @@ static void midr_show_node_table(struct vty *vty, struct bgp *bgp,
 		else
 			snprintf(taddr, sizeof(taddr), "-");
 
+		/* 件④：Age 取代 Status —— 老化判死已删，这里只报"上次收到关于
+		 * 它的消息是多久前"，不含活性含义。 */
+		if (entry->is_self)
+			snprintf(age, sizeof(age), "-");
+		else
+			midr_seed_age_str(now - entry->last_update, age,
+					  sizeof(age));
+
 		vty_out(vty, "%-18pI4 %-18s %-8u %-10u %-8s %s\n",
 			&entry->node_id.u.prefix4,
 			taddr,
 			entry->asn,
 			entry->group_id,
-			active ? "active" : "expired",
+			age,
 			midr_caps_str(entry->capabilities, caps_buf,
 				      sizeof(caps_buf)));
 	}
@@ -1019,23 +997,6 @@ struct midr_seed_show_ctx {
 };
 
 /* 把"距今多久"印成人话（秒/分/时/天），比裸的 epoch 好读得多。 */
-static void midr_seed_age_str(time_t age, char *buf, size_t len)
-{
-	if (age < 0)
-		snprintf(buf, len, "(未来?)"); /* 钟被调过；只提示不猜 */
-	else if (age < 60)
-		snprintf(buf, len, "%llds", (long long)age);
-	else if (age < 3600)
-		snprintf(buf, len, "%lldm%llds", (long long)(age / 60),
-			 (long long)(age % 60));
-	else if (age < 86400)
-		snprintf(buf, len, "%lldh%lldm", (long long)(age / 3600),
-			 (long long)((age % 3600) / 60));
-	else
-		snprintf(buf, len, "%lldd%lldh", (long long)(age / 86400),
-			 (long long)((age % 86400) / 3600));
-}
-
 static void midr_seed_show_cb(const char *transport, uint32_t asn,
 			      const char *rid, time_t last_seen, void *arg)
 {
@@ -1392,8 +1353,6 @@ DEFUN(show_midr_group2,
 		(unsigned long long)mi->remote_node_events);
 	vty_out(vty, "    link 事件       : %llu（本轮只观察不消费）\n",
 		(unsigned long long)mi->remote_link_events);
-	vty_out(vty, "    双源不一致      : %llu\n",
-		(unsigned long long)mi->remote_mismatch_count);
 	vty_out(vty, "    疑似虚报撤销    : %llu\n",
 		(unsigned long long)mi->remote_suspect_count);
 
@@ -1998,8 +1957,6 @@ void bgp_midr_nds_vty_init(void)
 	install_element(BGP_NODE, &midr_shutdown_cmd);
 	install_element(BGP_NODE, &no_midr_shutdown_cmd);
 	/* 隐藏，批 6 ④ 保活验证专用；随对接轮 4/5 删定时器时一并删。 */
-	install_element(BGP_NODE, &midr_keepalive_suppress_cmd);
-	install_element(BGP_NODE, &no_midr_keepalive_suppress_cmd);
 	install_element(BGP_NODE, &midr_help_cmd);
 	/* `midr help` 也在 vtysh 顶层可用(enable/view),无需进配置态。
 	 * 只装 VIEW_NODE 即可——lib/command.c 的 install_element 对 VIEW_NODE

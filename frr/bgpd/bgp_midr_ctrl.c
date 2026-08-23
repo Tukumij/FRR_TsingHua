@@ -469,7 +469,8 @@ static void midr_ctrl_drop_half_peer(struct bgp *bgp, struct in_addr transport,
 
 	/* 账销了、会话拆了，节点表那边也得跟着收拾：停探 + 撤链路上报 + 清
 	 * link_entry + 清 is_adjacent，否则 CL 还当它是条好边、PM 还对着它探。 */
-	midr_nds_cleanup_by_transport(bgp, transport);
+	midr_nds_cleanup_by_transport(bgp, transport,
+				      MIDR_STOP_KEEPALIVE_TIMEOUT);
 }
 
 /*
@@ -1963,7 +1964,8 @@ void midr_ctrl_on_node_remove(struct bgp *bgp, struct midr_node_entry *entry)
  * 自动路径一律 false。
  */
 void midr_ctrl_detach_transport(struct bgp *bgp, struct in_addr transport,
-				struct in_addr rid, bool force)
+				struct in_addr rid, bool force,
+				enum midr_stop_reason reason)
 {
 	struct midr_node_entry e = {};
 
@@ -1981,7 +1983,7 @@ void midr_ctrl_detach_transport(struct bgp *bgp, struct in_addr transport,
 	/* 拆完会话还要收拾节点表那半边（停探 + 撤链路上报 + 清 link_entry +
 	 * 清 is_adjacent）——临时条目碰不到表里的真条目，不补就留下"标着邻居、
 	 * 边却没了"的幻影。对端是引导时反查落空、天然 no-op。 */
-	midr_nds_cleanup_by_transport(bgp, transport);
+	midr_nds_cleanup_by_transport(bgp, transport, reason);
 }
 
 void midr_mark_topology(struct bgp *bgp, const struct midr_node_entry *entry)

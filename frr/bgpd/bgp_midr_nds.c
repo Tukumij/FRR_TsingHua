@@ -48,6 +48,7 @@ DEFINE_MTYPE_STATIC(BGPD, MIDR_BOOTSTRAP_ENTRY, "MIDR bootstrap candidate");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_EXCLUDE, "MIDR excluded session");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_LEDGER, "MIDR session ledger entry");
 DEFINE_MTYPE_STATIC(BGPD, MIDR_ATTACH_DOWN, "MIDR attach down-pending");
+DEFINE_MTYPE_STATIC(BGPD, MIDR_SESSION_DOWN, "MIDR session down-pending");
 
 /* 前向声明：候选池插入（定义在本文件"§8.32 bootstrap 候选"一节，靠近
  * failover 机械件）。种子落库时顺手补插候选池（子稿 §4-1）需要在此之前调它。 */
@@ -112,8 +113,8 @@ void midr_node_get_locator(const struct midr_node_entry *e, struct prefix *out)
 /*
  * §8.31：若该节点是"可作种子的引导节点"（BOOTSTRAP 位 + transport + asn 齐备），
  * 把它的 transport 地址写入种子库（有则刷 last_seen、无则插入）。非引导节点、
- * self、字段不全者一律跳过。调用点：on_node_nlri 的变化分支（学到/变了才写，
- * 不是每 5s keepalive）、periodic_sync 定时器（每 30s 顺路刷活性）。
+ * self、字段不全者一律跳过。调用点：收包侧的变化分支（学到/变了才写）、
+ * periodic_sync 定时器（每 30s 顺路刷种子库的墙钟）。
  *
  * ⚠ 这两个调用点都靠"引导节点自报 Node NLRI"供数——批 5 让引导不再发 NLRI 之后
  * 它们自然断料。届时种子表的活水改由 BOOTSTRAP_LIST 收包侧那条新路提供
@@ -142,10 +143,9 @@ static void midr_maybe_save_bootstrap_seed(struct bgp *bgp,
 	snprintfrr(buf, sizeof(buf), "%pI4", &entry->transport_addr);
 	snprintfrr(ridbuf, sizeof(ridbuf), "%pI4", &rid);
 	/*
-	 * ⚠ 代码里有**两个同名 last_seen**，时钟不同、绝不可互相赋值（本函数
-	 * 两个都摸得到）：节点表 entry->last_seen 是 monotime（内存态、配 legacy
-	 * expire、轮 4/5 随删）；种子表这一列是**墙钟** time(NULL)（持久化，跨
-	 * 重启要可比）。原先这里误用 monotime——开机秒数跨宿主重启归零，与持久
+	 * ⚠ 两个时间戳时钟不同、绝不可互相赋值（本函数两个都摸得到）：节点表
+	 * `entry->last_update` 是 monotime（内存态、纯观测）；种子表这一列是
+	 * **墙钟** time(NULL)（持久化，跨重启要可比）。原先这里误用 monotime——开机秒数跨宿主重启归零，与持久
 	 * 化表矛盾：LRU 反向淘汰（旧库的大数值反成"最新"）、加载序颠倒、"距今"
 	 * 可为负。墙钟靠本机 RTC 即可，纯本地语义、从不跨节点比较（子稿 §4-5）。
 	 */
@@ -538,7 +538,8 @@ static void midr_nds_ledger_age_scan(struct bgp *bgp)
 			  midr_session_reason_str(aged[i].reason),
 			  MIDR_SESSION_DOWN_AGE);
 		midr_ctrl_detach_transport(bgp, aged[i].transport,
-					   aged[i].rid, false);
+					   aged[i].rid, false,
+					   MIDR_STOP_SESSION_DOWN);
 	}
 
 	if (n == MIDR_AGE_SCAN_MAX)
@@ -831,7 +832,7 @@ void midr_nds_learn_member(struct bgp *bgp, struct in_addr rid, as_t asn,
 	entry->group_id = group_id;
 	entry->transport_addr = transport;
 	entry->has_transport_addr = true;
-	entry->last_seen = monotime(NULL);
+	entry->last_update = monotime(NULL);
 	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
 	entry->is_adjacent = true; /* 成员表里的成员就是要建邻居的对象 */
 
@@ -874,7 +875,7 @@ void midr_nds_learn_anchor_candidate(struct bgp *bgp, struct in_addr rid,
 	entry->group_id = group_id;
 	entry->transport_addr = transport;
 	entry->has_transport_addr = true;
-	entry->last_seen = monotime(NULL);
+	entry->last_update = monotime(NULL);
 	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
 	/* 有意不碰 is_adjacent：若条目已存在且已是邻居（理论上不该发生——本群
 	 * 与次优群不同），保守起见也不去清它，只负责"不主动置真"。 */
@@ -920,7 +921,7 @@ void midr_nds_adopt_group_peer(struct bgp *bgp, struct in_addr rid, as_t asn,
 		entry->transport_addr = transport;
 		entry->has_transport_addr = true;
 	}
-	entry->last_seen = monotime(NULL);
+	entry->last_update = monotime(NULL);
 	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
 
 	/* 自己不是自己的邻居（纯防御：两个调用点各自已挡过 self）。 */
@@ -939,7 +940,8 @@ void midr_nds_adopt_group_peer(struct bgp *bgp, struct in_addr rid, as_t asn,
  * force 语义）。死心与拆边两处共用。不清的话 CL 还把它当好边数、PM 还对着它探
  * 到 loss 100%、link 事实还在上报。对端是引导（不在表里）时反查落空、天然 no-op。
  */
-void midr_nds_cleanup_by_transport(struct bgp *bgp, struct in_addr transport)
+void midr_nds_cleanup_by_transport(struct bgp *bgp, struct in_addr transport,
+				   enum midr_stop_reason reason)
 {
 	struct midr_node_entry *entry;
 
@@ -956,8 +958,7 @@ void midr_nds_cleanup_by_transport(struct bgp *bgp, struct in_addr transport)
 
 		zlog_info("MIDR 边注销：%pFX 的本群邻居身份已撤（会话没了，停探并不再计入 CL 统计）",
 			  &entry->node_id);
-		midr_nds_detach_node(bgp, entry, MIDR_STOP_KEEPALIVE_TIMEOUT,
-				     false);
+		midr_nds_detach_node(bgp, entry, reason, false);
 		midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
 		return;
 	}
@@ -993,7 +994,7 @@ void midr_nds_learn_requester(struct bgp *bgp, struct in_addr rid, as_t asn,
 	entry->asn = asn;
 	entry->transport_addr = transport;
 	entry->has_transport_addr = true;
-	entry->last_seen = monotime(NULL);
+	entry->last_update = monotime(NULL);
 	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
 }
 
@@ -1049,7 +1050,7 @@ void midr_nds_local_node_update(struct bgp *bgp)
 		entry->transport_addr = bgp->midr_nds_info->local_transport_addr;
 		entry->has_transport_addr = true;
 	}
-	entry->last_seen = monotime(NULL);
+	entry->last_update = monotime(NULL);
 	entry->is_self = true;
 }
 
@@ -1254,7 +1255,8 @@ void midr_nds_attach_detach_all(struct bgp *bgp)
 		}
 
 	for (i = 0; i < n; i++)
-		midr_ctrl_detach_transport(bgp, doomed[i], rids[i], false);
+		midr_ctrl_detach_transport(bgp, doomed[i], rids[i], false,
+					   MIDR_STOP_CLUSTER_CHANGE);
 
 	if (n)
 		MIDR_LOG("MIDR 挂靠：已拆除 %u 条挂靠会话（非 ATTACH 的边一律未动）",
@@ -1488,8 +1490,6 @@ const char *midr_origin_reason_str(enum midr_origin_reason reason)
 	switch (reason) {
 	case MIDR_ORIGIN_INIT:
 		return "init";
-	case MIDR_ORIGIN_KEEPALIVE:
-		return "keepalive";
 	case MIDR_ORIGIN_GROUP_UPDATE:
 		return "group-update";
 	case MIDR_ORIGIN_CAP_UPDATE:
@@ -1523,90 +1523,16 @@ const char *midr_origin_reason_str(enum midr_origin_reason reason)
  * =========================================================================*/
 
 /*
- * Expire-check timer: drop remote nodes not refreshed within the expiry
- * window.  Staleness is measured purely on the local clock (last_seen is
- * stamped at receive time), so cross-node clock skew is irrelevant.
- */
-static void midr_expire_check_timer(struct event *t)
-{
-	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr_nds *mi = bgp->midr_nds_info;
-	struct midr_node_entry *entry;
-	time_t now = monotime(NULL);
-
-	/* 保活抑制中（批 6 实验开关）：不扫也不重新武装——本轮要看的正是"没有
-	 * MIDR 自己的失效判定时，视图靠什么清理"。 */
-	if (mi->keepalive_suppressed)
-		return;
-
-	frr_each_safe (midr_node_hash, &mi->global_view->nodes, entry) {
-		if (entry->is_self)
-			continue;
-		if (now - entry->last_seen > MIDR_NODE_EXPIRE_TIME) {
-			if (BGP_DEBUG(midr, MIDR))
-				zlog_debug("MIDR: node %pFX (group %u) expired",
-					   &entry->node_id, entry->group_id);
-			/* I-2 停探 + 清 link_entry + 拆动态会话（删 node 之前）。 */
-			midr_nds_detach_node(bgp, entry,
-					     MIDR_STOP_KEEPALIVE_TIMEOUT, true);
-			midr_node_hash_del(&mi->global_view->nodes, entry);
-			XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
-			/* I-3: node membership changed */
-			midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
-		}
-	}
-
-	event_add_timer(bm->master, midr_expire_check_timer, bgp,
-			MIDR_EXPIRE_CHECK_INTERVAL, &mi->t_expire_check);
-}
-
-/*
- * Keepalive timer: 原本每 5s 重发一次自身 Node NLRI 刷新远端条目。
+ * 〔件④（轮 4）删除 keepalive 与 expire-check 两个定时器 —— 活性语义切换。〕
  *
- * 〔件②（轮 4）起本定时器空转〕——自通告出口已删除，身份变化改由事件驱动的
- * midr_nds_report_node() 上报，不再需要周期性重发。定时器壳与 `midr
- * keepalive-suppress` 开关**留到件④** 与 expire-check 一并删除（执行总纲既定：
- * 保活实验开关包的就是这两个定时器，删码时勿留命令残壳）。
+ * 节点条目的生死不再由本机老化判定，改由第二组的对象生命周期决定：
+ * remote_node_withdraw 回调删条目、remote_node_update 纠偏字段。条目在表
+ * = 对方 usable 视图里还活着。`entry->last_update` 降级为纯观测量（见其
+ * 字段注释），任何判死/过滤都不许再读它。
+ *
+ * 连带退役：`midr keepalive-suppress` 实验开关（它本就只包这两个定时器，
+ * 且实测只停得掉"删条目"、停不掉判死判据——记档 57）。
  */
-static void midr_keepalive_timer(struct event *t)
-{
-	struct bgp *bgp = EVENT_ARG(t);
-	struct bgp_midr_nds *mi = bgp->midr_nds_info;
-
-	/* 保活抑制中（批 6 实验开关）：不重新武装。 */
-	if (mi->keepalive_suppressed)
-		return;
-
-	event_add_timer(bm->master, midr_keepalive_timer, bgp,
-			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
-}
-
-void midr_nds_set_keepalive_suppress(struct bgp *bgp, bool on)
-{
-	struct bgp_midr_nds *mi;
-
-	if (!bgp || !bgp->midr_nds_info)
-		return;
-	mi = bgp->midr_nds_info;
-
-	if (mi->keepalive_suppressed == on)
-		return; /* 幂等 */
-	mi->keepalive_suppressed = on;
-
-	if (on) {
-		/* 立刻停摆，不等下一拍（下一拍那两个回调也各有一道守卫兜底）。 */
-		event_cancel(&mi->t_keepalive);
-		event_cancel(&mi->t_expire_check);
-		zlog_warn("MIDR 保活抑制：keepalive 与 expire-check 定时器已停（批 6 实验开关）——本机不再判定他人失效；实验结束请 no midr keepalive-suppress");
-		return;
-	}
-
-	event_add_timer(bm->master, midr_keepalive_timer, bgp,
-			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
-	event_add_timer(bm->master, midr_expire_check_timer, bgp,
-			MIDR_EXPIRE_CHECK_INTERVAL, &mi->t_expire_check);
-	zlog_warn("MIDR 保活抑制：已解除，两个定时器恢复");
-}
 
 /* Deferred join-phase triggers: fire after MIDR_JOIN_PROBE_WAIT_SECS to give
  * the PM long-term EWMA time to warm up before CL evaluates link quality. */
@@ -1801,37 +1727,25 @@ struct peer *midr_node_established_peer(struct bgp *bgp,
  * §8.21 去抖判断（"一处判断、两处消费"的那一处）：本次指标相对**上次发出的
  * 快照**该不该发，以及——同样重要——是"真变化"还是"只是该刷一次了"。
  *
- * 返回原因而非布尔，是因为两个下游的口径不同：
- *   - 下游②（对外发 Link NLRI）：任何非 NONE 都要发；
- *   - 下游①（对内 notify CL）：**只有真变化才发**。周期兜底是为保传播/防静默
- *     错误而重发，指标一动没动，此时通知 CL 等于喂假事件，会害它做无谓的重
- *     评估（07-23 实测发现：不区分的话 notify 数完全跟随兜底节拍）。
- *
- * 四条必发条件：
- *   1. FIRST     首次（还没发过）——邻居的第一条 1186 不能等；
+ * 三条必发条件：
+ *   1. FIRST     首次（还没发过）——邻居的第一条不能等；
  *   2. STATUS    status 跳变——UP/DEGRADED/DOWN 变化永远是大事，DOWN 必须立刻广播；
- *   3. THRESHOLD 任一指标超阈值（阈值与取值理由见 bgp_midr_nds.h 的 MIDR_DEBOUNCE_*）；
- *   4. PERIODIC  距上次发送 ≥ MIDR_DEBOUNCE_MAX_SILENCE 秒的兜底重发。不新增
- *                定时器：I-5 每秒都进来，顺路查一下时间即可。
+ *   3. THRESHOLD 任一指标超阈值（阈值与取值理由见 bgp_midr_nds.h 的 MIDR_DEBOUNCE_*）。
+ *
+ * 〔件④（轮 4）删掉第 4 条 PERIODIC（30s 兜底重发）〕：upsert 的语义是"这个
+ * 对象变了"，指标没动也报会让对方误以为变了，且我方 version 是上报序号、每发
+ * 必增，等于凭空造版本；而合栈后上报是同进程函数调用，返回值即成败、失败有
+ * pending 位重试，不存在"漏收"要靠周期重发去兜。随之"发但不通知 CL"这个特例
+ * 也没了 —— 现在非 NONE 即真变化，两个下游口径合一。
  *
  * 只读不写：快照的更新在调用方发出之后做（发出去了才算数）。
- * 乒乓后手（暂不实装）：若实测值在阈值边界反复横跳导致发送偏多，可在此加
- * "两次发送最小间隔"——last_sent_time 已经在手边，多一个 && 即可。
  */
 enum midr_debounce_reason {
-	MIDR_DEBOUNCE_NONE = 0,	 /* 无显著变化且未到兜底期：两个下游都跳过 */
+	MIDR_DEBOUNCE_NONE = 0,	 /* 无显著变化：两个下游都跳过 */
 	MIDR_DEBOUNCE_FIRST,	 /* 首条 */
 	MIDR_DEBOUNCE_STATUS,	 /* 状态跳变 */
 	MIDR_DEBOUNCE_THRESHOLD, /* 指标超阈值 */
-	MIDR_DEBOUNCE_PERIODIC,	 /* 周期兜底（发但不通知 CL） */
 };
-
-/* 是否属于"真变化"——决定要不要惊动 CL（兜底不算）。 */
-static bool midr_debounce_is_real_change(enum midr_debounce_reason r)
-{
-	return r == MIDR_DEBOUNCE_FIRST || r == MIDR_DEBOUNCE_STATUS ||
-	       r == MIDR_DEBOUNCE_THRESHOLD;
-}
 
 static enum midr_debounce_reason
 midr_nds_e1_should_send(const struct midr_link_entry *link,
@@ -1883,10 +1797,6 @@ midr_nds_e1_should_send(const struct midr_link_entry *link,
 	 * 不是新信息。⚠ 若将来 bw_score 改为独立测量（真实带宽探测而非 rtt 派生），
 	 * 必须回来恢复它的独立判据。
 	 */
-
-	/* 4. 指标无显著变化：距上次发送够久则兜底重发一次（只发、不通知 CL）。 */
-	if (now - link->last_sent_time >= MIDR_DEBOUNCE_MAX_SILENCE)
-		return MIDR_DEBOUNCE_PERIODIC;
 
 	return MIDR_DEBOUNCE_NONE;
 }
@@ -1942,14 +1852,8 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 	if (long_term)
 		link->long_term = *long_term;
 
-	/*
-	 * 一次成功的探测回复本身就是活性信号。稳态邻居的 last_seen 靠 BGP-LS
-	 * NLRI 泛洪刷新，但"只探不连"阶段的候选成员（midr_nds_learn_member 灌入，
-	 * is_adjacent=true 但尚无 BGP-LS 会话）没有任何 NLRI 泛洪可刷新它——若不
-	 * 在这里补上，MIDR_NODE_EXPIRE_TIME（15s）会在 MIDR_JOIN_PROBE_WAIT_SECS
-	 * （60s）的 CL 评估窗口结束前就把这些条目过期删除，MEMBER_PROBE_DONE 到
-	 * 时发现候选全部消失，误判为 0 条好链路。
-	 */
+	/* 探测回复也是"关于它的消息"，顺手刷观测时间戳（件④ 后仅供展示与排查，
+	 * 不再有老化判据读它）。 */
 	if (status == MIDR_LINK_UP) {
 		struct midr_node_entry key = {};
 		struct midr_node_entry *node;
@@ -1957,7 +1861,7 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 		key.node_id = *node_id;
 		node = midr_node_hash_find(&mi->global_view->nodes, &key);
 		if (node)
-			node->last_seen = now;
+			node->last_update = now;
 	}
 
 	/*
@@ -1978,27 +1882,22 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 	 */
 	midr_nds_report_link(bgp, link);
 
-	/* 发出即刻记快照：下次比较的基准，以及兜底周期的计时起点。 */
+	/* 发出即刻记快照：下次比较的基准。 */
 	link->sent_metrics = link->short_term;
-	link->last_sent_time = now;
 	link->sent_once = true;
 
 	/*
 	 * 下游①（对内）：链路质量真变化才值得让 CL 重新评估分群，发一条
-	 * NODE_CHANGE。两道闸：
-	 *   - **只在真变化时**（首条/状态跳变/超阈值）——周期兜底重发时指标一动
-	 *     没动，通知了就是喂假事件，CL 会被骗去做无谓重评估（07-23 实测：不加
-	 *     这道闸，notify 数完全跟随兜底节拍，60s 内 15 条全是假的）；
-	 *   - **只在稳态**——join 期（PROBING_REPS/PROBING_MEMBERS）指标正从 0 爬向
-	 *     真值，每一步都算"显著变化"，会连发一串无意义通知；而那段时间编排层
-	 *     本就有专门的 REP/MEMBER_PROBE_DONE 通知，CL 不缺消息。
+	 * NODE_CHANGE。走到这里必是真变化（件④ 删掉周期兜底后 reason 非 NONE
+	 * 即真变化），只余"稳态"一道闸——join 期（PROBING_REPS/PROBING_MEMBERS）
+	 * 指标正从 0 爬向真值，每一步都算"显著变化"，会连发一串无意义通知；而
+	 * 那段时间编排层本就有专门的 REP/MEMBER_PROBE_DONE 通知，CL 不缺消息。
 	 *
 	 * 注意：join 与稳态的分工没变——"探完一批"仍由编排层显式发 DONE，I-5 只在
 	 * 稳态补上原先完全缺失的"某条链路变天了"这一路事件（CL 侧 NODE_CHANGE 分支
 	 * 现为 stub，接上零风险；其稳态算法到货即可消费）。
 	 */
-	if (midr_debounce_is_real_change(reason) &&
-	    mi->join_phase == MIDR_JOIN_IDLE)
+	if (mi->join_phase == MIDR_JOIN_IDLE)
 		midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
 
 	/* TODO（未做）：status==DOWN 的失效确认（被动下线判定，见 §8）。 */
@@ -2585,11 +2484,12 @@ void midr_nds_on_cluster_decision(struct bgp *bgp,
 		 * MEMBER_LIST_RESP 灌进来的【普通成员】同样起了探测
 		 * （midr_nds_learn_anchor_candidate → I-1），而它们既不在 rep_dir
 		 * （上面那圈扫不到）、又不带 is_adjacent（换群清理扫不到），PM 探测
-		 * 回包还会刷新 last_seen 让 expire 也永远轮不到 —— 不收口的话，每评
-		 * 估一次跨群就永久多养一批探测，且这些带着陈旧群号的条目会污染
-		 * midr_group_members()（它只匹配群号、不看活性与邻接），让"落定的群
-		 * 里是不是只有我"判错、该自任代表时不自任 → 死群。
-		 * 停探后无人再刷 last_seen，条目由 expire 正常回收，此处不必手动删。
+		 * 不收口的话，每评估一次跨群就永久多养一批探测，且这些带着陈旧
+		 * 群号的条目会污染 midr_group_members()（它只匹配群号、不看活性
+		 * 与邻接），让"落定的群里是不是只有我"判错、该自任代表时不自任
+		 * → 死群。
+		 * 条目本身归第二组回收（件④ 后 withdraw 删条目、update 纠偏群号），
+		 * 此处不必手动删；⚠ 对方撤销传不到时条目会滞留，属新语义的已知形态。
 		 *
 		 * 【例外】本轮选中的锚点（decision->evidence）不能停：它们刚建了会话，
 		 * 是真正的跨群链路，指标要持续测给 CL 用。判据【不能只写】!is_adjacent
@@ -2765,7 +2665,6 @@ void midr_group_members(struct bgp *bgp, uint32_t group_id, struct list *out)
 void midr_rep_candidates(struct bgp *bgp, struct list *out)
 {
 	struct midr_node_entry *entry;
-	time_t now = monotime(NULL);
 
 	if (!bgp || !bgp->midr_nds_info || !out)
 		return;
@@ -2773,10 +2672,12 @@ void midr_rep_candidates(struct bgp *bgp, struct list *out)
 	frr_each (midr_node_hash, &bgp->midr_nds_info->global_view->nodes, entry) {
 		if (!midr_node_is_group_rep(entry))
 			continue;
-		/* 活性兜底；主防线是 expire 定时器删表（≤5s 扫描周期） */
-		if (!entry->is_self &&
-		    (now - entry->last_seen) > MIDR_NODE_EXPIRE_TIME)
-			continue;
+		/*
+		 * 件④：删掉了这里的活性兜底（`now - last_seen > 15s` 即跳过）。
+		 * 条目在表就算活着，生死归第二组的 withdraw 回调 —— 原先那道
+		 * 兜底在换源后会把稳态代表全滤掉、rep 目录恒空，新节点 join
+		 * 拿不到目录（记档 57）。⚠ 别拿 last_update 把它加回来。
+		 */
 		/* asn 不再列为必需（轮 4 放宽，见 midr_ctrl_connect）。 */
 		if (entry->group_id == 0 || !entry->has_transport_addr) {
 			MIDR_LOG("MIDR: rep 候选 %pI4 跳过 (group=%u asn=%u has_transport=%d)",
@@ -3368,7 +3269,7 @@ static unsigned int midr_shutdown_teardown_sessions(struct bgp *bgp,
 				  &doomed_t[i]);
 		}
 		midr_ctrl_detach_transport(bgp, doomed_t[i], doomed_rid[i],
-					   true);
+					   true, MIDR_STOP_GRACEFUL_SHUTDOWN);
 	}
 
 	XFREE(MTYPE_TMP, doomed_t);
@@ -4049,7 +3950,8 @@ void midr_nds_attach_on_session_down(struct bgp *bgp, struct in_addr transport)
 
 	zlog_info("MIDR 挂靠：到引导 %pI4（rid %pI4）的挂靠会话掉线——先拆旧边，再拉新名单重挑",
 		  &transport, &rid);
-	midr_ctrl_detach_transport(bgp, transport, rid, false);
+	midr_ctrl_detach_transport(bgp, transport, rid, false,
+				   MIDR_STOP_SESSION_DOWN);
 
 	/* 已卸任就只拆不补（名单回来时 attach_pick 也会再兜一道）。 */
 	if (!(mi->local_capabilities & MIDR_CAP_GROUP_REP))
@@ -4237,7 +4139,7 @@ void midr_join_on_rep_list(struct bgp *bgp)
 		entry->group_id = r->group_id;
 		entry->transport_addr = r->rep_transport;
 		entry->has_transport_addr = true;
-		entry->last_seen = monotime(NULL);
+		entry->last_update = monotime(NULL);
 
 		/*
 		 * Only the bootstrap rep (the one that received our
@@ -4388,6 +4290,79 @@ static void midr_nds_report_link_on_established(struct bgp *bgp,
 }
 
 /*
+ * 件④（轮 4）掉沿清账：MIDR 会话掉出 Established = 对端真死或真要重来
+ * （默认 holdtime 180s 下 underlay 抖动根本走不到这个沿），当场把这条边的账
+ * 清干净——拆 peer + 销台账 + 停探 + 撤 link 事件 + 清 is_adjacent + 通知 CL，
+ * 即 midr_ctrl_detach_transport 那一整套（B1 老化调的也是它，本批只是把同一
+ * 动作从 300s 提前到当场）。MANUAL 边由 force=false 保住配置本体（α 豁免）。
+ *
+ * 重连不在这里管：同群边由 periodic_sync 的补边兜底扫描（≤30s）重建，
+ * midr_ctrl_connect 的 SAME_GROUP 分支会把 is_adjacent/探测/台账一次置全。
+ *
+ * 钩子里只记名、下一拍再动手，理由同 attach_down_pending 的字段注释。
+ */
+struct midr_session_down {
+	struct in_addr transport;
+	struct in_addr rid;
+};
+
+static void midr_session_reap_cb(struct event *t)
+{
+	struct bgp *bgp = EVENT_ARG(t);
+	struct bgp_midr_nds *mi;
+	struct listnode *node, *nnode;
+	struct midr_session_down *sd;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+	mi = bgp->midr_nds_info;
+
+	for (ALL_LIST_ELEMENTS(mi->session_down_pending, node, nnode, sd)) {
+		struct midr_session_down cur = *sd;
+
+		list_delete_node(mi->session_down_pending, node);
+		XFREE(MTYPE_MIDR_SESSION_DOWN, sd);
+
+		zlog_info("MIDR 会话掉线：%pI4（rid %pI4）掉出 Established，拆边清账",
+			  &cur.transport, &cur.rid);
+		midr_ctrl_detach_transport(bgp, cur.transport, cur.rid, false,
+					   MIDR_STOP_SESSION_DOWN);
+	}
+}
+
+static void midr_nds_session_note_down(struct bgp *bgp,
+				       struct in_addr transport)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	const struct midr_session_ledger_entry *e;
+	struct midr_session_down *slot;
+
+	/*
+	 * ⚠ 退网中不记名（08-23 实测必崩）：本机退网是"先撤身份、再自己把会话
+	 * 全拆掉"，清表/停探/销账 shutdown_enter 已一次做完，这里再排一拍无事
+	 * 可做；而那一拍会在**身份已撤**之后再碰一次路由处理，撞上第二组
+	 * `bgp_midr_rib_process_main()` 的 `active_identity_count` 断言 → abort
+	 * （与记档 56 那个 5s 延时同一个坑，只是从另一条路踩进去）。
+	 * 对端不受影响：它不在退网态，掉沿照常清账。
+	 */
+	if (mi->shutdown)
+		return;
+
+	/* 无账的会话不归 MIDR 管（⑦ 归属守卫同款判据的账本侧）。 */
+	e = midr_nds_ledger_lookup(bgp, transport);
+	if (!e)
+		return;
+
+	slot = XCALLOC(MTYPE_MIDR_SESSION_DOWN, sizeof(*slot));
+	slot->transport = transport;
+	slot->rid = e->remote_rid;
+	listnode_add(mi->session_down_pending, slot);
+
+	event_add_event(bm->master, midr_session_reap_cb, bgp, 0,
+			&mi->t_session_reap);
+}
+
+/*
  * 钩子 (b) 与 B1 断连老化共用的触发源：FRR 自带的 peer 状态变化钩子
  * （bgp_fsm.c 的 DEFINE_HOOK(peer_status_changed)，bmp/dump/snmp 三处先例）。
  * 结构 = 先认人（是不是 MIDR 建的会话）后分流（连上了 / 断了），两个消费者：
@@ -4435,6 +4410,7 @@ static int midr_nds_peer_status_hook(struct peer *peer)
 
 	midr_ledger_note_down(peer->bgp, su->sin.sin_addr);
 	midr_nds_attach_note_down(peer->bgp, su->sin.sin_addr);
+	midr_nds_session_note_down(peer->bgp, su->sin.sin_addr);
 	return 0;
 }
 
@@ -4455,41 +4431,6 @@ static struct bgp *midr_nds_remote_bgp(void)
 	struct bgp *bgp = bgp_get_default();
 
 	return (bgp && bgp->midr_nds_info) ? bgp : NULL;
-}
-
-/*
- * 双源对照（档 2 判据）：拿回调值与表内现值逐字段比。表内值此刻可能来自任一源，
- * 两源一致就永远不出声，不一致才报——正是要抓的形态（transport 串号一眼可辨）。
- */
-static void midr_nds_remote_compare(struct bgp *bgp,
-				    const struct midr_node_entry *entry,
-				    uint32_t group_id, uint32_t caps,
-				    struct in_addr transport, bool has_transport)
-{
-	struct bgp_midr_nds *mi = bgp->midr_nds_info;
-
-	/*
-	 * 只比"两源都有值"的字段。表内 0 = 这一项还没填过（条目可能刚由 5859 名单
-	 * 或 NLRI 建出来、字段未齐），拿它当"不一致"是误报——实测启动窗口里满屏
-	 * 「NLRI 源 0 / 第二组 N」全是这种。宁可漏报也不误报：对照的用途是抓真冲突
-	 * （尤其 transport 串号）。
-	 */
-	if (entry->group_id && entry->group_id != group_id) {
-		mi->remote_mismatch_count++;
-		zlog_warn("MIDR 双源对照：%pFX group 不一致（NLRI 源 %u / 第二组 %u）",
-			  &entry->node_id, entry->group_id, group_id);
-	}
-	if (entry->capabilities && entry->capabilities != caps) {
-		mi->remote_mismatch_count++;
-		zlog_warn("MIDR 双源对照：%pFX caps 不一致（NLRI 源 0x%x / 第二组 0x%x）",
-			  &entry->node_id, entry->capabilities, caps);
-	}
-	if (has_transport && entry->has_transport_addr &&
-	    entry->transport_addr.s_addr != transport.s_addr) {
-		mi->remote_mismatch_count++;
-		zlog_warn("MIDR 双源对照：%pFX transport 不一致（NLRI 源 %pI4 / 第二组 %pI4）",
-			  &entry->node_id, &entry->transport_addr, &transport);
-	}
 }
 
 /* 撤销时记一笔（虚报观察探针）。同 rid 只留最近一次。 */
@@ -4607,11 +4548,6 @@ static void midr_nds_remote_node_update(const struct midr_remote_node_info *node
 	gv = bgp->midr_nds_info->global_view;
 	entry = midr_node_hash_find(&gv->nodes, &key);
 
-	/* 双源对照（档 2 判据用）：只在两源都有值且不一致时出声。 */
-	if (entry)
-		midr_nds_remote_compare(bgp, entry, node->group_id, caps,
-					transport, has_transport);
-
 	if (!entry) {
 		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
 		entry->node_id = key.node_id;
@@ -4642,7 +4578,7 @@ static void midr_nds_remote_node_update(const struct midr_remote_node_info *node
 		entry->has_transport_addr = true;
 	}
 
-	entry->last_seen = monotime(NULL);
+	entry->last_update = monotime(NULL);
 	entry->is_self = false; /* 上面已 return，走到这里必非本机 */
 
 	/* 只在新建/有变化时出声——稳态每拍都有回调，全打会淹掉日志。 */
@@ -4836,6 +4772,7 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	mi->session_blacklist = list_new(); /* 会话排除名单 */
 	mi->session_ledger = list_new();    /* 会话台账（结论 20） */
 	mi->attach_down_pending = list_new(); /* 钩子 (b) 待处理掉线（D4） */
+	mi->session_down_pending = list_new(); /* 件④ 掉沿清账待办 */
 	mi->remote_withdrawn = list_new();    /* 件③ 虚报观察探针 */
 	mi->perf_seqno = 0;
 	mi->cap_seqno = 0;
@@ -4860,11 +4797,7 @@ void bgp_midr_nds_init(struct bgp *bgp)
 	/* PM arms its periodic probe-of-connected-nodes timer (I-1 loop) */
 	midr_pm_init(bgp);
 
-	/* Arm node-table keepalive / expire-check + CL periodic-sync timers */
-	event_add_timer(bm->master, midr_keepalive_timer, bgp,
-			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
-	event_add_timer(bm->master, midr_expire_check_timer, bgp,
-			MIDR_EXPIRE_CHECK_INTERVAL, &mi->t_expire_check);
+	/* Arm the CL periodic-sync timer */
 	event_add_timer(bm->master, midr_periodic_sync_timer, bgp,
 			MIDR_PERIODIC_SYNC_INTERVAL, &mi->t_periodic_sync);
 
@@ -4890,8 +4823,6 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 
 	mi = bgp->midr_nds_info;
 
-	event_cancel(&mi->t_keepalive);
-	event_cancel(&mi->t_expire_check);
 	event_cancel(&mi->t_periodic_sync);
 	event_cancel(&mi->t_probe_timeout);
 	event_cancel(&mi->t_rep_probe_done);
@@ -4900,6 +4831,7 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 	event_cancel(&mi->t_shutdown_teardown);
 	event_cancel(&mi->t_bootstrap_boot);
 	event_cancel(&mi->t_attach_reap);
+	event_cancel(&mi->t_session_reap);
 
 	/* Stop PM periodic probe timer */
 	midr_pm_finish(bgp);
@@ -4947,6 +4879,15 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 		for (ALL_LIST_ELEMENTS(mi->attach_down_pending, node, nnode, a))
 			XFREE(MTYPE_MIDR_ATTACH_DOWN, a);
 		list_delete(&mi->attach_down_pending);
+	}
+	if (mi->session_down_pending) { /* 件④ 掉沿清账待办 */
+		struct listnode *node, *nnode;
+		struct midr_session_down *sd;
+
+		for (ALL_LIST_ELEMENTS(mi->session_down_pending, node, nnode,
+				       sd))
+			XFREE(MTYPE_MIDR_SESSION_DOWN, sd);
+		list_delete(&mi->session_down_pending);
 	}
 	if (mi->remote_withdrawn) { /* 件③ 虚报观察探针 */
 		struct listnode *node, *nnode;

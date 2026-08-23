@@ -99,20 +99,26 @@ done
               || fail "判据G4：以下引导上报了自己 →$BAD"
 
 # ---------------------------------------------------------------------------
-# 判据 G5：link 上报到达第二组 LSDB，且本机上报的条数与事实表对得上
+# 判据 G5：link 上报到达第二组 LSDB，且本机"报出去还活着"的条数与之对得上
+#
+# ⚠ 比的是 reported 数，不是条目总数（2026-08-23 件④ 改）：撤销后事实表**保留
+# 条目当墓碑**、只把 reported 翻假（轮 3 定的口径，见 midr-group2-snapshot-
+# provider.md），所以总数 ≥ reported。件② 时两者恰好相等（没有边被撤过），件④
+# 掉沿清账后拆边更快、墓碑常态存在，拿总数比就会误报"不一致"。
 # ---------------------------------------------------------------------------
 echo
-echo "[判据 G5] link 上报：事实表条数 == 第二组 owned 条数"
+echo "[判据 G5] link 上报：事实表 reported 数 == 第二组 owned 条数"
 BAD=""
 for c in $C-r1 $C-m1a $C-m1b; do
-    FACT=$(g2 $c | grep -oP "link            : 条目 \K[0-9]+")
+    FACT=$(g2 $c | grep -oP "link            : 条目 [0-9]+（reported \K[0-9]+")
+    TOMB=$(g2 $c | grep -oP "link            : 条目 \K[0-9]+")
     OWNED=$(v $c "show midr owned" | grep -oP "^\s+links:\s+\K[0-9]+")
     SUPP=$(v $c "show midr owned" | grep -oP "suppressed links:\s+\K[0-9]+")
     SUPP=${SUPP:-0}
     [ "${FACT:-x}" = "${OWNED:-y}" ] || \
-        BAD="$BAD ${c##*-}(事实表$FACT/owned$OWNED,抑制$SUPP)"
+        BAD="$BAD ${c##*-}(reported$FACT/owned$OWNED,条目$TOMB,抑制$SUPP)"
 done
-[ -z "$BAD" ] && pass "判据G5：3 个受检节点两侧条数一致" \
+[ -z "$BAD" ] && pass "判据G5：3 个受检节点两侧条数一致（reported vs owned）" \
               || fail "判据G5：$BAD"
 
 # ---------------------------------------------------------------------------

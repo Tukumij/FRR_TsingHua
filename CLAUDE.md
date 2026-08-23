@@ -45,7 +45,7 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 
 | 模块 | 文件 | 职责 |
 |---|---|---|
-| **NDS 核心** | `bgp_midr_nds.{c,h}` | 邻居发现与选择。持有 `global_view`（节点表 hash + 链路 + 群组映射）、本地身份、会话台账、keepalive/expire/periodic_sync 定时器 |
+| **NDS 核心** | `bgp_midr_nds.{c,h}` | 邻居发现与选择。持有 `global_view`（节点表 hash + 链路 + 群组映射）、本地身份、会话台账、periodic_sync 定时器（keepalive/expire 已随件④ 删除，条目生死归第二组回调） |
 | **PM 性能测量** | `bgp_midr_pm.{c,h}` | 真实 UDP 探测、EWMA RTT / 滑窗丢包 / 带宽分数，经 I-5 回灌 |
 | **CL 节点分群** | `bgp_midr_cl.{c,h}` | 聚类决策（选代表 / 入群 / 留群），经 I-3 收视图、I-7 下决策 |
 | **控制层** | `bgp_midr_ctrl.{c,h}` + `bgp_midr_ctrl_tcp.c` | 端口 5859 双传输：UDP 承载 PEER_REQUEST，TCP 短连接承载列表交换；按事件建/拆 overlay 会话 |
@@ -78,7 +78,9 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 
 ### 现状与红线
 
-主链路已真实化运行（NDS 节点表与定时器、收发包、PM 真实探测、CL 双段决策）。**仍为 stub**：CL 的 CAPABILITY_UPDATE / NODE_CHANGE 分支、SPLIT/换届。
+主链路已真实化运行（NDS 节点表、收发包、PM 真实探测、CL 双段决策）。**仍为 stub**：CL 的 CAPABILITY_UPDATE / NODE_CHANGE 分支、SPLIT/换届。
+
+⚠ **活性语义（件④ 起）**：节点条目的生死由第二组的 `remote_node_withdraw` 回调决定，我方**没有任何 `now - last_update` 老化判死**（`last_update` 是纯观测量，别拿它写过滤）。MIDR 会话掉出 Established 即当场拆边清账；同群边由 `periodic_sync` 的补边兜底扫描重建，**锚点边没有兜底**（归 CL，记档 48）。
 
 写代码前必读的三条规矩：
 
@@ -128,7 +130,8 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 - `SUPERSEDED-midr-periodic-discovery.md` —— 已废止，仅留档。
 
 **指标与对接**
-- `midr-i5-debounce.md` —— I-5 指标变化门控（去抖）；⚠ bw_score 不作独立判据（是 rtt/loss 派生量，会给绝对门槛开旁路）。
+- `midr-liveness-semantics.md` —— **活性语义改造（件②④）**：删 keepalive/expire，条目生死归第二组 withdraw 回调；`last_update` 纯观测量不许判死；会话掉沿当场拆边清账。⚠ 含一条已知问题：退网期间会撞第二组 RIB 断言（记档 63）。
+- `midr-i5-debounce.md` —— I-5 指标变化门控（去抖）；⚠ bw_score 不作独立判据（是 rtt/loss 派生量，会给绝对门槛开旁路）。**30s 兜底重发已随件④ 删除**（无变化不上报）。
 - `midr-group2-snapshot-provider.md` —— snapshot provider 三取舍（自检失败整份 `-EAGAIN`、router-id 为 0 返回 `-EAGAIN`、满格丢包 withdraw）+ version 墓碑修复。
 - `midr-group2-topology-interface-review.md` —— 评审第二组接口提案，四条件与函数归属表。
 
