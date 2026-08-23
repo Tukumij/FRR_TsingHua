@@ -41,7 +41,7 @@ make -j$(nproc) bgpd/bgpd                        # 仅重建 bgpd（真二进制
 
 ### 核心层：MIDR（本项目主体）
 
-MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `bgp_midr_nds.h`），与 `ls_info` 平级。设计遵循 **NDS / PM / CL 三模块 + E-1 出口** 的接口划分。
+MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `bgp_midr_nds.h`），与 `ls_info` 平级。设计遵循 **NDS / PM / CL 三模块**的接口划分；拓扑情报的对外出口是第二组接口（件② 起我方不再自建 BGP-LS 通告线）。
 
 | 模块 | 文件 | 职责 |
 |---|---|---|
@@ -50,7 +50,6 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 | **CL 节点分群** | `bgp_midr_cl.{c,h}` | 聚类决策（选代表 / 入群 / 留群），经 I-3 收视图、I-7 下决策 |
 | **控制层** | `bgp_midr_ctrl.{c,h}` + `bgp_midr_ctrl_tcp.c` | 端口 5859 双传输：UDP 承载 PEER_REQUEST，TCP 短连接承载列表交换；按事件建/拆 overlay 会话 |
 | **上报线** | `bgp_midr_nds_facts.{c,h}` | 对接第二组的 node/link 事实表（带 version 与墓碑），轮 4 前经 `bgp_midr_group2_shim.c` 打桩 |
-| **TLV setter** | `bgp_midr_tlv.{c,h}` | 只填 `bgp_ls_attr` 字段 + 置 present 位，**不含 wire 编解码**（那层在 `bgp_ls_nlri.c`） |
 | **VTY** | `bgp_midr_nds_vty.{c,h}` | 全部 `midr` / `show midr` 命令 |
 | **持久化** | `bgp_midr_store.{c,h}` | SQLite bootstrap 种子表（重启自举），复用 libfrr 打开的 bgpd.db，无 sqlite 时空宏降级 |
 
@@ -62,22 +61,20 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 - I-3：NDS→CL，全局视图递交（`midr_nds_notify_cl`）
 - I-5：PM→NDS，链路状态回灌（`midr_nds_on_link_update`，带去抖门控）
 - I-7：CL→NDS，分群决策（`midr_nds_on_cluster_decision`）
-- E-1：NDS→BGP-LS，指标 TLV 编码写入（`midr_e1_write_to_bgpls`）。**TODO**：编码口径对齐组内 spec（delay→1114 / loss→1117 / bw→1186）
+- ~~E-1：NDS→BGP-LS，指标 TLV 编码写入~~ → **件②（轮 4）退役**：链路指标改经 `midr_nds_report_link()` 交第二组 `midr_topology_link_upsert()` 编码
 
 ### 关键挂接点（理解数据流必读；行号会漂，以函数名为准）
 
-- `bgp_ls.c:777` —— `midr_nds_on_node_nlri()`，**收包入口**（远端 Node NLRI 进节点表）；`:786` 是 withdraw
-- `bgp_ls.c:969` —— `bgp_ls_originate_bgp_node()`，**发包出口**（经 `midr_tlv_set_*` 读本地状态）
+- `bgp_midr_nds.c` 文件末尾 `midr_nds_remote_*` 四回调 —— **收包入口**（第二组远端视图进节点表；件② 起是唯一数据源）
+- `bgp_midr_nds_facts.c` 的 `midr_nds_report_node()` / `report_link()` —— **上报出口**（交第二组 upsert/withdraw）
 - `bgpd.c:3938` / `:4760` —— `bgp_midr_nds_init()` / `bgp_midr_nds_finish()`
 - `bgpd.c:9386` —— `bgp_midr_nds_vty_init()` 注册 CLI
 
-### MIDR 自定义 TLV（1185/1186/1187/1188）
+### ~~MIDR 自定义 TLV（1185/1186/1187/1188）~~ → 件②（轮 4）整体退役
 
-字段定义于 `bgp_ls_nlri.h`（`struct bgp_ls_attr` 的 `midr_*` 成员 + present 位）；**wire 编解码在 `bgp_ls_nlri.c`**（1186/1187 带 seqno 回退保护）。
+我方自有的 BGP-LS 通告线已删净：四个 TLV 的字段/宏/present 位、wire 编解码、两处渲染、`bgp_midr_tlv.{c,h}` 全部移除，overlay 会话改只载 **(4,9) MIDR-LS**（激活在 `bgp_midr_ctrl.c` 的整形 helper 里，**无 conf 命令**）。拓扑情报的编码与传播归第二组。
 
-- **1185 group-id / 1187 node-capability / 1188 transport**：挂 Node NLRI
-- **1186 link-performance**：挂 Link NLRI，origination 已接通并实测端到端传播
-- 排查渲染：json 看 `midrLinkPerf` / `midrTransportAddr`，纯文本看 `MIDR Perf:` / `MIDR Transport:`
+`bgp_ls_nlri.h` 里只留 `MIDR_CAP_*` 能力位（与 TLV 无关，`midr_nds_is_bootstrap` 等在用）。查身份报没报出去 → `show midr group2`；查第二组视图 → `show midr group2-remote`。
 
 ### 现状与红线
 
@@ -98,11 +95,11 @@ MIDR 状态挂在 **`bgp->midr_nds_info`**（`struct bgp_midr_nds`，定义于 `
 - ⚠ **启动顺序必须 `t → b → r → m → z`**，用 `sort` 会把 member 排在 rep 前面 → 成员先起 → CREATE + 自任代表、视图畸形（**与代码无关，旧码同样中招，别当 bug 查**）。
 - ⚠ **换代码做对照必须"全停 → 确认零存活 → 清日志 → 冷启动"**，滚动 restart 时先重启的节点会从没重启的老状态节点学到过期身份，整轮作废。
 
-判据脚本：`frr/midr-test/backbone-discovery/`（发现链 10 条）、`backbone-shutdown/`（退网）。
+判据脚本：`frr/midr-test/backbone-discovery/`（发现链 18 条）、`backbone-shutdown/`（退网）、`backbone-group2/`（第二组接口双源对账）。
 
 **netns 快速回归**（不依赖 containerlab）：`frr/midr-test/` 的 cl-test（join/CL 全链）与 pm-test（弱网 PM 指标），跑法见 `docs/midr-test运行手册.md`。⚠ **跑前必须 `systemctl stop frr`**：宿主常驻 FRR 的 zebra/socket 会穿透 netns 毁掉测试（症状 = TCP 通但 BGP 会话全灭）。⚠ cl-test 是星形两跳 + 静态会话载 LS 的**旧形态**，跨"多跳/真分离"的结论不能只靠它。
 
-**配置约定**（配节点时照着来，见 `containerlab/部署手册.md` §7）：① 凡参与 MIDR 的节点都必须配 `midr bootstrap`，哪怕已静态配了 `midr group-id`；② 静态会话只用链路地址、不激活 LS，overlay 走 transport。
+**配置约定**（配节点时照着来，见 `containerlab/部署手册.md` §7）：① 凡参与 MIDR 的节点都必须配 `midr bootstrap`，哪怕已静态配了 `midr group-id`；② 静态会话只用链路地址、不激活 LS，overlay 走 transport（件② 起 conf 里**不再有** `address-family link-state` 块，(4,9) 由代码激活）。
 
 〔已作废：12 节点 midr-join 拓扑与 `docs/midr-clab-regression.md`，判据设计留作历史。〕
 

@@ -125,26 +125,22 @@ extern struct midr_context *midr_nds_group2_ctx(struct bgp *bgp);
 
 /*
  * 身份变化点的统一出口：刷新 node 事实 → midr_topology_node_upsert() /
- * _withdraw()。取代原先各处直调 midr_propagate_self()。
+ * _withdraw()。件②（轮 4）删掉自有 BGP-LS 自通告出口后，这是本机身份对外的
+ * **唯一**一条路。
  *
  * 调用点（轮 1 已收编全部 5 处）：midr_nds_set_capability /
  * midr_originate_group_update（即 midr_group_reconverge 第 1 步，手动换组与 I-7
  * JOIN 共用）/ `midr transport-address` 设置与清除 / `midr shutdown` 与
  * `no midr shutdown`。
  *
- * **不走这里的**：keepalive 定时器 —— 它不是身份变化（node_refresh 恒返回
- * false，走这条路等于把 5s 重发静默掐掉），继续直调 midr_propagate_self()。
- *
- * reason 的语义与 midr_propagate_self() 一致：只驱动日志，除了
- * LEAVE -> withdraw、其余 -> upsert。三条不显然的规则：
+ * reason 只驱动日志：除 LEAVE -> withdraw 外一律 upsert。四条不显然的规则：
  *   - 幂等：事实无实质变化且已报过 -> 不重报（Q8 频率控制天然满足）；
  *   - `no midr shutdown`：事实与下线前相同、refresh 返回 false，靠
  *     node_reported 已被 withdraw 复位才得以重报；
- *   - 优雅下线期间的身份变化：事实照更（version 不动），但不上报 —— 守卫在本
- *     函数里，与 midr_propagate_self() 内那道并存（那道守 keepalive 直调路径）。
- *
- * shim 期 upsert/withdraw 内部转调回 midr_propagate_self()，NLRI 照发、行为不
- * 变；轮 4 换第二组真实现后本函数一行不用改。
+ *   - 优雅下线期间的身份变化：事实照更（version 不动），但不上报——守卫在本
+ *     函数里，是出站方向仅剩的两道之一（另一道在 midr_nds_report_link()）；
+ *   - **刷本机 self 条目（midr_nds_local_node_update）挂在本函数最前面**，在所有
+ *     抑制 return 之前：它刷的是本地视图，与"这笔要不要报给第二组"无关。
  */
 extern void midr_nds_report_node(struct bgp *bgp,
 				 enum midr_origin_reason reason);
@@ -254,7 +250,7 @@ extern bool midr_nds_metrics_to_group2(const struct midr_nds_link_metrics *m,
 /*
  * link 上报出口：更新事实表 → midr_topology_link_upsert()。node 侧
  * midr_nds_report_node() 的同层同构物，**取代 I-5 去抖放行后原先直调的 E-1**
- * （shim 期 upsert 内部转调回 E-1，NLRI 照发、行为不变）。
+ * （件② 已删掉那条 E-1 出口，本函数是链路指标对外的唯一一条路）。
  *
  * 唯一调用点 = midr_nds_on_link_update() 里去抖放行处。上层（探测 / I-5 /
  * 去抖）对本函数一无所知：该不该报的判断全在这里。
@@ -277,8 +273,9 @@ extern void midr_nds_report_link(struct bgp *bgp,
  * 这是「链路生死归会话/节点级」的清理路径那一半（另一半是轮 4/5 要挂的
  * peer_status_changed 钩子）。没报过（reported 为假）就没什么可撤，只删条目。
  *
- * ⚠ shim 期它只打日志不发真撤销 —— 旧 E-1 路径本来就没有「撤 Link NLRI」这个
- * 动作，接上去反而改变行为（换壳不改行为是轮 2 的红线）。
+ * ⚠ 历史注记：轮 2/3 的 shim 期它只打日志不发真撤销（旧 E-1 路径本来就没有
+ * 「撤 Link NLRI」这个动作，接上去反而改变行为）。件② 起 shim 不参与编译，
+ * 撤销直接走第二组的 link_withdraw。
  */
 extern void midr_nds_report_link_withdraw(struct bgp *bgp,
 					  const struct prefix *remote_node_id);

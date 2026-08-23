@@ -1672,9 +1672,8 @@ void midr_nds_ctrl_setup_overlay_peer(struct bgp *bgp, struct peer *peer)
 		midr_su_from_in_addr(&local_su, mi->local_transport_addr);
 		peer_update_source_addr_set(peer, &local_su);
 	}
-	peer_activate(peer, AFI_BGP_LS, SAFI_BGP_LS);
-	/* 双源期两族并载：(4,8) 载旧 Node/Link NLRI，(4,9) 载第二组的 MIDR LS——
-	 * 不提前激活 (4,9)，件③"他们回调"那个源就没有数据。件② 退役 (4,8)。 */
+	/* MIDR overlay 会话只载 (4,9) MIDR-LS —— 件②（轮 4）退役了我方自有的
+	 * (4,8) BGP-LS 那一族，拓扑情报全部由第二组编码传播。 */
 	peer_activate(peer, AFI_BGP_LS, SAFI_MIDR_LS);
 	peer_deactivate(peer, AFI_IP, SAFI_UNICAST);
 }
@@ -1719,6 +1718,21 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 	 * AS"、随后用对端 OPEN 的真实 AS 覆盖（bgp_packet.c:2037），传什么都不参与
 	 * 校验；而第二组的 membership 对象不含 ASN，换源后这道守卫会永远挡住建连。
 	 * 真必需的是 transport（建连目标地址）。 */
+
+	/*
+	 * 件②（轮 4）收紧：没有 transport 就**不建连**，不再回落 router-id。
+	 *
+	 * MIDR 节点不配 `midr transport-address` 本身就是运维事故，正确反应是把事故
+	 * 亮出来，而不是静默拿 router-id 顶上去建一条大概率连不通的会话（router-id
+	 * 只是身份，未必可路由——真分离基线下它通常压根不在转发面里）。
+	 * 展示类调用点（show 命令）仍走 midr_node_get_locator 的回落：显示 router-id
+	 * 比显示空白有用。
+	 */
+	if (!entry->has_transport_addr) {
+		zlog_warn("MIDR ctrl: %pFX 没有 transport 地址，不建连——该节点多半漏配了 midr transport-address（router-id 只是身份、未必可路由，不作回落）",
+			  &entry->node_id);
+		return;
+	}
 
 	/* Peer with the node's real reachable address (TLV 1188), not its
 	 * router-id; router-id is only an identity and may be unroutable. */
@@ -1800,12 +1814,15 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 
 	/*
 	 * S5 第一道去重（⑦）：transport 地址上已有会话。地址被占 = 无法另建（BGP
-	 * 一地址一会话），只能复用或告警——终止 A<->B notify 握手也靠这条 return
-	 * （收到回响 PEER_REQUEST 的一端在此发现已建的 peer 便停发）。按归属分类：
-	 *   - MIDR 自己的：正常复用（重复 connect 很常见）；
-	 *   - 运维的、已激活 LS：借它当 LS 通道，可用，记 log；
-	 *   - 运维的、未激活 LS：拓扑无通道可走、邻接实际不可用，warn 出来——但绝不
-	 *     整形运维会话（那是洞 #3、违反运维优先）。
+	 * 一地址一会话）——终止 A<->B notify 握手也靠这条 return（收到回响
+	 * PEER_REQUEST 的一端在此发现已建的 peer 便停发）。按归属分两类：
+	 *   - MIDR 自己的：正常复用（重复 connect 很常见），沉默；
+	 *   - 运维的：拓扑无通道可走、这条边建不起来，warn 出来——但绝不整形运维
+	 *     会话（那是洞 #3、违反运维优先）。
+	 *
+	 * 〔件②（轮 4）删去原来夹在中间的"运维会话已激活 LS 就借它当 LS 通道"那
+	 * 一支：迁 (4,9) MIDR-LS 后一律自建不复用（真分离约定），该分支机械改族
+	 * 也只是恒假死代码。运维会话无论载不载 LS，处置都是同一句 warn。〕
 	 */
 	{
 		struct peer *occupant = peer_lookup(bgp, &su);
@@ -1813,9 +1830,6 @@ void midr_ctrl_connect(struct bgp *bgp, const struct midr_node_entry *entry,
 		if (occupant) {
 			if (midr_nds_peer_is_overlay(occupant)) {
 				/* MIDR 自己的会话，正常复用（沉默）。 */
-			} else if (occupant->afc[AFI_BGP_LS][SAFI_BGP_LS]) {
-				MIDR_LOG("MIDR ctrl: %pFX transport 地址由已激活 LS 的运维会话占用，借用其为 LS 通道",
-					 &entry->node_id);
 			} else {
 				zlog_warn("MIDR ctrl: %pFX 的 transport 地址上有一条运维会话，MIDR 不整形运维配置、这条边建不起来；请检查该静态邻居是否误用了 transport（loopback）地址——静态会话只应配链路地址",
 					  &entry->node_id);

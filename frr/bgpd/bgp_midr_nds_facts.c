@@ -284,9 +284,8 @@ void midr_nds_report_node(struct bgp *bgp, enum midr_origin_reason reason)
 	 * 键取 f->node —— 事实作废时它仍留着上次报出去的那把键，正是对方认得的
 	 * 那个 node_id/version。
 	 *
-	 * LEAVE 无论报没报过都撤（与改造前 midr_propagate_self(LEAVE) 无条件
-	 * withdraw 等价）；事实失效则只在报过时才有东西可撤。两种情况都要求
-	 * node_id 非 0，否则连键都没有。
+	 * LEAVE 无论报没报过都撤（沿用旧线"退网一律 withdraw"的无条件语义）；事实
+	 * 失效则只在报过时才有东西可撤。两种情况都要求 node_id 非 0，否则连键都没有。
 	 */
 	if (reason == MIDR_ORIGIN_LEAVE || !f->node_valid) {
 		if (!f->node.node_id ||
@@ -585,6 +584,20 @@ void midr_nds_report_link(struct bgp *bgp, const struct midr_link_entry *link)
 		return;
 
 	mi = bgp->midr_nds_info;
+
+	/*
+	 * 优雅下线期间不上报链路（与 midr_nds_report_node 那道同款）。
+	 *
+	 * 原先没有这一道，靠的是两件间接事实兜着：退网会拆光 MIDR 会话（下面闸门①
+	 * 恒假）、且全量停探（I-5 驱动源枯竭）。显式一道更稳，也不必再依赖别处的
+	 * 拆会话/停探做得干不干净——退网延时拆会话落地后，"身份已撤、会话还在"的
+	 * 中间态更是必须由本道守住。
+	 */
+	if (mi->shutdown) {
+		MIDR_LOG("MIDR facts: 已优雅下线，link 上报抑制 (%pFX)",
+			 &link->remote_node_id);
+		return;
+	}
 
 	ctx = midr_nds_group2_ctx(bgp);
 	if (!ctx) {

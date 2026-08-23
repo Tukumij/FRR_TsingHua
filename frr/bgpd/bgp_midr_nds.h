@@ -662,14 +662,9 @@ extern void bgp_midr_nds_finish(struct bgp *bgp);
  * NDS node table (migrated from the old bgp_midr_node.c)
  * =========================================================================*/
 
-/* Receive entry: update/insert from a Node NLRI (called from bgp_ls.c).
- * 传播面单点 (2/3) —— 收包入口 backend 替换边界; 完整说明见 bgp_midr_nds.c 定义处。 */
-extern void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
-				  struct bgp_ls_attr *ls_attr);
-
-/* Remove entry on a Node NLRI WITHDRAW */
-extern void midr_nds_on_node_withdraw(struct bgp *bgp,
-				      struct bgp_ls_nlri *nlri);
+/* 〔件②（轮 4）删除 midr_nds_on_node_nlri() / midr_nds_on_node_withdraw()：
+ * 节点表不再从我方自有的 BGP-LS 收包路径进料，唯一数据源是第二组的 remote-view
+ * 回调（bgp_midr_nds.c 文件末尾）。〕 */
 
 /*
  * 下行逆换算单一出口（第二组 remote 结构 → 我方条目字段）：增量回调与
@@ -680,7 +675,7 @@ extern void midr_nds_remote_node_decode(const struct midr_remote_node_info *node
 					struct in_addr *transport,
 					bool *has_transport);
 
-/* 收包侧反应链（数据源无关）：旧 NLRI 与第二组 remote-view 回调共用。 */
+/* 收包侧反应链（数据源无关）：第二组 remote-view 回调进来后走这条。 */
 extern void midr_nds_node_react(struct bgp *bgp, struct midr_node_entry *entry,
 				bool is_new, bool changed, bool group_changed,
 				uint32_t prev_gid);
@@ -757,35 +752,27 @@ extern unsigned int midr_nds_shutdown_enter(struct bgp *bgp);
 extern bool midr_nds_shutdown_exit(struct bgp *bgp);
 
 /*
- * Single entry point for advertising/withdrawing our own Node NLRI to the
- * fabric.  Centralises the shutdown guard and debug logging that were
- * previously scattered across every bgp_ls_originate_bgp_node() call site.
- * The reason only drives logging (and future differentiation); it does not
- * change semantics, except LEAVE -> withdraw and everything else -> originate.
+ * 上报原因：只驱动日志（"这笔身份变化因何而起"），不改变语义。
  *
- * 传播面单点 (1/3) —— 自通告出口 backend 替换边界; 完整三点说明见
- * bgp_midr_nds.c 的 midr_propagate_self() 定义处。
- *
- * ⚠ 轮 1（对接第二组）起，**身份变化点不再直调本函数**，改经
- * midr_nds_report_node()（bgp_midr_nds_facts.h）走事实表 + node_upsert；
- * shim 期 upsert 内部转调回本函数，NLRI 照发。现在仍直调本函数的只剩
- * keepalive 定时器（它不是身份变化）与 shim 自己。
+ * 唯一消费者是 midr_nds_report_node()（bgp_midr_nds_facts.h）——件②（轮 4）删掉
+ * 自有 BGP-LS 自通告出口 midr_propagate_self() 之后，身份上报只剩事实表 +
+ * 第二组 node_upsert/_withdraw 这一条路。
  */
 enum midr_origin_reason {
 	MIDR_ORIGIN_INIT,
+	/* 件②起零使用（keepalive 定时器已不再重发自身 NLRI）；枚举值随件④ 删
+	 * keepalive 定时器时一并清除。 */
 	MIDR_ORIGIN_KEEPALIVE,
 	MIDR_ORIGIN_GROUP_UPDATE,
 	MIDR_ORIGIN_CAP_UPDATE,
 	MIDR_ORIGIN_TRANSPORT_UPDATE,
 	MIDR_ORIGIN_REJOIN,	/* re-advertise after `no midr shutdown` */
 	MIDR_ORIGIN_LEAVE,	/* withdraw (graceful shutdown / leave) */
-	/* 轮 1：shim 的 midr_topology_node_upsert() 转调进来时用它 —— 日志里一眼
-	 * 看出这条 origination 走的是新上报路径。轮 4 换第二组真实现后，本值随
-	 * shim 一起消失。 */
+	/* 轮 1 shim 转调专用。shim 已不参与编译（件②只摘 subdir.am 编译行、文件
+	 * 留树），本值随轮 5 删 shim 文件时一起删。 */
 	MIDR_ORIGIN_TOPOLOGY_UPSERT,
 	/* reserved for the future node-failure-forwarding module */
 };
-extern void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason);
 extern const char *midr_origin_reason_str(enum midr_origin_reason reason);
 
 /* ===========================================================================
@@ -945,19 +932,12 @@ extern bool midr_nds_is_bootstrap(struct bgp *bgp);
  *      不记对端身份）；
  *   ② 会话台账 reason ∈ {BACKBONE, ATTACH} —— 自动建的保底边一律有账，按条目
  *      里的 remote_rid 认人（不用 transport 反查，省一次节点表查询）；
- *   ③ 节点表条目带 BOOTSTRAP 位 —— 08-21 起引导照发 Node NLRI，本条实际可命中
- *      （在此之前引导进不了节点表，这条恒假）。
+ *   ③ 节点表条目带 BOOTSTRAP 位 —— ⚠ **件②（轮 4）起恒假**：换第二组数据源后
+ *      引导（群号 0）在他们侧是 pending、不回灌，节点表里没有引导条目。①② 足以
+ *      兜住，本条留着当将来引导进视图时的自动兜底。
  */
 extern bool midr_nds_link_is_backbone(struct bgp *bgp,
 				      const struct prefix *remote_node_id);
-
-/*
- * shim 专用（轮 4 随 bgp_midr_group2_shim.c 一并删除）：按对端 router-id 反查
- * link_entry 并调 E-1 发 Link NLRI。存在的理由 = E-1 与 global_view 查找都是
- * bgp_midr_nds.c 的 static，而 shim 手上只有 uint32 形式的 rid。
- */
-extern void midr_nds_e1_write_by_rid(struct bgp *bgp, uint32_t remote_rid,
-				     uint64_t seqno);
 
 /*
  * 把"引导节点该有的样子"坐实（幂等；非引导直接返回）：清群代表位、清群号、

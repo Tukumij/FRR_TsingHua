@@ -32,7 +32,6 @@
 #include "bgpd/bgp_midr_ctrl.h"
 #include "bgpd/bgp_midr_cl.h"
 #include "bgpd/bgp_midr_pm.h"
-#include "bgpd/bgp_midr_tlv.h"
 #include "bgpd/bgp_midr_store.h"
 #include "bgpd/bgp_debug.h"
 
@@ -599,13 +598,10 @@ bool midr_discovery_should_peer(struct bgp *bgp,
 		 * 重收敛在本函数就被静默滤掉了，运维与排查都只能靠"会话没建成"反推。
 		 *
 		 * 级别 info（运维不必动手，但该看得见自己的拉黑在起作用）。
-		 * ⚠ 频率：本函数最高频的调用点是收包路径 `midr_nds_on_node_nlri`，
-		 * 而当下它的频率是 MIDR keepalive 撑出来的（每 5s 重发一轮 Node
-		 * NLRI）——所以被排除的节点只要还活着，这条就每 5s 一条。属**过渡态**：
-		 * keepalive + expire 已排期删除（轮 4/5，批 6 保活实验已验证 BGP 自带
-		 * 保活足够），删后 NLRI 只在真变化时才发；再往后节点表换第二组的
-		 * upsert 回调供数，其语义本就是事件驱动的。届时这条自然降为低频，
-		 * **不需要回头改级别**。正常运行时被排除节点数为 0，本条不打。
+		 * ⚠ 频率：件②（轮 4）删掉自有收包路径后，本函数由第二组的
+		 * remote_node_update 回调驱动，其语义本就是事件驱动的——原先"被排除的
+		 * 节点只要还活着就每 5s 一条"（MIDR keepalive 每 5s 重发 Node NLRI 撑
+		 * 出来的频率）已随之消失。正常运行时被排除节点数为 0，本条不打。
 		 */
 		zlog_info("MIDR 会话排除：router-id %pI4 在排除名单中，群内自动建连跳过它（运维 no midr session 生效中）",
 			  &entry->node_id.u.prefix4);
@@ -715,94 +711,12 @@ static void midr_nds_on_node_discovered(struct bgp *bgp,
 }
 
 /*
- * Update or insert a node entry from a received Node NLRI.
- * Called from bgp_nlri_parse_ls() for UPDATE messages (receive entry point).
- 这是AI自己写的函数,收到NODE NLRI后如何存储里面的节点信息，对单个entry进行处理，调用点有while循环
- *
- * ===== 传播面单点 (2/3) = backend 替换边界 =====
- * MIDR 的"收包入口"单点: 远端 Node NLRI 经此进节点表。它本身【不】产生
- * origination (无 bgp_ls_originate_* 调用), 是三个 backend 替换边界之一
- * ——将来切到第二组 remote-view 回调 / gossip (C 计划) 时, 收侧数据源在此
- * 换掉, 边界外的节点表消费者不感知。见 midr_propagate_self 头注释的完整
- * 三点说明。
+ * 〔件②（轮 4）删除收包入口 midr_nds_on_node_nlri()：远端 Node NLRI 不再进
+ * 节点表。同一张表现在只有一个数据源 —— 第二组的 remote_node_update 回调
+ * （见本文件末尾的回调壳），字段解包在那边做，之后同样汇进下面的
+ * midr_nds_node_react()。原先 on_node_nlri 开头那道退网守卫也已随之搬进回调壳。〕
  */
-void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
-			   struct bgp_ls_attr *ls_attr)
-{
-	struct midr_global_view *gv;
-	struct midr_node_entry key = {};
-	struct midr_node_entry *entry;
-	bool is_new = false;
-	bool changed = false;
-	bool group_changed = false; /* 群号本次实际变了（对端改组对称反应用） */
-	uint32_t prev_gid = 0;	    /* 变更前的群号（仅 group_changed 时有效） */
 
-	if (!bgp || !bgp->midr_nds_info || !nlri || !ls_attr)
-		return;
-
-	/*
-	 * 退网守卫（决策 midr-shutdown-semantics §3 C-1，退网专题步 2 之一）：
-	 * 退网 = 不再参与 MIDR，收到的远端 Node NLRI 一律丢弃。
-	 * 不拦的后果：对端每 5s 重发一次自身 Node NLRI，十几秒就把刚清空的节点表
-	 * 灌回来，发现链跟着把会话也建回来——退网白做（判据 4 的旧败正样本）。
-	 * `no midr shutdown` 清位即自动恢复，无需任何额外动作。
-	 */
-	if (bgp->midr_nds_info->shutdown) {
-		MIDR_LOG("MIDR 退网：丢弃收到的远端 Node NLRI（本机已退网）");
-		return;
-	}
-
-	gv = bgp->midr_nds_info->global_view;
-	midr_prefix_from_in_addr(&key.node_id,
-				 nlri->nlri_data.node.local_node.bgp_router_id);
-
-	entry = midr_node_hash_find(&gv->nodes, &key);
-	if (!entry) {
-		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
-		entry->node_id = key.node_id;
-		midr_node_hash_add(&gv->nodes, entry);
-		is_new = true;
-	}
-
-	/* ASN from Node Descriptor (TLV 512) if present */
-	if (CHECK_FLAG(nlri->nlri_data.node.local_node.present_tlvs,
-		       BGP_LS_NODE_DESC_AS_BIT))
-		entry->asn = nlri->nlri_data.node.local_node.asn;
-
-	/* Group ID (TLV 1185) */
-	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MIDR_GROUP_ID_BIT)) {
-		if (entry->group_id != ls_attr->midr_group_id) {
-			changed = true;
-			group_changed = true;
-			prev_gid = entry->group_id;
-		}
-		entry->group_id = ls_attr->midr_group_id;
-	}
-
-	/* Node Capability (TLV 1187) — only accept newer seqno */
-	if (CHECK_FLAG(ls_attr->present_tlvs,
-		       BGP_LS_ATTR_MIDR_NODE_CAPABILITY_BIT)) {
-		if (ls_attr->midr_cap_seqno > entry->cap_seqno) {
-			if (entry->capabilities != ls_attr->midr_node_caps)
-				changed = true;
-			entry->capabilities = ls_attr->midr_node_caps;
-			entry->cap_seqno = ls_attr->midr_cap_seqno;
-		}
-	}
-
-	/* Transport Address (TLV 1188) — locator for peering/probe/display */
-	if (CHECK_FLAG(ls_attr->present_tlvs,
-		       BGP_LS_ATTR_MIDR_TRANSPORT_ADDR_BIT)) {
-		entry->transport_addr = ls_attr->midr_transport_addr;
-		entry->has_transport_addr = true;
-	}
-
-	entry->last_seen = monotime(NULL);
-	entry->is_self = midr_prefix_is_self(bgp, &entry->node_id);
-
-	midr_nds_node_react(bgp, entry, is_new, changed, group_changed,
-			    prev_gid);
-}
 
 /*
  * 收包侧反应链，**数据源无关**——旧 Node NLRI 与第二组 remote_node_update 回调
@@ -882,37 +796,11 @@ void midr_nds_node_react(struct bgp *bgp, struct midr_node_entry *entry,
 	}
 }
 
-/* Remove a node entry on a Node NLRI WITHDRAW. */
-void midr_nds_on_node_withdraw(struct bgp *bgp, struct bgp_ls_nlri *nlri)
-{
-	struct midr_global_view *gv;
-	struct midr_node_entry key = {};
-	struct midr_node_entry *entry;
-
-	if (!bgp || !bgp->midr_nds_info || !nlri)
-		return;
-
-	gv = bgp->midr_nds_info->global_view;
-	midr_prefix_from_in_addr(&key.node_id,
-				 nlri->nlri_data.node.local_node.bgp_router_id);
-
-	entry = midr_node_hash_find(&gv->nodes, &key);
-	if (!entry)
-		return;
-
-	/* 与 remote-view 回调那条成对，双源期靠它俩分辨是谁拆的会话。 */
-	MIDR_LOG("MIDR 收包：node 撤销 %pFX（旧 NLRI 线）→ 走 detach 清理链",
-		 &entry->node_id);
-
-	/* I-2 停探 + 清 link_entry + 拆动态会话（必须在删 node 之前，detach
-	 * 内部要读 entry 的 locator）。 */
-	midr_nds_detach_node(bgp, entry, MIDR_STOP_GRACEFUL_SHUTDOWN, true);
-	midr_node_hash_del(&gv->nodes, entry);
-	XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
-
-	/* I-3: node membership changed */
-	midr_nds_notify_cl(bgp, MIDR_TRIGGER_NODE_CHANGE);
-}
+/*
+ * 〔件②（轮 4）删除 midr_nds_on_node_withdraw()：撤销事件的唯一来源改为第二组的
+ * remote_node_withdraw 回调。清理链本身（detach + 删条目 + 通知 CL）一行没动，
+ * 只是叫醒者换了 —— 见文件末尾回调壳里那份。〕
+ */
 
 /*
  * 把一个群成员（来自 MEMBER_LIST_RESP）灌入 global_view 并标记为邻居，再 I-1
@@ -1383,8 +1271,8 @@ void midr_nds_attach_detach_all(struct bgp *bgp)
  *
  *   1. 先改群号 + 重通告——必须早于建连：PEER_REQUEST 资格闸门按 local_group_id
  *      过滤，若先建连、群号还是旧的，对端回来的反向建连会被自己的闸门挡掉。
- *      重通告走 midr_originate_group_update（薄封装）→ midr_propagate_self 传播面
- *      单点，不绕过 backend 替换边界。
+ *      重通告走 midr_originate_group_update（薄封装）→ midr_nds_report_node()
+ *      → 第二组 node_upsert，不绕过上报出口。
  *   2. 与新群成员建连（connect_group 遍历 global_view 中群号==new_gid 的成员）。
  *      new_gid==0（手动离群）时跳过——0 号非有效群，无成员可连。
  *   3. 拆旧群：凡"仍标 is_adjacent 却已不属于本群"的节点一律 detach，判据用
@@ -1619,65 +1507,16 @@ const char *midr_origin_reason_str(enum midr_origin_reason reason)
 }
 
 /*
- * Advertise (or, for LEAVE, withdraw) our own Node NLRI.  The single MIDR
- * egress point: every self-origination flows through here so the shutdown
- * guard and logging live in one place.  A withdraw is always honoured; a
- * re-origination is suppressed while gracefully shut down (otherwise a later
- * cap/group/transport change would silently undo a `midr shutdown`).
+ * 〔件②（轮 4）删除 midr_propagate_self —— 自有 BGP-LS 自通告出口整条退役。〕
  *
- * ===== 传播面单点 (1/3) = backend 替换边界 =====
- * 这是 MIDR "自通告出口"，也是三个允许触碰 BGP-LS 数据库写入
- * (bgp_ls_originate_* / bgp_ls_withdraw_*) 的单点之一。三点为:
- *   (1) midr_propagate_self      —— 自通告出口 (本函数)
- *   (2) midr_nds_on_node_nlri    —— 收包入口 (不产生 origination)
- *   (3) midr_e1_write_to_bgpls   —— E-1 链路指标出口
- * 三者构成 backend 替换边界: 自有 BGP-LS origination <-> 第二组 upsert+回调
- * <-> gossip (C 计划) 可整体替换其内部实现, 边界外调用方 (9 处调用本函数的
- * keepalive/set_capability/set_group_id/originate_group_update/vty 命令等)
- * 不感知实现切换。除这三点外, MIDR 层不得直调 origination/withdraw 族
- * (2026-07-10 全树盘点确认无旁路; 详见 docs/decisions/
- * midr-propagation-plane-and-gossip.md)。
+ * 本机身份（群号 / 能力位 / transport）现在只有一条出路：midr_nds_report_node()
+ * → 第二组的 midr_topology_node_upsert/_withdraw，由他们编码上线。MIDR 层不再
+ * 直调 bgp_ls_originate_* / bgp_ls_withdraw_* 族，原先"传播面三单点"的说法随之
+ * 作废（收包入口与 E-1 出口同批删除）。
  *
- * ⚠ **这三个单点只管「MIDR 层」, 不覆盖 BGP-LS 自己的通告出口**——
- * bgp_ls_export_bgp_topology() (`distribute bgp-fabric-link-state`, 由 router-id
- * 设置触发) 同样会调 bgp_ls_originate_bgp_node()/_link()/_prefix()。所以凡是
- * "本机不该发某类 NLRI"的规矩, 别只在本函数上把关, 两条路都要堵 (08-13 批 5b
- * 的守卫只加在这里, 结果引导经 export 照发一次、之后再不刷新, 对端 15s 后
- * expire 连坐拆光挂靠边)。
- *
- * ⚠ 轮 1（对接第二组）改动了「谁调本函数」：身份变化点（set_capability /
- * originate_group_update / transport 设置清除 / midr shutdown / rejoin）已全部
- * 改走 midr_nds_report_node() —— 事实表 + midr_topology_node_upsert/_withdraw。
- * shim 期那两个接口内部又转调回本函数（reason=topology-upsert / leave），所以
- * NLRI 照发、行为不变；轮 4 换第二组真实现后本函数只剩 keepalive 一个调用方，
- * 随「停用自己的 originate」一并退役。
+ * 退网守卫也跟着搬家：原先本函数内层那道（守 keepalive 直调路）没有了，出站方向
+ * 只剩上报出口 midr_nds_report_node() / midr_nds_report_link() 各一道。
  */
-void midr_propagate_self(struct bgp *bgp, enum midr_origin_reason reason)
-{
-	struct bgp_midr_nds *mi;
-
-	if (!bgp || !bgp->midr_nds_info)
-		return;
-	mi = bgp->midr_nds_info;
-
-	if (reason == MIDR_ORIGIN_LEAVE) {
-		bgp_ls_withdraw_bgp_node(bgp);
-	} else {
-		if (mi->shutdown) {
-			if (BGP_DEBUG(midr, MIDR))
-				zlog_debug("MIDR: propagate-self (%s) suppressed while shut down",
-					   midr_origin_reason_str(reason));
-			return;
-		}
-		/* 引导不作特判（08-21）：照发自身 Node NLRI，群号恒 0；
-		 * 消费侧由 CL getter 滤群 0 兜住（见 midr_nds_cl_nodes_getter）。 */
-		bgp_ls_originate_bgp_node(bgp);
-	}
-
-	if (BGP_DEBUG(midr, MIDR))
-		zlog_debug("MIDR: propagate-self reason=%s",
-			   midr_origin_reason_str(reason));
-}
 
 /* ===========================================================================
  * Timers
@@ -1722,21 +1561,21 @@ static void midr_expire_check_timer(struct event *t)
 }
 
 /*
- * Keepalive timer: re-originate the local Node NLRI (TLV 1185/1187) so
- * remote nodes keep our entry fresh.
+ * Keepalive timer: 原本每 5s 重发一次自身 Node NLRI 刷新远端条目。
+ *
+ * 〔件②（轮 4）起本定时器空转〕——自通告出口已删除，身份变化改由事件驱动的
+ * midr_nds_report_node() 上报，不再需要周期性重发。定时器壳与 `midr
+ * keepalive-suppress` 开关**留到件④** 与 expire-check 一并删除（执行总纲既定：
+ * 保活实验开关包的就是这两个定时器，删码时勿留命令残壳）。
  */
 static void midr_keepalive_timer(struct event *t)
 {
 	struct bgp *bgp = EVENT_ARG(t);
 	struct bgp_midr_nds *mi = bgp->midr_nds_info;
 
-	/* 保活抑制中（批 6 实验开关）：不发也不重新武装。 */
+	/* 保活抑制中（批 6 实验开关）：不重新武装。 */
 	if (mi->keepalive_suppressed)
 		return;
-
-	/* The shutdown guard lives in midr_propagate_self() now, so a graceful
-	 * `midr shutdown` is not undone by this 5s refresh. */
-	midr_propagate_self(bgp, MIDR_ORIGIN_KEEPALIVE);
 
 	event_add_timer(bm->master, midr_keepalive_timer, bgp,
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
@@ -1758,7 +1597,7 @@ void midr_nds_set_keepalive_suppress(struct bgp *bgp, bool on)
 		/* 立刻停摆，不等下一拍（下一拍那两个回调也各有一道守卫兜底）。 */
 		event_cancel(&mi->t_keepalive);
 		event_cancel(&mi->t_expire_check);
-		zlog_warn("MIDR 保活抑制：keepalive 与 expire-check 定时器已停（批 6 实验开关）——本机不再刷新自身 NLRI，也不再判定他人失效；实验结束请 no midr keepalive-suppress");
+		zlog_warn("MIDR 保活抑制：keepalive 与 expire-check 定时器已停（批 6 实验开关）——本机不再判定他人失效；实验结束请 no midr keepalive-suppress");
 		return;
 	}
 
@@ -1766,9 +1605,7 @@ void midr_nds_set_keepalive_suppress(struct bgp *bgp, bool on)
 			MIDR_KEEPALIVE_INTERVAL, &mi->t_keepalive);
 	event_add_timer(bm->master, midr_expire_check_timer, bgp,
 			MIDR_EXPIRE_CHECK_INTERVAL, &mi->t_expire_check);
-	/* 补发一次：抑制期间对端多半已把我们 expire 掉，等满 5s 才回到视野没必要。 */
-	midr_propagate_self(bgp, MIDR_ORIGIN_KEEPALIVE);
-	zlog_warn("MIDR 保活抑制：已解除，两个定时器恢复并补发一次本地 Node NLRI");
+	zlog_warn("MIDR 保活抑制：已解除，两个定时器恢复");
 }
 
 /* Deferred join-phase triggers: fire after MIDR_JOIN_PROBE_WAIT_SECS to give
@@ -1788,9 +1625,8 @@ static void midr_join_rep_probe_done_cb(struct event *t)
  * anchor connections alike, both use it, so this one count covers "any
  * working MIDR session" regardless of which kind.
  *
- * ⚠ 判据绑在 BGP-LS 地址族上：迁 MIDR-LS 那一批要跟着换族，否则全网会被数成
- * 零会话、误判孤岛。（别改成认 PEER_FLAG_MIDR_OVERLAY：运维静态配的 LS 会话
- * 不带这个标记，会被漏数。） */
+ * ⚠ 判据绑在地址族上，件②（轮 4）已随退役 (4,8) 换成 (4,9) MIDR-LS。（别改成
+ * 认 PEER_FLAG_MIDR_OVERLAY：运维静态配的会话不带这个标记，会被漏数。） */
 static unsigned int midr_established_session_count(struct bgp *bgp)
 {
 	struct peer *peer;
@@ -1798,7 +1634,7 @@ static unsigned int midr_established_session_count(struct bgp *bgp)
 	unsigned int count = 0;
 
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
-		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
+		if (!peer->afc[AFI_BGP_LS][SAFI_MIDR_LS])
 			continue;
 		if (peer->connection->status == Established)
 			count++;
@@ -1930,19 +1766,15 @@ static void midr_periodic_sync_timer(struct event *t)
  * =========================================================================*/
 
 /*
- * E-1: export short-term link metrics as TLV 1186 on the corresponding
- * Link NLRI.  Finds the BGP peer whose remote_id matches link->remote_node_id,
- * builds a bgp_ls_attr carrying TLV 1186, and calls
- * bgp_ls_originate_bgp_link() to upsert the Link NLRI in the BGP-LS RIB.
+ * 按对端 router-id 找一条**能承载 MIDR 拓扑情报**的已建立会话。
  *
- * loss_rate (double 0.0-1.0) is scaled to micro-units (×10^6) for the
- * uint32_t wire field, matching RFC 7471 millionths-of-loss convention.
+ * 四个调用点（PM 起探两处、link 上报闸门、快照入选筛子）问的都是同一句话：
+ * "我跟这个节点之间，那条 MIDR 的边通不通"。所以判据除了 Established，还必须
+ * 认 overlay 出身——真分离基线下运维静态邻居不载 MIDR-LS，拿它当"这条边可用"
+ * 的证据是错的（会把根本不是 MIDR 边的链路上报给第二组）。
  *
- * ===== 传播面单点 (3/3) = backend 替换边界 =====
- * MIDR 的 "E-1 链路指标出口" 单点 (定义见下方 midr_e1_write_to_bgpls):
- * 唯一从 PM 侧把链路性能写入 BGP-LS Link NLRI 的地方, 是三个 backend 替换
- * 边界之一——将来 origination 移交第二组 (直接带 rtt/loss/bw+seqno 三元指标
- * 由对方编码) 时在此换 backend。见 midr_propagate_self 头注释的完整三点说明。
+ * `midr session` 手配的 MIDR 会话同样带 OVERLAY 标记（整形 helper 统一盖章），
+ * 不受影响；此判据与建连侧"迁族后一律自建不复用"、show 侧过滤是同一口径。
  */
 struct peer *midr_node_established_peer(struct bgp *bgp,
 				       const struct prefix *node_id)
@@ -1955,6 +1787,8 @@ struct peer *midr_node_established_peer(struct bgp *bgp,
 		if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP))
 			continue;
 		if (peer->connection->status != Established)
+			continue;
+		if (!midr_nds_peer_is_overlay(peer))
 			continue;
 		if (peer->remote_id.s_addr == node_id->u.prefix4.s_addr)
 			return peer;
@@ -2058,72 +1892,13 @@ midr_nds_e1_should_send(const struct midr_link_entry *link,
 }
 
 /*
- * ⚠ 轮 2 起本函数**不再由 I-5 直调** —— 去抖放行后走的是上报出口
- * midr_nds_report_link()，shim 的 link_upsert 再转调回这里（换壳不停发，NLRI
- * 照旧发出；轮 4 shim 删除时本函数连同这条路一起退役）。
+ * 〔件②（轮 4）删除 E-1 出口 midr_e1_write_to_bgpls() 与 shim 专用薄封装
+ * midr_nds_e1_write_by_rid()：链路指标不再由我方编成 TLV 1186 挂 Link NLRI，
+ * 改由 midr_nds_report_link() 交第二组的 midr_topology_link_upsert() 编码上线。〕
  *
- * seqno 由上报层递增后传入（原先在本函数内部自增）：measurement_seqno 与
- * TLV 1186 里的 seqno 必须是同一个数，否则 shim 期两条路各自计数、日志对不上。
+ * 保留的是上游那两层：去抖判断（midr_nds_e1_should_send，就在上面）与上报出口
+ * 本身——移交只换出口，判断留在我方（对方不希望高频小变化通知，线上共识）。
  */
-static void midr_e1_write_to_bgpls(struct bgp *bgp, struct midr_link_entry *link,
-				   uint64_t seqno)
-{
-	struct peer *peer;
-	struct bgp_ls_attr *ls_attr;
-
-	peer = midr_node_established_peer(bgp, &link->remote_node_id);
-	if (!peer) {
-		if (BGP_DEBUG(midr, MIDR))
-			zlog_debug(
-				"MIDR E-1: no established peer for node %pFX, skipping",
-				&link->remote_node_id);
-		return;
-	}
-
-	ls_attr = bgp_ls_attr_alloc();
-	midr_tlv_set_link_perf(ls_attr, link->short_term.rtt_us,
-			       (uint32_t)(link->short_term.loss_rate * 1e6),
-			       link->short_term.bw_score, seqno);
-
-	bgp_ls_originate_bgp_link(bgp, peer, ls_attr);
-	bgp_ls_attr_free(ls_attr);
-
-	if (BGP_DEBUG(midr, MIDR))
-		zlog_debug(
-			"MIDR E-1: exported TLV 1186 for link to %pFX (rtt=%uus loss=%.4f bw=%u seqno=%" PRIu64
-			")",
-			&link->remote_node_id, link->short_term.rtt_us,
-			link->short_term.loss_rate, link->short_term.bw_score,
-			seqno);
-}
-
-/*
- * shim 专用薄封装：按对端 router-id 反查 link_entry 并调 E-1。
- *
- * 存在的理由 = E-1 与 global_view 的查找都是本文件的 static，而 shim 的
- * link_upsert 手上只有 struct midr_link_update（键是 uint32 rid）。轮 4 删 shim
- * 时把本函数一并删掉。
- */
-void midr_nds_e1_write_by_rid(struct bgp *bgp, uint32_t remote_rid,
-			      uint64_t seqno)
-{
-	struct prefix node_id = {};
-	struct midr_link_entry *link;
-
-	if (!bgp || !bgp->midr_nds_info || !remote_rid)
-		return;
-
-	node_id.family = AF_INET;
-	node_id.prefixlen = IPV4_MAX_BITLEN;
-	node_id.u.prefix4.s_addr = remote_rid;
-
-	link = midr_global_view_find_link(bgp->midr_nds_info->global_view,
-					  &node_id);
-	if (!link)
-		return;
-
-	midr_e1_write_to_bgpls(bgp, link, seqno);
-}
 
 void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 			     enum midr_link_status status,
@@ -2195,10 +1970,8 @@ void midr_nds_on_link_update(struct bgp *bgp, const struct prefix *node_id,
 	/*
 	 * 下游②（对外）：把短期指标交给上报出口。
 	 *
-	 * ⚠ 轮 2 改造点（**本轮唯一改的一处调用**）：原先这里直调 E-1
-	 * （midr_e1_write_to_bgpls）发 Link NLRI，现改走事实表 + 第二组的
-	 * midr_topology_link_upsert()。shim 期 upsert 内部转调回 E-1，NLRI 照发、
-	 * 行为不变（换壳不停发）；轮 4 换第二组真实现后本行一字不用改。
+	 * 出口 = 事实表 + 第二组的 midr_topology_link_upsert()（轮 2 起如此；件②
+	 * 删掉我方自有的 E-1 出口后，这已是唯一一条路）。
 	 *
 	 * 该不该报的判断（Established / 热身 / 键合法 / 保底边）全在出口里，
 	 * 探测、I-5、去抖这三层对它一无所知。
@@ -3629,8 +3402,6 @@ static void midr_shutdown_teardown_cb(struct event *t)
 unsigned int midr_nds_shutdown_enter(struct bgp *bgp)
 {
 	struct bgp_midr_nds *mi;
-	struct listnode *node;
-	struct midr_session_ledger_entry *e;
 	struct midr_node_entry *entry;
 	unsigned int n = 0, manual = 0, cleared = 0, reps;
 	int stopped;
@@ -3640,15 +3411,15 @@ unsigned int midr_nds_shutdown_enter(struct bgp *bgp)
 	mi = bgp->midr_nds_info;
 
 	/*
-	 * ① 置位必须是第一动作：两道守卫（收包 midr_nds_on_node_nlri / I-3 出口
-	 * midr_nds_notify_cl）与 propagate_self 的 keepalive 抑制全靠它，下面每一步
-	 * 的连锁反应都被它压住——否则清表会喷 NODE_CHANGE、拆会话会引来重建。
+	 * ① 置位必须是第一动作：三道入站守卫（第二组 node/link 回调、5859 控制通道）
+	 * 与上报出口的抑制全靠它，下面每一步的连锁反应都被它压住——否则清表会喷
+	 * NODE_CHANGE、拆会话会引来重建。
 	 */
 	mi->shutdown = true;
 
 	/*
-	 * ② 撤自身通告。LEAVE 分支在 propagate_self 里排在 shutdown 判断**之前**，
-	 * 所以先置位不会把自己这发 withdraw 吞掉（读码核实，退网专题答 2）。
+	 * ② 撤自身通告。LEAVE 分支在 midr_nds_report_node() 里排在 shutdown 抑制
+	 * **之前**，所以先置位不会把自己这发 withdraw 吞掉（读码核实，退网专题答 2）。
 	 */
 	midr_nds_report_node(bgp, MIDR_ORIGIN_LEAVE);
 
@@ -4917,9 +4688,9 @@ static void midr_nds_remote_node_withdraw(uint32_t node_id, uint64_t ls_sequence
 
 	midr_nds_remote_note_withdraw(bgp, rid);
 
-	/* ⚠ 这条日志是双源期分辨"谁拆的会话"的唯一手段：本回调与旧线的
-	 * midr_nds_on_node_withdraw 走同一条 detach（GRACEFUL_SHUTDOWN + 拆会话），
-	 * 日志里认不出是哪条路就没法定位。 */
+	/* ⚠ 这条日志是"谁拆的会话"的定位手段。件②（轮 4）删掉旧 NLRI 线之后，
+	 * 与它成对的那条（"…（旧 NLRI 线）"）永久归零——记档 49 复现时不必再分辨
+	 * 来路，走 detach 拆会话的只剩本回调一条。 */
 	MIDR_LOG("MIDR 远端视图：node 撤销 %pI4（第二组回调）→ 走 detach 清理链",
 		 &rid);
 
@@ -4944,6 +4715,14 @@ static void midr_nds_remote_link_update(const struct midr_remote_link_info *link
 	if (!bgp || !link)
 		return;
 
+	/* 退网守卫（与 node 侧两处同源）：退网期间不吃任何远端事实。现在 link 回调
+	 * 只观察不消费，漏了顶多多两行日志；但 CL 将来真去消费远端 link 时，这个
+	 * 洞就张开了。 */
+	if (bgp->midr_nds_info->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃收到的远端 Link 事实（本机已退网）");
+		return;
+	}
+
 	local.s_addr = link->key.local_node_id;
 	remote.s_addr = link->key.remote_node_id;
 	bgp->midr_nds_info->remote_link_events++;
@@ -4961,6 +4740,12 @@ static void midr_nds_remote_link_withdraw(const struct midr_link_key *key,
 
 	if (!bgp || !key)
 		return;
+
+	/* 退网守卫：同 midr_nds_remote_link_update() 那道。 */
+	if (bgp->midr_nds_info->shutdown) {
+		MIDR_LOG("MIDR 退网：丢弃收到的远端 Link 事实（本机已退网）");
+		return;
+	}
 
 	local.s_addr = key->local_node_id;
 	remote.s_addr = key->remote_node_id;

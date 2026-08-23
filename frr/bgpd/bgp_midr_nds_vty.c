@@ -218,14 +218,16 @@ DEFUN(midr_session,
 			vty_out(vty, "%s", MIDR_SESSION_SYMMETRY_HINT);
 			return CMD_SUCCESS;
 		}
-		/* 运维会话占用该地址：拒绝接管（运维优先，绝不动它）。 */
-		if (peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
+		/* 运维会话占用该地址：拒绝接管（运维优先，绝不动它）。
+		 * ⚠ 件②（轮 4）迁 MIDR-LS 后**不再复用运维会话**（真分离约定），
+		 * 所以两种情形都只能改地址，区别仅在提示里点明现状。 */
+		if (peer->afc[AFI_BGP_LS][SAFI_MIDR_LS])
 			vty_out(vty,
-				"%% %s 已有运维会话且已激活 link-state，可直接承载 MIDR 拓扑，无需另建\n",
+				"%% %s 已被运维会话占用（该会话已激活 MIDR-LS）；MIDR 不复用运维会话，请改用该节点其它地址\n",
 				argv[2]->arg);
 		else
 			vty_out(vty,
-				"%% %s 已被运维会话占用；拒绝接管（避免砸转发面）。请在原生配置为该邻居激活 link-state 复用现有会话，或改用该节点其它地址\n",
+				"%% %s 已被运维会话占用；拒绝接管（避免砸转发面）。请改用该节点其它地址\n",
 				argv[2]->arg);
 		return CMD_WARNING_CONFIG_FAILED;
 	}
@@ -1157,11 +1159,11 @@ DEFUN(show_midr_neighbors,
 
 	nodes = &bgp->midr_nds_info->global_view->nodes;
 
-	vty_out(vty, "%-18s %-8s %-14s %-10s %-15s %s\n",
-		"Neighbor", "ASN", "State", "Group-ID", "Origin",
+	vty_out(vty, "%-18s %-8s %-14s %-6s %-10s %-15s %s\n",
+		"Neighbor", "ASN", "State", "LS", "Group-ID", "Origin",
 		"Capabilities");
-	vty_out(vty, "%-18s %-8s %-14s %-10s %-15s %s\n",
-		"------------------", "--------", "--------------",
+	vty_out(vty, "%-18s %-8s %-14s %-6s %-10s %-15s %s\n",
+		"------------------", "--------", "--------------", "------",
 		"----------", "---------------", "------------");
 
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
@@ -1173,15 +1175,14 @@ DEFUN(show_midr_neighbors,
 		char origin[20];
 
 		/*
-		 * 这道过滤按**承载**判、不按**归属**判：列的是"哪些会话在跑 MIDR
-		 * 拓扑情报"，所以复用运维原生会话的那种（没有 OVERLAY 标记但确实
-		 * 载着 LS）也该出现在表里。别拿它当归属判据用——认"这条边是不是
-		 * MIDR 建的"一律走 midr_nds_peer_is_overlay()。
-		 * 〔迁族批待办：过滤改用 OVERLAY 标记、"载不载 MIDR-LS"改成表里一
-		 * 列——一条 MIDR 会话没激活 LS 恰恰是异常、最该被看见，写进过滤条件
-		 * 等于把坏会话藏起来（今天就有这毛病）。〕
+		 * 件②（轮 4）改按**归属**过滤：列的是"MIDR 自己的边"。
+		 *
+		 * 改前按承载判（afc[4][8]），把"载不载 LS"写进了过滤条件——等于把
+		 * 坏会话藏起来：一条 MIDR 会话没激活 LS 恰恰是异常、最该被看见。现在
+		 * 承载降为下面的 LS 列（yes / no），异常一眼可辨。
+		 * 迁族后不再复用运维原生会话（真分离约定），故归属过滤不会漏掉谁。
 		 */
-		if (!peer->afc[AFI_BGP_LS][SAFI_BGP_LS])
+		if (!midr_nds_peer_is_overlay(peer))
 			continue;
 
 		any = true;
@@ -1244,8 +1245,11 @@ DEFUN(show_midr_neighbors,
 		else
 			snprintf(origin, sizeof(origin), "-");
 
-		vty_out(vty, "%-18s %-8u %-14s ", nbr_disp, peer->as,
-			state_buf);
+		/* LS 列：这条 MIDR 会话到底载没载 MIDR-LS。no = 异常（会话是
+		 * MIDR 自建的、却没激活拓扑族，拓扑情报根本传不了）。 */
+		vty_out(vty, "%-18s %-8u %-14s %-6s ", nbr_disp, peer->as,
+			state_buf,
+			peer->afc[AFI_BGP_LS][SAFI_MIDR_LS] ? "yes" : "no");
 
 		if (ne) {
 			vty_out(vty, "%-10u %-15s %s\n", ne->group_id, origin,
@@ -1326,10 +1330,11 @@ static const char *midr_join_phase_str(enum midr_join_phase phase)
  * 本机自身的 MIDR 状态。
  *
  * 为什么单开一条命令、而不是从 `show midr nodes` 里看自己（08-13 立）：节点表里
- * 那条"自身条目"是 origination 的**副产品**——只在 bgp_ls_originate_bgp_node()
- * 成功之后才刷新，通告发不出去时（没配 distribute / 退网中 / LS 会话全断）它就
- * 不再更新，"我是谁"这件最基本的事反而在表里查不到。本命令直接读运行态实例
+ * 那条"自身条目"当初是 origination 的**副产品**，通告发不出去时就不再更新，
+ * "我是谁"这件最基本的事反而在表里查不到。本命令直接读运行态实例
  * （bgp->midr_nds_info），与"发不发得出去"彻底解耦。
+ * 〔件②（轮 4）后自身条目改由 midr_nds_report_node() 无条件刷新，那个副作用已
+ * 消失；但本命令"直接读运行态"的定位不变，仍是查身份最可靠的一条。〕
  */
 /*
  * 对第二组接口的状态汇总（轮 4 联调用）：上行（facts 上报）+ 下行（remote-view
@@ -1431,15 +1436,9 @@ DEFUN(show_midr_self,
 			      sizeof(caps_buf)));
 	vty_out(vty, "Shutdown          : %s\n", mi->shutdown ? "yes" : "no");
 
-	/*
-	 * BGP-LS 本地拓扑导出开关：直接决定"本机发不发得出去 Node/Link/Prefix
-	 * NLRI"，排查"别人为什么看不到我"时第一眼就该看它。引导也一样要开
-	 * （08-21 起引导照发自身 NLRI，群号恒 0）。
-	 */
-	if (bgp->ls_info && bgp->ls_info->enable_distribution)
-		vty_out(vty, "BGP-LS distribute : enabled（本机 NLRI 正常通告）\n");
-	else
-		vty_out(vty, "BGP-LS distribute : disabled（⚠ 未开启，MIDR 身份无法通告——检查 distribute bgp-fabric-link-state）\n");
+	/* 〔件②（轮 4）删去 BGP-LS distribute 那两行：本机身份不再经自有 BGP-LS
+	 * 通告，该开关与 MIDR 无关了。要看身份报没报出去，查 `show midr group2`
+	 * 的上行段（node valid/reported/version）。〕 */
 
 	return CMD_SUCCESS;
 }
