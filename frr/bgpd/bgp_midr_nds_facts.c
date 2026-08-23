@@ -256,6 +256,19 @@ void midr_nds_report_node(struct bgp *bgp, enum midr_origin_reason reason)
 
 	mi = bgp->midr_nds_info;
 
+	/*
+	 * 刷本机在自己节点表里的那条 self 条目（原挂 bgp_ls.c 的 originate 成功
+	 * 分支，随件② 删旧线消失，故迁来此处）。旧挂点留给件② 一并删——双源期两处
+	 * 都在，函数只是刷字段、重复调无害。
+	 *
+	 * ⚠ 必须挂在这里、不能挂函数末尾的成功路径：下面一排抑制 return（引导专职化、
+	 * 群号 0 资格守卫、配置期推迟、幂等短路、upsert 失败）都不该影响本地视图——
+	 * 刷的是"我自己长什么样"，与"这笔要不要报给第二组"无关。挂末尾则引导节点
+	 * （群号恒 0 必被守卫拦）、退网期、配置期三种情况下 self 条目永远停在旧值，
+	 * 而 show midr nodes 与 midr_rep_candidates() 都要读它。
+	 */
+	midr_nds_local_node_update(bgp);
+
 	ctx = midr_nds_group2_ctx(bgp);
 	if (!ctx) {
 		zlog_warn("MIDR facts: topology context 不可用，node 上报跳过 (%s)",

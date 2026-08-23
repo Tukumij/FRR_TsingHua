@@ -1445,6 +1445,139 @@ DEFUN(show_midr_self,
 }
 
 /*
+ * 「我们视角看到的第二组」—— 下行对账，与下面那条上行自检成对。
+ *
+ * 拉一份他们的 remote view 全量快照，与我方节点表逐条 diff：只在两边**不一致**时
+ * 出行（缺、多、字段不同），一致就只报一句总数。用途 = 运行中怀疑漏了增量回调时
+ * 人肉核一次（回调是差分通知，漏一次就永久偏差，光看计数器看不出来）。
+ *
+ * get/release 必须配对：数组是他们分配的，看完还回去。
+ */
+DEFUN(show_midr_group2_remote,
+      show_midr_group2_remote_cmd,
+      "show midr group2-remote",
+      SHOW_STR
+      "MIDR information\n"
+      "Diff the second group's remote view against our node table\n")
+{
+	struct bgp *bgp = bgp_get_default();
+	struct midr_remote_view_snapshot snap = {};
+	struct midr_context *ctx;
+	struct bgp_midr_nds *mi;
+	size_t i;
+	uint32_t diff = 0, matched = 0;
+	int ret;
+
+	if (!bgp || !bgp->midr_nds_info) {
+		vty_out(vty, "%% MIDR not initialized\n");
+		return CMD_WARNING;
+	}
+	mi = bgp->midr_nds_info;
+
+	ctx = midr_nds_group2_ctx(bgp);
+	if (!ctx) {
+		vty_out(vty, "%% 第二组 context 不可用\n");
+		return CMD_WARNING;
+	}
+
+	ret = midr_remote_view_snapshot_get(ctx, &snap);
+	if (ret) {
+		vty_out(vty, "%% remote view 快照不可用: %d%s\n", ret,
+			ret == -EAGAIN ? "（LSDB 尚未就绪，稍后再试）" : "");
+		return CMD_WARNING;
+	}
+
+	vty_out(vty, "MIDR 远端视图对账（第二组 %zu node / %zu link，快照版本 %" PRIu64 "）\n",
+		snap.node_count, snap.link_count, snap.snapshot_version);
+
+	for (i = 0; i < snap.node_count; i++) {
+		const struct midr_remote_node_info *rn = &snap.nodes[i];
+		struct midr_node_entry key = {};
+		struct midr_node_entry *e;
+		struct in_addr rid, transport;
+		uint32_t caps;
+		bool has_transport;
+
+		midr_nds_remote_node_decode(rn, &rid, &caps, &transport,
+					    &has_transport);
+		key.node_id.family = AF_INET;
+		key.node_id.prefixlen = IPV4_MAX_BITLEN;
+		key.node_id.u.prefix4 = rid;
+		if (rid.s_addr == bgp->router_id.s_addr)
+			continue; /* 自己那条不参与对账（回调侧本就丢弃） */
+
+		e = midr_node_hash_find(&mi->global_view->nodes, &key);
+		if (!e) {
+			vty_out(vty, "  ✗ %pI4 第二组有、我方节点表**缺**（群 %u）\n",
+				&rid, rn->group_id);
+			diff++;
+			continue;
+		}
+		if (e->group_id != rn->group_id) {
+			vty_out(vty, "  ✗ %pI4 群号不一致（我方 %u / 第二组 %u）\n",
+				&rid, e->group_id, rn->group_id);
+			diff++;
+		}
+		if (e->capabilities != caps) {
+			vty_out(vty, "  ✗ %pI4 caps 不一致（我方 0x%x / 第二组 0x%x）\n",
+				&rid, e->capabilities, caps);
+			diff++;
+		}
+		if (has_transport && e->has_transport_addr &&
+		    e->transport_addr.s_addr != transport.s_addr) {
+			vty_out(vty, "  ✗ %pI4 transport 不一致（我方 %pI4 / 第二组 %pI4）\n",
+				&rid, &e->transport_addr, &transport);
+			diff++;
+		}
+		matched++;
+	}
+
+	/* 反向：我方表里有、第二组快照里没有的（回调漏了 withdraw，或引导群 0 在
+	 * 他们侧 pending——后者是预期，日志里会看到群号 0）。 */
+	{
+		struct midr_node_entry *e;
+		uint32_t expected = 0;
+
+		frr_each (midr_node_hash, &mi->global_view->nodes, e) {
+			bool found = false;
+
+			if (e->is_self)
+				continue;
+			for (i = 0; i < snap.node_count && !found; i++)
+				found = (snap.nodes[i].node_id ==
+					 e->node_id.u.prefix4.s_addr);
+			if (found)
+				continue;
+			/*
+			 * 群 0 缺席是**预期**（交接给轮4 §5c-1）：引导群号恒 0，
+			 * 在第二组侧是 pending 不回灌；我方表里有它只因旧 NLRI 线
+			 * 还在跑，件② 删旧线后两边就一致了。单独计数、不算不一致，
+			 * 免得每次刷 5 条 ✗ 把真问题淹掉。
+			 */
+			if (e->group_id == 0) {
+				expected++;
+				continue;
+			}
+			vty_out(vty, "  ✗ %pFX 我方节点表有、第二组**缺**（群 %u）\n",
+				&e->node_id, e->group_id);
+			diff++;
+		}
+		if (expected)
+			vty_out(vty, "  · 群 0 节点 %u 个只在我方表里（引导，第二组侧 pending，预期）\n",
+				expected);
+	}
+
+	midr_remote_view_snapshot_release(ctx, &snap);
+
+	if (!diff)
+		vty_out(vty, "  ✓ 两侧一致（对上 %u 个节点）\n", matched);
+	else
+		vty_out(vty, "  共 %u 处不一致\n", diff);
+
+	return CMD_SUCCESS;
+}
+
+/*
  * 「第二组视角看到的我们」—— 手动触发一次 snapshot_get 并把返回的数组打出来。
  *
  * 为什么要有它：snapshot_get 平时只有第二组会调（resync 时），我方看不见返回
@@ -1884,4 +2017,5 @@ void bgp_midr_nds_vty_init(void)
 	install_element(VIEW_NODE, &show_midr_join_cmd);
 	/* 临时调试件（对接轮 3）：第二组视角的 snapshot 窗口，轮 5 评估删留。 */
 	install_element(VIEW_NODE, &show_midr_group2_snapshot_cmd);
+	install_element(VIEW_NODE, &show_midr_group2_remote_cmd);
 }

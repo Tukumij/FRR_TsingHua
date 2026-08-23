@@ -138,6 +138,34 @@ for c in $MEMBERS; do
 done
 echo "      疑似虚报累计 $SUS 次（稳态期望 0；退网实验后非 0 属已知现象，见问题清单 #16）"
 
+# ---------------------------------------------------------------------------
+# 判据 G8：无配置群号的节点，其"群号 0 窗口"不影响 join
+#   B-8 守卫按运行值群号非 0 才上报，无配置节点入网前恒为 0、上报全被挡；
+#   而 join 链走引导名单 + 5859 控制通道、不依赖第二组泛洪，故应照常完成
+#   （轮4开工plan 档 2 末句 + 答 63）。
+#   两半合起来才成立：① 窗口确实存在过（有抑制日志）；② join 仍然成功。
+#   ⚠ ① 是 debug 档日志，未开 debug 时取不到样本，此时只报 ② 并计 NOSAMPLE。
+# ---------------------------------------------------------------------------
+echo
+echo "[判据 G8] 无配置节点的群号 0 窗口不影响 join"
+JOINED=0
+for c in $C-z1 $C-z2; do
+    GID=$(v $c "show midr self" | awk -F: '/^Group-ID/{gsub(/ /,"",$2);print $2}')
+    v $c "show midr self" >/dev/null 2>&1 || continue
+    [ "${GID:-0}" != "0" ] && JOINED=$((JOINED+1))
+done
+SUPPRESS=$(for c in $C-z1 $C-z2; do
+               docker exec $c grep -c "尚未入群（群号 0），node 上报抑制" \
+                   /etc/frr/logs/frr.log 2>/dev/null || echo 0
+           done | awk '{s+=$1} END {print s+0}')
+if [ "$JOINED" -eq 2 ] && [ "$SUPPRESS" -gt 0 ]; then
+    pass "判据G8：z1/z2 均已入群，且窗口期上报确被守卫抑制（$SUPPRESS 次）"
+elif [ "$JOINED" -eq 2 ]; then
+    nosam "z1/z2 均已入群，但抑制日志取不到（debug 未开），窗口存在性无法反证"
+else
+    fail "判据G8：z1/z2 只有 $JOINED 台入群（群号仍为 0）"
+fi
+
 echo
 echo "=============================================================="
 echo " 结果：通过 $PASS，失败 $FAIL，没造出场景 $NOSAM"

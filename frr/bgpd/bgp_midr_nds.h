@@ -23,6 +23,7 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls_nlri.h"
 #include "bgpd/bgp_debug.h"
+#include "bgpd/bgp_midr.h" /* 第二组接口结构（remote view 回调与逆换算用） */
 
 /*
  * MIDR 日志两件事，别混：**级别**决定"够不够格写出去"，**频道**决定"这类啰嗦
@@ -81,6 +82,14 @@
  * 1-0.95^20 ≈ 0.641 at the old 20s — a wider safety margin between the good-
  * and bad-link RTTs before CL evaluates. */
 #define MIDR_JOIN_PROBE_WAIT_SECS   60
+
+/*
+ * 退网延时拆会话（秒）：`midr shutdown` 先发撤销、隔这么久再拆会话——拆了会话
+ * 就没通道把撤销发出去了（记档 39 的病根）。身份回落/清表/收尾日志仍**当场**做，
+ * 只有拆会话这一步延后。⚠ 判据脚本 backbone-shutdown 敲完命令 sleep 6 再查，
+ * 改大于 6 会让"会话拆净"判据假失败。
+ */
+#define MIDR_SHUTDOWN_TEARDOWN_DELAY 5
 
 /* ---------------------------------------------------------------------------
  * §8.21 指标变化门控（去抖）阈值 —— ⚠ 全部为粗定值，待真实网络跑出数据后校准。
@@ -543,6 +552,7 @@ struct bgp_midr_nds {
 	struct event *t_anchor_probe_done; /* deferred ANCHOR_PROBE_DONE，见 anchor_group_id */
 	struct event *t_bootstrap_boot;	  /* §8.31 一次性种子自举定时器 */
 	struct event *t_attach_reap;	  /* 钩子 (b) 掉线的"下一拍"处理（D4） */
+	struct event *t_shutdown_teardown; /* 退网延时拆会话（见 MIDR_SHUTDOWN_TEARDOWN_DELAY） */
 	/*
 	 * 钩子 (b) 记下的待处理掉线 transport（struct in_addr *；同时掉线最多 K 条）。
 	 * 为什么不在钩子里当场拆：FSM 喊完 peer_status_changed 之后还要回来摸这条
@@ -660,6 +670,15 @@ extern void midr_nds_on_node_nlri(struct bgp *bgp, struct bgp_ls_nlri *nlri,
 /* Remove entry on a Node NLRI WITHDRAW */
 extern void midr_nds_on_node_withdraw(struct bgp *bgp,
 				      struct bgp_ls_nlri *nlri);
+
+/*
+ * 下行逆换算单一出口（第二组 remote 结构 → 我方条目字段）：增量回调与
+ * `show midr group2-remote` 对账共用，口径只此一份。
+ */
+extern void midr_nds_remote_node_decode(const struct midr_remote_node_info *node,
+					struct in_addr *rid, uint32_t *caps,
+					struct in_addr *transport,
+					bool *has_transport);
 
 /* 收包侧反应链（数据源无关）：旧 NLRI 与第二组 remote-view 回调共用。 */
 extern void midr_nds_node_react(struct bgp *bgp, struct midr_node_entry *entry,

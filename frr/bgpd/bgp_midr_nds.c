@@ -1125,6 +1125,27 @@ void midr_nds_local_node_update(struct bgp *bgp)
 	gv = bgp->midr_nds_info->global_view;
 	midr_prefix_from_in_addr(&key.node_id, bgp->router_id);
 
+	/*
+	 * 先清掉**旧 router-id 留下的 self 孤儿**（08-23 实测必需）。
+	 *
+	 * bgpd 启动早期 router-id 会先取到某个接口地址（实测 z1 一度是自己的
+	 * transport 10.99.0.191），配置读完才落到 loopback；本函数每次按当时的
+	 * router_id 建条目，于是旧 rid 那条留在表里成孤儿——而它建的时候写死了
+	 * is_self=true，退网清表的 `if (entry->is_self) continue` 会永远跳过它，
+	 * 表就再也清不空（backbone-shutdown 判据 4「节点表清空」实测失败）。
+	 *
+	 * 本函数挂在 midr_nds_report_node 早期（早于全部抑制守卫），配置期就会跑，
+	 * 所以这道清理是它的配套、不是可选优化。
+	 */
+	frr_each_safe (midr_node_hash, &gv->nodes, entry) {
+		if (!entry->is_self || prefix_same(&entry->node_id, &key.node_id))
+			continue;
+		MIDR_LOG("MIDR: 清除旧 router-id 的 self 条目 %pFX（现 router-id %pI4）",
+			 &entry->node_id, &bgp->router_id);
+		midr_node_hash_del(&gv->nodes, entry);
+		XFREE(MTYPE_MIDR_NODE_ENTRY, entry);
+	}
+
 	entry = midr_node_hash_find(&gv->nodes, &key);
 	if (!entry) {
 		entry = XCALLOC(MTYPE_MIDR_NODE_ENTRY, sizeof(*entry));
@@ -3528,16 +3549,90 @@ void midr_bootstrap_clear(struct bgp *bgp)
  * `no midr shutdown` 则完全按新节点入网走：清位 + 重新通告 + 经引导 join，零特判。
  * =========================================================================*/
 
+/*
+ * 退网第③步的真身：凭台账拆掉本机建的全部 MIDR 会话。由延时定时器调用；
+ * `no midr shutdown` 若赶在定时器之前到达，也会同步调它一次（见 shutdown_exit）。
+ *
+ * 先快照再拆：拆边内部要销账（改的正是脚下这张链表），边遍历边改必崩——与
+ * midr_nds_attach_detach_all 同款写法。复用静态会话的直连邻接、frr.conf 手写的
+ * 静态邻居都不在台账，天然不碰（判据 3 守的就是这条）。
+ *
+ * MANUAL 也拆（2026-08-21 拍板）：退网是运维显式敲的命令、与手配同级，留一条还在
+ * 收发 BGP-LS 的会话对上层影响说不清。对端那半边收到的是 withdraw、走自动路径，
+ * 仍被 α 豁免拦下（只 warn 不拆，判据 1）。
+ */
+static unsigned int midr_shutdown_teardown_sessions(struct bgp *bgp,
+						    unsigned int *manual_out)
+{
+	struct bgp_midr_nds *mi = bgp->midr_nds_info;
+	struct listnode *node;
+	struct midr_session_ledger_entry *e;
+	struct in_addr *doomed_t, *doomed_rid;
+	bool *doomed_manual;
+	unsigned int cnt, n = 0, i, manual = 0;
+
+	if (manual_out)
+		*manual_out = 0;
+	if (!mi->session_ledger || list_isempty(mi->session_ledger))
+		return 0;
+
+	cnt = listcount(mi->session_ledger);
+	doomed_t = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_t));
+	doomed_rid = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_rid));
+	doomed_manual = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_manual));
+
+	for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, e)) {
+		doomed_t[n] = e->transport;
+		doomed_rid[n] = e->remote_rid;
+		doomed_manual[n] = (e->reason == MIDR_SESSION_MANUAL);
+		n++;
+	}
+
+	for (i = 0; i < n; i++) {
+		if (doomed_manual[i]) {
+			manual++;
+			zlog_warn("MIDR 退网：拆除运维手配会话 %pI4（台账 MANUAL）——重入后如仍需要，请重敲 midr session",
+				  &doomed_t[i]);
+		}
+		midr_ctrl_detach_transport(bgp, doomed_t[i], doomed_rid[i],
+					   true);
+	}
+
+	XFREE(MTYPE_TMP, doomed_t);
+	XFREE(MTYPE_TMP, doomed_rid);
+	XFREE(MTYPE_TMP, doomed_manual);
+
+	if (manual_out)
+		*manual_out = manual;
+	return n;
+}
+
+/*
+ * 延时拆会话的定时器回调。⚠ **当前无人武装它**——延时已回退（见 shutdown_enter
+ * 里 ③ 的说明：会踩第二组 bgp_midr_rib.c:512 的断言导致 bgpd abort）。
+ * 留着不删，等对方修好断言后把 enter 里那行换回 event_add_timer 即可复用。
+ */
+static void midr_shutdown_teardown_cb(struct event *t) __attribute__((unused));
+static void midr_shutdown_teardown_cb(struct event *t)
+{
+	struct bgp *bgp = EVENT_ARG(t);
+	unsigned int n, manual;
+
+	if (!bgp || !bgp->midr_nds_info)
+		return;
+
+	n = midr_shutdown_teardown_sessions(bgp, &manual);
+	zlog_info("MIDR 退网：延时 %d 秒到，拆除会话 %u 条（撤销已先行发出）",
+		  MIDR_SHUTDOWN_TEARDOWN_DELAY, n);
+}
+
 unsigned int midr_nds_shutdown_enter(struct bgp *bgp)
 {
 	struct bgp_midr_nds *mi;
 	struct listnode *node;
 	struct midr_session_ledger_entry *e;
 	struct midr_node_entry *entry;
-	struct in_addr *doomed_t = NULL;
-	struct in_addr *doomed_rid = NULL;
-	bool *doomed_manual = NULL;
-	unsigned int n = 0, i, manual = 0, cleared = 0, reps;
+	unsigned int n = 0, manual = 0, cleared = 0, reps;
 	int stopped;
 
 	if (!bgp || !bgp->midr_nds_info)
@@ -3558,8 +3653,13 @@ unsigned int midr_nds_shutdown_enter(struct bgp *bgp)
 	midr_nds_report_node(bgp, MIDR_ORIGIN_LEAVE);
 
 	/*
-	 * ③ 拆会话：**凭台账认边**，不遍历节点表——纯锚点边不置 is_adjacent，
-	 * 按节点表遍历会漏拆（结论 1"拆边凭台账认边"）。
+	 * ③ 拆会话：**延后 MIDR_SHUTDOWN_TEARDOWN_DELAY 秒**（本函数只排定时器，
+	 * 真拆在 midr_shutdown_teardown_sessions()）——撤销刚在 ② 发出，此刻拆会话
+	 * 等于把它自己的传播通道掐了（记档 39）。下面 ④～⑦ 仍当场做：判据要求敲完
+	 * 命令立刻看到群号回落与收尾日志。
+	 *
+	 * 凭台账认边：**不遍历节点表**——纯锚点边不置 is_adjacent，按节点表遍历会
+	 * 漏拆（结论 1"拆边凭台账认边"）。
 	 *
 	 * MANUAL 也拆（2026-08-21 拍板，推翻"本端也豁免"的原案）：退网是运维显式
 	 * 敲的命令、与手配同级，留一条还在收发 BGP-LS 的会话，对上层（CL / 第二组
@@ -3572,34 +3672,22 @@ unsigned int midr_nds_shutdown_enter(struct bgp *bgp)
 	 * 复用静态会话的直连邻接、frr.conf 手写的静态邻居都不在台账，天然不碰
 	 * （判据 3 守的就是这条）。
 	 */
-	if (mi->session_ledger && !list_isempty(mi->session_ledger)) {
-		unsigned int cnt = listcount(mi->session_ledger);
-
-		doomed_t = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_t));
-		doomed_rid = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_rid));
-		doomed_manual = XCALLOC(MTYPE_TMP, cnt * sizeof(*doomed_manual));
-
-		for (ALL_LIST_ELEMENTS_RO(mi->session_ledger, node, e)) {
-			doomed_t[n] = e->transport;
-			doomed_rid[n] = e->remote_rid;
-			doomed_manual[n] = (e->reason == MIDR_SESSION_MANUAL);
-			n++;
-		}
-
-		for (i = 0; i < n; i++) {
-			if (doomed_manual[i]) {
-				manual++;
-				zlog_warn("MIDR 退网：拆除运维手配会话 %pI4（台账 MANUAL）——重入后如仍需要，请重敲 midr session",
-					  &doomed_t[i]);
-			}
-			midr_ctrl_detach_transport(bgp, doomed_t[i],
-						   doomed_rid[i], true);
-		}
-
-		XFREE(MTYPE_TMP, doomed_t);
-		XFREE(MTYPE_TMP, doomed_rid);
-		XFREE(MTYPE_TMP, doomed_manual);
-	}
+	/*
+	 * ⚠ **延时已回退（08-23 实测）**：本处原改为排 5s 定时器延后拆会话（让撤销
+	 * 先发出去，治记档 39），实测**必崩 bgpd**——
+	 *   00:25:27 node 撤销上报 → 00:25:32 延时到、拆会话 → 同秒
+	 *   `bgp_midr_rib.c:512 assertion (store->active_identity_count) failed` → abort
+	 * 根因在第二组：撤销让他们 RIB 的活跃身份归 0，而会话还留着 5s，拆会话时
+	 * 触发 bgp_midr_rib_process_main()，那里断言"处理主 RIB 时必有活跃身份"——
+	 * **"身份已撤、会话仍在"这个中间态打破了他们的假设**。无延时时两件事在同一个
+	 * 事件循环里连续发生，中间态不存在，所以一直没暴露。已转问题清单 #17。
+	 *
+	 * 恢复方式（等他们把 assert 改成容错分支后）：把下面这行换回
+	 *   `if (n) event_add_timer(bm->master, midr_shutdown_teardown_cb, bgp,
+	 *                           MIDR_SHUTDOWN_TEARDOWN_DELAY, &mi->t_shutdown_teardown);`
+	 * 定时器回调、exit 的补拆、finish 的取消都留着没删，改一行即可。
+	 */
+	n = midr_shutdown_teardown_sessions(bgp, &manual);
 
 	/*
 	 * ④ 全量停探（I-2）。不逐边配对：join 期对群代表/成员起的探测、锚点评估对
@@ -3684,6 +3772,19 @@ bool midr_nds_shutdown_exit(struct bgp *bgp)
 	if (!bgp || !bgp->midr_nds_info)
 		return false;
 	mi = bgp->midr_nds_info;
+
+	/*
+	 * ⓪ 赶在延时拆会话之前重上线：取消定时器并**当场补拆**。不补拆则会话残留、
+	 * 而节点表/群号/目录早在 enter 时就清空了，下面的 join 会踩到上一段人生的边。
+	 * 语义与延时前完全一致（退网 = 会话拆净），只是拆的时机被 exit 提前了。
+	 */
+	if (mi->t_shutdown_teardown) {
+		unsigned int torn, manual;
+
+		event_cancel(&mi->t_shutdown_teardown);
+		torn = midr_shutdown_teardown_sessions(bgp, &manual);
+		zlog_info("MIDR 退网：延时未到即重上线，当场补拆会话 %u 条", torn);
+	}
 
 	/* ① 清位：两道守卫随之解除，keepalive 下一拍自动恢复重发。 */
 	mi->shutdown = false;
@@ -4675,6 +4776,29 @@ static void midr_nds_remote_seen_update(struct bgp *bgp, struct in_addr rid)
 	}
 }
 
+/*
+ * 下行逆换算的**单一出口**：第二组的 remote 结构 → 我方节点条目的字段。
+ * 增量回调与 snapshot 对账共用，避免两处各写一遍、口径漂移。
+ *
+ * 三条口径（写错任一条都不会报错、只会静默不一致）：
+ *   rid —— 他们的 node_id 与 router_id.s_addr 同为网络序 4 字节，**勿再套 htonl**；
+ *   caps —— cap_flags 是 uint64，我方 capabilities 是 uint32，取低 32 位（与上行
+ *           facts 层"低 32 位放能力位"对称）；
+ *   transport —— 只认 IPv4，has_transport_address 为假或非 v4 一律当没有。
+ */
+void midr_nds_remote_node_decode(const struct midr_remote_node_info *node,
+				 struct in_addr *rid, uint32_t *caps,
+				 struct in_addr *transport, bool *has_transport)
+{
+	rid->s_addr = node->node_id;
+	*caps = (uint32_t)node->cap_flags;
+	*has_transport = node->has_transport_address &&
+			 node->transport_address.ipa_type == IPADDR_V4;
+	transport->s_addr = *has_transport
+				    ? node->transport_address.ipaddr_v4.s_addr
+				    : INADDR_ANY;
+}
+
 static void midr_nds_remote_node_update(const struct midr_remote_node_info *node)
 {
 	struct bgp *bgp = midr_nds_remote_bgp();
@@ -4698,8 +4822,8 @@ static void midr_nds_remote_node_update(const struct midr_remote_node_info *node
 		return;
 	}
 
-	/* node_id 是网络序 s_addr 原值（与我方上行同口径），**勿再套 htonl**。 */
-	rid.s_addr = node->node_id;
+	midr_nds_remote_node_decode(node, &rid, &caps, &transport,
+				    &has_transport);
 	midr_prefix_from_in_addr(&key.node_id, rid);
 
 	/* is_self：防自己的回声。他们那侧也按 originator == router_id 滤过一道
@@ -4708,12 +4832,6 @@ static void midr_nds_remote_node_update(const struct midr_remote_node_info *node
 		return;
 
 	bgp->midr_nds_info->remote_node_events++;
-
-	caps = (uint32_t)node->cap_flags; /* 低 32 位放能力位，与上行口径一致 */
-	has_transport = node->has_transport_address &&
-			node->transport_address.ipa_type == IPADDR_V4;
-	if (has_transport)
-		transport = node->transport_address.ipaddr_v4;
 
 	gv = bgp->midr_nds_info->global_view;
 	entry = midr_node_hash_find(&gv->nodes, &key);
@@ -4994,6 +5112,7 @@ void bgp_midr_nds_finish(struct bgp *bgp)
 	event_cancel(&mi->t_rep_probe_done);
 	event_cancel(&mi->t_member_probe_done);
 	event_cancel(&mi->t_anchor_probe_done);
+	event_cancel(&mi->t_shutdown_teardown);
 	event_cancel(&mi->t_bootstrap_boot);
 	event_cancel(&mi->t_attach_reap);
 
