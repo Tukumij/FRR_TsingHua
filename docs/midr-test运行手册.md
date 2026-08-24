@@ -11,6 +11,7 @@
 | # | 检查项 | 命令 | 说明 |
 |---|--------|------|------|
 | 1 | 编译最新 | `cd /home/tukumi/SYN/frr-nss && make bgpd/bgpd -j$(nproc)` | 测试用 `bgpd/.libs/bgpd`，重编=部署 |
+| 1b | ⚠ **指向自编库** | `export LD_LIBRARY_PATH=<repo>/frr/lib/.libs` | 不设时 `bgpd/.libs/bgpd` 会链到**宿主**的 `/usr/lib/frr/libfrr.so.0`（`ldd` 可验），测的就不是自己编的那套；合栈后 libfrr 有新符号，症状可能是 undefined symbol 全灭（2026-08-25 补） |
 | 2 | ⚠ **停宿主 FRR** | `systemctl stop frr` 后 `systemctl is-active frr` 应为 inactive、`pgrep zebra` 为空 | **不停必全灭**，原因见 §4 坑 1；宿主 FRR 是 enabled，**宿主重启会自启**，故每轮跑前都查一遍；测完 `systemctl start frr` 恢复 |
 | 3 | ⚠ **清上一轮残留** | 见下方"清理三件套" | 不清会：残留 bgpd 锁 pid 起不来 / 旧日志致假 PASS（坑 7）/ bgpd.db 种子污染（坑 9） |
 | 4 | root | whoami | netns / tc / rattan 都要 |
@@ -56,16 +57,26 @@ netns 前缀与子网**，与主 cl-test 互不干扰，可单独跑）：
 ### 2.1 拓扑与角色
 
 ```
-                 ns-hub（L3 转发）
-   3ms↓    3ms↓   3ms↓   3ms↓   3ms↓   50ms↓  50ms↓   0ms↓
-   g1a     g1b    g1c    g1d    g1e    g2a    g2b    newnode
-  .11.2   .12.2  .13.2  .14.2  .15.2  .21.2  .22.2   .99.2   （10.10.X.2/30）
+                          ns-hub（L3 转发）
+  3ms↓  3ms↓  3ms↓  3ms↓  3ms↓  50ms↓ 50ms↓  6ms↓  6ms↓   0ms↓
+  g1a   g1b   g1c   g1d   g1e   g2a   g2b    g3a   g3b   newnode
+ 链路   .11.2 .12.2 .13.2 .14.2 .15.2 .21.2 .22.2 .31.2 .32.2 .99.2  （10.10.X.2/30）
+ transport 10.0.11.1 / .12.1 / .13.1 / .14.1 / .15.1 / .21.1 / .22.1 / .31.1 / .32.1 / .99.1（lo，/32）
 ```
 
-- 时延加在 hub→节点出口；CL 好链路阈值 20ms 恰好卡在两群（3ms vs 50ms）中间。
-- **g1a**：群 1 代表 + bootstrap，配置里静态写了 2 条 rep 目录（群1→自己、群2→g2a）；它与 g1b–g1e、g2a 有 eBGP multihop + BGP-LS 会话——**靠这个学到群 1 成员的 transport，才答得出成员表**。
-- **newnode**：无静态邻居，配置里 `midr bootstrap 10.10.11.2 remote-as 65011 router-id 10.0.11.1` 开机即触发加入流程（`router-id` 自 2026-08-13 保底轮 2 批 5 起为必选参数）。
-- 配置文件在 `configs/bgpd-*.conf`（8 份，就是普通 bgpd 配置，不是 clab 拓扑）。
+- 时延加在 hub→节点出口；CL 好链路阈值 20ms 卡在群 1/3（3/6ms）与群 2（50ms）之间。
+- ⚠ **两套地址，别混**（2026-08-25 改）：静态 BGP 邻居走**链路地址**，MIDR overlay 走 **transport
+  （lo 上的 /32，取值 = router-id）**。原先两者同址，件② 之后 MIDR 建 overlay 会撞⑦归属守卫
+  （`transport 地址上有一条运维会话，MIDR 不整形运维配置`）→ 引导永远学不到代表、目录恒空、
+  人人 CREATE 自建群。hub 上有 `10.0.X.1/32 via 10.10.X.2` 的回程路由。
+- **g1a**：专职引导（`midr role bootstrap`，与群代表硬互斥）；群 1 代表是 g1b。
+- **newnode**：无静态邻居，配置里 `midr bootstrap 10.0.11.1 remote-as 65011 router-id 10.0.11.1`
+  开机即触发加入流程（`router-id` 自 2026-08-13 保底轮 2 批 5 起为必选参数）。
+- 配置文件在 `configs/bgpd-*.conf`（10 份，就是普通 bgpd 配置，不是 clab 拓扑）。
+- ⚠ **`run_test.sh` 现在分四阶段起**（引导 → 代表 → 成员 → newnode），每级等**收敛判据**而非固定
+  秒数——照 `docs/midr-backbone运行手册.md` §3.2 的依赖链。原先 9 台齐起 + 死等 15s，而引导的
+  远端视图回调要 30s 才注册（裸 bgpd 不触发 `bgp_config_end`，靠 `periodic_sync` 兜底），
+  必然撞空目录。**别把等待改回 sleep。**
 
 ### 2.2 预期时序（判读时对照）
 
@@ -120,7 +131,14 @@ $V -c 'conf t' -c 'router bgp 65099' -c 'midr shutdown'       # 优雅下线：�
 
 ### 3.1 拓扑与依赖
 
-- rattan 按 `midr-pm-test.toml` 搭 2 节点链路：**每向 20ms 时延（RTT≈40ms）+ 10Mbps 带宽 + 可调丢包**，HTTP API 占 8086 端口；A/B 两 bgpd（`bgpd-a/b.conf`）建 BGP-LS 会话后互探。
+- rattan 按 `midr-pm-test.toml` 搭 2 节点链路：**每向 20ms 时延（RTT≈40ms）+ 10Mbps 带宽 + 可调丢包**，HTTP API 占 8086 端口。
+- ⚠ **两套地址（2026-08-25 改）**：静态 BGP 会话走 rattan 的链路地址（A `10.1.1.1` / B `10.2.1.1`），
+  MIDR transport 改用 **loopback**（A `10.0.0.1` / B `10.0.0.2`，= router-id），由 `start-node-*.sh`
+  配在 `lo` 上并加到对端的 `/32` 路由。同址会让 overlay 撞⑦归属守卫建不起来（与 cl-test 同因）。
+- ⚠ **overlay 靠手工建**：本拓扑只有两台、没有引导可问，走不了 join 流程，故照骨干互连的做法用
+  `midr session`（台账记 MANUAL）。时机见 §3.2 那条警告。
+- ⚠ A/B 的 vty socket 目录必须分开（`/tmp/midr-pm-vty-{a,b}`）且**启动前 mkdir**：netns 不隔离
+  文件路径，共用 `/tmp` 会让 vtysh 连到另一台的 bgpd（报 `BGP instance is already running`）。
 - 依赖安装（一次性）：
   - `apt install iperf3`
   - rattan：GitHub release `rattan-v0.1.1` 下载 **musl 静态版**（`rattan-x86_64-unknown-linux-musl.tar.xz`，sha256 校验后解压，二进制放 `/usr/local/bin/`）。⚠ **gnu 版在 Ubuntu 20.04 跑不了**（要 glibc≥2.32，本机 2.31，报 `GLIBC_2.32 not found` 就是拿错版本了，坑 4）。
@@ -129,13 +147,20 @@ $V -c 'conf t' -c 'router bgp 65099' -c 'midr shutdown'       # 优雅下线：�
 
 ```bash
 cd /home/tukumi/SYN/frr-nss/midr-test/pm-test
-bash run_test.sh -d 90                                                        # ①基线：无负载
-bash run_test.sh -d 100 --iperf --iperf-start-time 40 --iperf-duration 30 \
+bash run_test.sh -d 140                                                       # ①基线：无负载
+bash run_test.sh -d 150 --iperf --iperf-start-time 90 --iperf-duration 30 \
                  --iperf-bandwidth 8M                                         # ②亚饱和：8M<10M
-bash run_test.sh -d 100 --iperf --iperf-start-time 40 --iperf-duration 30 \
+bash run_test.sh -d 150 --iperf --iperf-start-time 90 --iperf-duration 30 \
                  --iperf-bandwidth 12M                                        # ③超饱和：12M>10M
 ```
 `-d` 限时自动收尾（SIGINT 交给 rattan 清理，末尾的 `ERROR … SIGINT` 是正常现象）。
+
+⚠ **限时与 iperf 起始时刻都比原先大**（2026-08-25 改）：A/B 之间的 MIDR overlay 现在由
+`start-node-{a,b}.sh` 在**等到「已向第二组注册 node/link 回调」之后**才用 vtysh 敲
+`midr session` 建起来，而那条注册要 30s（裸 bgpd 不触发 `bgp_config_end`，靠 `periodic_sync`
+兜底）。原先的 `-d 90` / `--iperf-start-time 40` 会在探测还没开始时就收尾或加流。
+⚠ `midr session` **不能挪回 conf** —— 写在 conf 里会赶在回调注册前建会话，对端身份到达时
+无人接收且不重放，I-5 恒 0。
 
 ### 3.3 判读
 

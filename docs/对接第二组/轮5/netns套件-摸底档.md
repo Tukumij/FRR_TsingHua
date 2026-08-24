@@ -114,7 +114,7 @@ overlay 走 transport」冲突。骨干台子有独立 loopback 所以满足，c
 ⚠ 顺带一提：挂在 `bgp_config_end` 的 MIDR 动作共**四个**（`bgp_midr_nds.c:4813-4816`：挂靠补拉、
 引导专职化收尾、远端视图注册、事实首报），在 netns 上一个都不跑。
 
-## 5. 解决办法
+## 5. 解决办法（08-25 已全部落地，见 §5.3 改动清单）
 
 ### 5.1 growth / isolation：改编排，已验证跑通
 
@@ -130,19 +130,94 @@ overlay 走 transport」冲突。骨干台子有独立 loopback 所以满足，c
 与脚本注释里的期望值 `j1: 1/1, 认识 1 个成员` **逐字一致**。
 **不改 conf、不改代码**，只把 `sleep N` 换成轮询判据。
 
-> 备选（本次未做）：起完 bgpd 后补敲一句
-> `vtysh --vty_socket <sock> -c 'XFRR_end_configuration'`（它在 vtysh 里是 `DEFUN_HIDDEN`，
-> 可直接 `-c` 调用），让 netns 与 clab 的启动语义对齐，四个钩子都能正常跑。
+> ⚠ **一条被证伪的备选**：本档初稿提过"起完 bgpd 后补敲
+> `vtysh --vty_socket <sock> -c 'XFRR_end_configuration'` 让四个钩子正常跑"。
+> **08-25 实测不成立** —— 报 `% Unknown command: XFRR_end_configuration`。它虽然在
+> `vtysh.c:4227` 有 `DEFUN_HIDDEN`，但只在 vtysh 的 `-b` 配置下发流程内部使用，
+> 不能这样从命令行直接调。想让 netns 与 clab 启动语义对齐得另找路子（或改模块侧
+> 兜底间隔），**别照初稿那句去试**。
 
-### 5.2 主 cl-test / pm-test：必须改拓扑
+### 5.2 主 cl-test / pm-test：地址分家
 
-让静态邻居与 transport 地址分家，两条路：
+选了「加 loopback 当 transport」这条（另一条是删静态邻居全走 join，但那样 pm-test 还得补
+`midr bootstrap`，且会丢掉"静态 underlay + MIDR overlay 并存"这个本就该被覆盖的形态）。
 
-- **给每个节点加 loopback 当 transport**（改 `setup.sh` 的 netns 配置 + 10 份 conf）——贴近骨干台子形态；
-- **删掉静态邻居、全走 join 建 overlay**——改动更小，但 pm-test 还需要补 `midr bootstrap`（它现在
-  两份 conf 都没有，走不了 join 流程）。
+loopback 直接取各节点 **router-id**（`10.0.X.1`），与链路地址天然分开：
 
-⚠ 顺带要修的两处判据缺陷，见 §6 坑 4、坑 5，**不修的话链路修好了判据仍会说谎**。
+| | 地址 | 用途 |
+|---|---|---|
+| 链路地址 | `10.10.X.2/30` | 静态 BGP 邻居（**conf 里一行未改**） |
+| loopback | `10.0.X.1/32` | `midr transport-address`，MIDR overlay 走它 |
+
+`setup.sh` 给每个 ns 的 `lo` 加地址，hub 上加 `10.0.X.1/32 via 10.10.X.2` 回程路由；节点之间
+靠默认路由经 hub 互访 transport。netem 仍在同一条 veth 上，**延迟照样生效**。
+
+pm-test 另需一步：只有两台、没有引导可问，走不了 join，故照骨干互连的做法用 `midr session`
+手工建 overlay（双端对称写进 conf）。
+
+### 5.3 改动清单（08-25 落地）
+
+| 文件 | 改了什么 |
+|---|---|
+| `cl-test/setup.sh` | 每个 ns 加 loopback + hub 加回程路由 |
+| `cl-test/configs/*.conf`（10 份） | `transport-address` 与 `midr bootstrap` 目标改 loopback（19 行）；**静态 neighbor 一行未动** |
+| `cl-test/run_test.sh` | 9 台齐起 → **四阶段**（引导→代表→成员→newnode），每级等收敛判据 |
+| `growth-test/run_test.sh` | 三处 `sleep` → `wait_bootstrap_ready` / `wait_rep_directory` / `wait_group_members` |
+| `isolation-test/run_test.sh` | 同上两个等待函数；另落盘 `logs/.kill_marker` |
+| `isolation-test/check_result.sh` | Phase 2/3/4 全文件 grep → 按 kill 行号卡（治坑 4 假 PASS）；Phase 3 判据由"全文件计数 ≥2"改为"kill 后 ≥1" |
+| `growth-test/check_result.sh` | 失败诊断词不再武断归咎阈值，按 `无可用群代表` 分流提示（治坑 5） |
+| `pm-test/bgpd-{a,b}.conf` | transport 改 loopback + 双端 `midr session` |
+| `pm-test/start-node-{a,b}.sh` | 配 loopback + 到对端 transport 的路由 |
+
+### 5.4 验证结果
+
+| 套件 | 改前 | 改后 |
+|---|---|---|
+| growth-test | FAIL（j1 撞空目录自建野群，j2/j3 加入野群） | **PASS** —— j1/j2/j3 依次 `1/1 → 2/2 → 3/3`，与脚本期望逐字一致 |
+| isolation-test | FAIL（7 FAIL + 1 假 PASS） | **PASS，8 条全过且都有真样本** —— 见下 |
+| 主 cl-test | FAIL（newnode CREATE，三代表群号乱套） | **PASS** —— `newnode JOIN group 1` + `4/4 anchor sessions Established` |
+| pm-test | I-5 双侧 0 条 | **通** —— 双侧各 17 条 I-5，`st_rtt_us≈40784`（rattan 设定 RTT 40ms，偏差 ~2%），丢包与 bw 正常波动 |
+
+**pm-test 的改法比 cl-test 多一层**：它没有引导可问、走不了 join，所以除了地址分家，还要手工建
+overlay。而 `midr session` **不能写进 conf** —— 写在 conf 里会在回调注册前就把会话建起来，
+对端身份到达时无人接收（根因二），照样白搭。最终形态 = conf 只留地址，`start-node-{a,b}.sh`
+里等日志出现「已向第二组注册」再用 vtysh 敲 `midr session`。因此每轮多花 ~30s，
+**`-d` 要给到 140s 以上**（原来 90s 不够）。
+
+**isolation-test 逐条**（`Final verdict: PASS`）：
+
+```
+Phase 1  PASS: f JOINed d's group          （改前 FAIL：f 撞空目录自建群）
+Phase 1  PASS: f ANCHOR-connected to e
+Phase 2  PASS: NDS debounce counted sessions down to zero
+Phase 2  PASS: CL received the ISOLATED trigger and emitted RECONNECT
+Phase 2  PASS: NDS executed RECONNECT and restarted the join flow
+Phase 3  PASS: bootstrap was re-contacted after isolation (1 REP_LIST_REQ post-kill)
+Phase 4  PASS: f fell back to CREATE after re-probing found no live rep
+```
+
+⚠ Phase 2 这次是**真样本**：f 以普通成员身份入群，kill 后日志逐条走完
+`0 个已建立会话（第 1/2 次探测）` → `连续 2 次…判定孤岛` → `ISOLATED` → `RECONNECT`，
+全部发生在 kill 行号（703）之后。改前 f 自任群代表、吃代表豁免，这条链一行都执行不到。
+Phase 4 的 CREATE 也按新判据卡在 kill 之后，不再是那条假 PASS。
+
+**主 cl-test 逐段**（地址分家 = 类二方案的验证）：
+
+| 阶段 | 实测 |
+|---|---|
+| 引导就绪 | `✓ g1a ready at t=33s` |
+| 三代表挂靠 | `✓ g1a's directory lists 3 rep(s) at t=20s`；`show midr neighbors` 从改前的 `% No MIDR (BGP-LS) sessions` 变成 **3 条 Established**，`GroupRep` 能力位正确 |
+| ⑦ 守卫拒建 | 「transport 地址上有一条运维会话」日志 **0 次**（改前每个代表挂靠都撞） |
+| newnode | `RECOMMEND 群 1 代表 10.0.12.1`（**= g1b，conf 指定的真代表**）+ 两个次优群锚点候选 → `JOIN 群 1（4/4 条好链路，认识 4 个成员）` → 4 条 `CL_ANCHOR` 全 Established |
+
+⚠ 顺带修了两处**既有缺陷**（非本次改造引入）：
+
+1. `cl-test/check_result.sh` 的锚点判据按 `$5=="CL_ANCHOR"` 取列，但实际列序是
+   `Neighbor ASN State LS Group-ID Origin Capabilities`，**Origin 是第 6 列**——`$5` 取到的是
+   Group-ID，恒不匹配。实撞：4 条锚点全 Established，判据仍报 `FAIL: ANCHOR attempted 4 but 0
+   sessions Established`。改为直接认字段（`/Established/ && /CL_ANCHOR/`），不按列号数。
+2. `cl-test/run_test.sh` 的 `wait_group_members` timeout 原设 120s，而成员自己那趟 join 要
+   REP 60s + MEMBER 60s ≈125s，**必然差十几秒**（实撞卡在 2/4）。已调到 200s。
 
 ## 6. 坑速记
 
@@ -154,7 +229,11 @@ overlay 走 transport」冲突。骨干台子有独立 loopback 所以满足，c
 | 4 | **isolation-test 有一条假 PASS** | Phase 4 报 `f fell back to CREATE … confirms it's genuinely unstuck`，实际那条 CREATE 发生在 `06:04:16`，而 kill d/e 在 `06:07:15`，**与实验无关** | 根子在 `isolation-test/check_result.sh:59` **裸 grep 全文件**（`run_test.sh` 的 `wait_for_log` 倒是正确用了 kill 行号）。修法 = 判据也按 kill 时刻卡行号 |
 | 5 | **growth-test 的失败诊断词指错方向** | j1 失败时打 `threshold cap not working`，照它去查 JOIN 阈值封顶会白查 | 改成中性措辞，或先判"有没有拿到目录"再判阈值 |
 | 6 | **孤岛判据可能根本没被执行** | f 撞空目录后自任群代表，此后每拍都是 `PERIODIC_SYNC — 本节点是群代表，跳过退群判定` | 写判据时先确认被测节点**处在被测角色上**；记档 15 件的 (4,8)→(4,9) 孤岛切族至今未获检验 |
-| 7 | **我自己排查时踩的两下**（记此防后人重走） | ① 先看 g1a 日志没有 newnode 的请求，判"UDP 包没到"，实为 `head -10` 截断了后面的记录；② 抓包只滤 UDP，而 `REP_LIST_REQ` 走的是 **TCP 短连接**（列表交换），白抓一轮 | 包全都到了。查 MIDR 控制面**必须 TCP+UDP 都抓**（PEER_REQUEST/ATTACH 走 UDP，三种 LIST 走 TCP） |
+| 7 | **pm-test 两个节点共用 `--vty_socket /tmp`** | B 侧敲 vtysh 命令时连到了 **A 的** bgpd，报 `BGP instance is already running; AS is 65001`，命令静默落到错误的实例 | netns **不隔离文件路径**（同坑 1 的机制）。改成 `/tmp/midr-pm-vty-{a,b}` 各自独立。原先没人用 vtysh 所以一直没暴露 |
+| 8 | **`--vty_socket` 指的目录必须先存在** | bgpd 起得来、但 vtysh 报 `failed to connect to any daemons`，看着像 bgpd 没起 | 启动前 `mkdir -p`。cl-test 系列的脚本本来就建了，pm-test 原先不用 vtysh 所以没建 |
+| 9 | **`wait_*` 的 timeout 要盖住被等对象自己的耗时** | Stage 3 卡在 2/4 后放行，下一级在半收敛状态下启动 | 成员 join 要 REP 60s + MEMBER 60s ≈125s，timeout 给 120s 必差十几秒。已调 200s |
+| 10 | **`show midr neighbors` 的列序有 LS 列** | 判据按 `$5=="CL_ANCHOR"` 取到的是 Group-ID，恒不匹配 → 4 条锚点全 Established 也报 `0 sessions` | 列序是 `Neighbor ASN State LS Group-ID Origin Capabilities`，Origin 是 **第 6 列**。更稳的写法是直接认字段而非数列号 |
+| 11 | **我自己排查时踩的两下**（记此防后人重走） | ① 先看 g1a 日志没有 newnode 的请求，判"UDP 包没到"，实为 `head -10` 截断了后面的记录；② 抓包只滤 UDP，而 `REP_LIST_REQ` 走的是 **TCP 短连接**（列表交换），白抓一轮 | 包全都到了。查 MIDR 控制面**必须 TCP+UDP 都抓**（PEER_REQUEST/ATTACH 走 UDP，三种 LIST 走 TCP） |
 
 ## 7. 更正三处旧判断
 

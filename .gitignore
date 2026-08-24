@@ -18,3 +18,9 @@ containerlab/clab-midr-backbone/
 # Office 临时锁文件与 Windows 下载标记（不该进仓库）
 ~$*
 *:Zone.Identifier
+
+# netns 测试的运行日志与中间态（每轮重跑即重生成）
+frr/midr-test/**/logs/*.log
+frr/midr-test/**/logs/.kill_marker
+frr/midr-test/pm-test/bgpd-*.log
+frr/midr-test/pm-test/rattan.log
