@@ -1,10 +1,15 @@
 # midr-test 运行手册（队友 PM/CL 测试套件）
 
-> `frr-nss/midr-test/` 是队友随 `feat/nd-pm-cl` 分支提交的两套功能测试（合并时整目录新增）。
-> 两套测试**都直接使用仓库里刚编译出的 bgpd 二进制**（`bgpd/.libs/bgpd`），没有容器、没有 docker cp、没有 frrinit restart——**改完代码 `make bgpd/bgpd` 重编，下一次运行自动就是新代码**。这一点与我们 TsingHua 的 containerlab 流程（deploy + cp + restart）完全不同，别混。
-> 本手册基于 2026-07-18 合并验证时的实跑经验写成，坑都踩过一遍。
+> 队友随 `feat/nd-pm-cl` 分支交付的两套功能测试。**直接跑仓库里刚编译出的 `bgpd/.libs/bgpd`**——
+> 没有容器、没有 docker cp、没有 frrinit restart，**改完代码重编，下次运行自动就是新代码**
+> （与 TsingHua 的 containerlab 流程完全不同，别混）。
 >
-> ⚠ **测的是哪份 bgpd**：同一套测试脚本在 `/home/tukumi/SYN/frr-nss/midr-test/` 与本仓库 `frr/midr-test/` 各有一份（逐字节相同，只日志目录不同）。跑哪份 = 验证哪边编译出的 bgpd。若你刚改的是 TsingHua `frr/`，就把下文所有 `/home/tukumi/SYN/frr-nss/...` 路径换成 `/home/scripts/TsingHua/frr/...`，否则测的是 frr-nss 那份旧二进制。
+> ⚠ **测的是哪份 bgpd**：脚本在 `/home/tukumi/SYN/frr-nss/midr-test/` 与本仓库 `frr/midr-test/`
+> 各有一份（逐字节相同，只日志目录不同）。改的是 TsingHua `frr/` 就把下文路径全换成
+> `/home/scripts/TsingHua/frr/...`，否则测的是 frr-nss 那份旧二进制。
+>
+> 坑都实际踩过；**2026-08-25 大改一次**（地址规划 + 启动编排 + 三处判据），全案见
+> `docs/对接第二组/轮5/netns套件-摸底档.md`。
 
 ## 0. 环境前置（每次跑前按顺序过一遍）
 
@@ -30,27 +35,22 @@ for ns in $(ip netns list | awk '/^ns-/{print $1}'); do ip netns del "$ns"; done
 
 ## 1. 两套测试是什么（30 秒总览）
 
-| | cl-test | pm-test |
-|---|---------|---------|
-| 验什么 | **CL 入群决策端到端**：新节点从 bootstrap 问路 → 探两群代表 → 选群 → 探成员 → JOIN | **PM 测量精度**：PM 探出的 rtt/loss/bw 与链路设定值是否吻合 |
-| 拓扑由谁搭 | `setup.sh` 用 netns+veth+tc 搭 8 节点星型 | `rattan` 模拟器搭 2 节点链路 |
-| 顺带覆盖 | TCP 列表交换、learn_requester/ANNOUNCE、真实 PM 探测链 | I-1 键约定（node_id 建 ctx→transport 探测）、EWMA |
-| 耗时 | ≈190s（两段 60s EWMA 热身是硬等待） | 限时自定（90–100s 够） |
+四套各自独立拓扑与 netns 前缀，互不干扰、可单独跑：
 
-**⊕ 2026-08-18 起 cl-test 目录下另有两套子测试**（合并 zhc change-2 增量带入，各自**独立拓扑、独立
-netns 前缀与子网**，与主 cl-test 互不干扰，可单独跑）：
+| 套件 | 验什么 | 拓扑 | 判 PASS | 耗时 |
+|---|---|---|---|---|
+| **cl-test**（主） | **CL 入群决策端到端**：问引导要目录 → 探代表 → 选群 → 探成员 → JOIN | `ns-*` / 10.10.x.x，10 节点星型（`setup.sh` 用 netns+veth+tc 搭） | `newnode JOIN group 1` **且** `4/4 anchor sessions Established` | ≈6 min |
+| **growth-test** | **群能不能从零长大**：JOIN 阈值封顶 `min(5, 已知成员数)` | `ns-gr-*` / 10.20.x.x，5 节点：引导 b + 代表 r + 顺序加入的 j1/j2/j3 | j1/j2/j3 依次 `JOIN 群 1（1/1 → 2/2 → 3/3）`，群从 1 人长到 4 人 | ≈8 min |
+| **isolation-test** | **会话全断能不能自救**：零会话去抖 → ISOLATED → RECONNECT → 重走 join | `ns-iso-*` / 10.30.x.x，4 节点：引导 a + 单节点群代表 d/e + 加入者 f | 四个 Phase 全过：join+anchor → 判孤岛 → 重联引导 → 兜底 CREATE | ≈8 min |
+| **pm-test** | **PM 测量精度**：探出的 rtt/loss/bw 与链路设定值是否吻合 | `rattan` 搭 2 节点链路 | I-5 双侧对称、`st_rtt_us≈41000` | `-d 140` 起 |
 
-| | growth-test | isolation-test |
-|---|---|---|
-| 验什么 | **群能不能从零长大**：JOIN 阈值封顶 `min(5, 已知成员数)` | **会话全断能不能自救**：零会话去抖 → ISOLATED → RECONNECT → 重走 join |
-| 拓扑 | `ns-gr-*` / 10.20.x.x，5 节点：引导 b + 群 1 代表 r + 顺序加入的 j1/j2/j3 | `ns-iso-*` / 10.30.x.x，4 节点：引导 a + 单节点群代表 d/e + 加入者 f |
-| 怎么跑 | `cd growth-test && ./run_test.sh`（≈7 min） | `cd isolation-test && ./run_test.sh`（≈6 min，含 60s 去抖窗） |
-| 判 PASS | j1/j2/j3 依次 `JOIN 群 1（1/1 → 2/2 → 3/3 条好链路）`，群从 1 人长到 4 人 | 四个 Phase 全过：join+anchor → 判孤岛 → 重联引导 → 兜底 CREATE |
-| ⚠ 前置 | 同主 cl-test（停宿主 FRR、清 `bgpd.db` 种子表、跑前清旧日志） | 同左；另外它**依赖 JOIN 封顶**（d/e 都是单节点群，封顶前 f 根本 JOIN 不了） |
+cl-test 顺带覆盖 TCP 列表交换、learn_requester/ANNOUNCE、真实 PM 探测链；pm-test 顺带覆盖
+I-1 键约定（node_id 建 ctx → transport 探测）与 EWMA。
+前置四套通用（§0）；isolation 另**依赖 JOIN 阈值封顶**——d/e 都是单节点群，没有封顶 f 根本 JOIN 不了。
 
-> **两套的 conf 与原版不同，别照 zhc 仓库的版本覆盖**：我方拆了"引导 / 群代表"兼任（角色硬互斥）、
-> 删了已废的 `midr rep group`、给 `midr bootstrap` 补了必选 `router-id`、非引导节点补了
-> `distribute bgp-fabric-link-state`。适配全案见 `docs/群间保底连接/轮C/审查-change2增量-逐commit.md` §三。
+> **conf 与 zhc 原版不同，别照他仓库的版本覆盖**：我方拆了"引导 / 群代表"兼任（角色硬互斥）、
+> 删了已废的 `midr rep group`、给 `midr bootstrap` 补了必选 `router-id`，并于 08-25 做了地址分家
+> （见 §2.1）。适配全案见 `docs/群间保底连接/轮C/审查-change2增量-逐commit.md` §三。
 
 ## 2. cl-test 详解
 
@@ -65,28 +65,29 @@ netns 前缀与子网**，与主 cl-test 互不干扰，可单独跑）：
 ```
 
 - 时延加在 hub→节点出口；CL 好链路阈值 20ms 卡在群 1/3（3/6ms）与群 2（50ms）之间。
-- ⚠ **两套地址，别混**（2026-08-25 改）：静态 BGP 邻居走**链路地址**，MIDR overlay 走 **transport
-  （lo 上的 /32，取值 = router-id）**。原先两者同址，件② 之后 MIDR 建 overlay 会撞⑦归属守卫
-  （`transport 地址上有一条运维会话，MIDR 不整形运维配置`）→ 引导永远学不到代表、目录恒空、
-  人人 CREATE 自建群。hub 上有 `10.0.X.1/32 via 10.10.X.2` 的回程路由。
 - **g1a**：专职引导（`midr role bootstrap`，与群代表硬互斥）；群 1 代表是 g1b。
 - **newnode**：无静态邻居，配置里 `midr bootstrap 10.0.11.1 remote-as 65011 router-id 10.0.11.1`
   开机即触发加入流程（`router-id` 自 2026-08-13 保底轮 2 批 5 起为必选参数）。
 - 配置文件在 `configs/bgpd-*.conf`（10 份，就是普通 bgpd 配置，不是 clab 拓扑）。
-- ⚠ **`run_test.sh` 现在分四阶段起**（引导 → 代表 → 成员 → newnode），每级等**收敛判据**而非固定
-  秒数——照 `docs/midr-backbone运行手册.md` §3.2 的依赖链。原先 9 台齐起 + 死等 15s，而引导的
-  远端视图回调要 30s 才注册（裸 bgpd 不触发 `bgp_config_end`，靠 `periodic_sync` 兜底），
-  必然撞空目录。**别把等待改回 sleep。**
+
+⚠ **两条 2026-08-25 改的，别改回去**（全案见 `docs/对接第二组/轮5/netns套件-摸底档.md`）：
+
+1. **两套地址**：静态 BGP 邻居走**链路地址**，MIDR overlay 走 **transport（lo 上的 /32，
+   = router-id）**，hub 有 `10.0.X.1/32 via 10.10.X.2` 回程路由。原先两者同址，件② 之后 MIDR
+   建 overlay 撞⑦归属守卫（`transport 地址上有一条运维会话，MIDR 不整形运维配置`）→ 引导学不到
+   代表、目录恒空、人人 CREATE 自建群。
+2. **`run_test.sh` 分四阶段起**（引导 → 代表 → 成员 → newnode），每级等**收敛判据**而非固定秒数
+   （照骨干运行手册 §3.2 的依赖链）。原先 9 台齐起 + 死等 15s，而引导的远端视图回调要 30s 才注册
+   （裸 bgpd 不触发 `bgp_config_end`，靠 `periodic_sync` 兜底），必然撞空目录。**别改回 sleep。**
 
 ### 2.2 预期时序（判读时对照）
 
-| 时刻 | 事件 |
+| 阶段 | 事件 |
 |------|------|
-| t=0 | 7 个群节点起，15s 等 BGP-LS 收敛 |
-| t≈15 | newnode 起，立即 REP_LIST_REQ → g1a（TCP） |
-| t≈15+ | 对两群代表启动探测（占位条目+ANNOUNCE） |
-| t≈75 | REP_PROBE_DONE（60s EWMA 热身）→ CL RECOMMEND 群 1 → MEMBER_LIST_REQ |
-| t≈135 | MEMBER_PROBE_DONE（又 60s）→ 5/5 好链路 → **JOIN 群 1** → connect_group 建连 |
+| Stage 1 | 起引导 g1a，等它日志出现「已向第二组注册 node/link 回调」（≈33s） |
+| Stage 2 | 起三个群代表 g1b/g2a/g3a，等 g1a 的 `show midr reps` 列出 3 条（≈20s） |
+| Stage 3 | 起 5 台成员，等 g1b 认齐 4 个群 1 成员（每台成员自己那趟 join 要 60+60s 热身） |
+| Stage 4 | 起 newnode → 60s REP 热身 → `RECOMMEND 群 1 代表 10.0.12.1`（=g1b）→ 又 60s → **`JOIN 群 1（4/4 条好链路）`** + 4 条锚点会话 |
 
 ### 2.3 怎么跑
 
@@ -102,8 +103,13 @@ bash run_test.sh            # 内部自动先跑 setup.sh 搭拓扑
 ```bash
 bash check_result.sh
 ```
-- **PASS**：`newnode JOIN group 1 ✓`（newnode 日志出现 `MIDR CL: MEMBER_PROBE_DONE → JOIN 群 1`）。
-- **INFO: CREATE new group N**：不算过——脚本作者注明常见原因是"EWMA 未收敛或好链路 <5"；先查 §4 坑 1（宿主 FRR），再看 g1a 回的成员表条数（`grep MEMBER_LIST_RESP logs/bgpd-g1a.log`，应为 5 members；只回 1=g1a 视图空=群内 BGP 会话没建立）。
+两条判据都要过：`newnode JOIN group 1 ✓` 与 `4/4 anchor sessions Established ✓`。
+
+- **INFO/FAIL: CREATE new group N**：不算过。**先看引导的目录是不是空的**
+  （`grep '目录\|rep directory empty' logs/bgpd-g1a.log`，或拓扑还活着时敲
+  `show midr reps`）——空目录是最常见的原因，与 JOIN 阈值无关；排除后再查 §4 坑 1（宿主 FRR）。
+- **FAIL: ANCHOR attempted N but 0 sessions Established**：先用 `show midr neighbors` 核一眼
+  真实状态再信它——这条判据 2026-08-25 之前有列错位 bug，锚点全 Established 也报 0（坑 14）。
 
 ### 2.5 收尾（顺序别反）
 
@@ -132,13 +138,6 @@ $V -c 'conf t' -c 'router bgp 65099' -c 'midr shutdown'       # 优雅下线：�
 ### 3.1 拓扑与依赖
 
 - rattan 按 `midr-pm-test.toml` 搭 2 节点链路：**每向 20ms 时延（RTT≈40ms）+ 10Mbps 带宽 + 可调丢包**，HTTP API 占 8086 端口。
-- ⚠ **两套地址（2026-08-25 改）**：静态 BGP 会话走 rattan 的链路地址（A `10.1.1.1` / B `10.2.1.1`），
-  MIDR transport 改用 **loopback**（A `10.0.0.1` / B `10.0.0.2`，= router-id），由 `start-node-*.sh`
-  配在 `lo` 上并加到对端的 `/32` 路由。同址会让 overlay 撞⑦归属守卫建不起来（与 cl-test 同因）。
-- ⚠ **overlay 靠手工建**：本拓扑只有两台、没有引导可问，走不了 join 流程，故照骨干互连的做法用
-  `midr session`（台账记 MANUAL）。时机见 §3.2 那条警告。
-- ⚠ A/B 的 vty socket 目录必须分开（`/tmp/midr-pm-vty-{a,b}`）且**启动前 mkdir**：netns 不隔离
-  文件路径，共用 `/tmp` 会让 vtysh 连到另一台的 bgpd（报 `BGP instance is already running`）。
 - 依赖安装（一次性）：
   - `apt install iperf3`
   - rattan：GitHub release `rattan-v0.1.1` 下载 **musl 静态版**（`rattan-x86_64-unknown-linux-musl.tar.xz`，sha256 校验后解压，二进制放 `/usr/local/bin/`）。⚠ **gnu 版在 Ubuntu 20.04 跑不了**（要 glibc≥2.32，本机 2.31，报 `GLIBC_2.32 not found` 就是拿错版本了，坑 4）。
@@ -155,12 +154,19 @@ bash run_test.sh -d 150 --iperf --iperf-start-time 90 --iperf-duration 30 \
 ```
 `-d` 限时自动收尾（SIGINT 交给 rattan 清理，末尾的 `ERROR … SIGINT` 是正常现象）。
 
-⚠ **限时与 iperf 起始时刻都比原先大**（2026-08-25 改）：A/B 之间的 MIDR overlay 现在由
-`start-node-{a,b}.sh` 在**等到「已向第二组注册 node/link 回调」之后**才用 vtysh 敲
-`midr session` 建起来，而那条注册要 30s（裸 bgpd 不触发 `bgp_config_end`，靠 `periodic_sync`
-兜底）。原先的 `-d 90` / `--iperf-start-time 40` 会在探测还没开始时就收尾或加流。
-⚠ `midr session` **不能挪回 conf** —— 写在 conf 里会赶在回调注册前建会话，对端身份到达时
-无人接收且不重放，I-5 恒 0。
+⚠ **三条 2026-08-25 改的，别改回去**（同 cl-test，全案见 `轮5/netns套件-摸底档.md`）：
+
+1. **两套地址**：静态会话走 rattan 链路地址（A `10.1.1.1` / B `10.2.1.1`），MIDR transport 用
+   **loopback**（A `10.0.0.1` / B `10.0.0.2`，= router-id），由 `start-node-*.sh` 配在 `lo` 上并加
+   对端 `/32` 路由。同址则 overlay 撞⑦守卫建不起来。
+2. **overlay 手工建，且 `midr session` 不能写进 conf**：本拓扑只有两台、没有引导可问，走不了 join，
+   故照骨干互连的做法用 `midr session`（台账记 MANUAL）；但写在 conf 里会赶在回调注册前建会话，
+   对端身份到达时无人接收且不重放，**I-5 恒 0**。现由脚本等日志出现「已向第二组注册」后用 vtysh 敲。
+3. **限时与 iperf 起始时刻都比原先大**：因为上一条要多等 30s 注册。原先的 `-d 90` /
+   `--iperf-start-time 40` 会在探测还没开始时就收尾或加流。
+
+⚠ A/B 的 vty socket 目录必须分开（`/tmp/midr-pm-vty-{a,b}`）且**启动前 mkdir**：netns 不隔离文件
+路径，共用 `/tmp` 会让 vtysh 连到另一台的 bgpd（报 `BGP instance is already running`）。
 
 ### 3.3 判读
 
@@ -190,17 +196,31 @@ grep 'MIDR PM I-5' bgpd-a.log | tail        # B 侧 bgpd-b.log 同理
 | 9 | **bgpd.db 全局共享** | 种子表跨实例/跨轮污染，自举误触发 | 9 实例 + 宿主 FRR 共用 `/var/lib/frr/bgpd.db` 的 `midr_bootstrap_seed`；测完清：`sqlite3 /var/lib/frr/bgpd.db 'DELETE FROM midr_bootstrap_seed;'` |
 | 10 | **`test_session_exclude.sh` 调裸 `vtysh`** | 命令全报错，测试必失败 | 裸 `vtysh` 命中系统 `/usr/bin/vtysh`——那是 apt 装的官方 FRR（10.5.0），**不含 MIDR 任何命令**。跑前把仓库 vtysh 前置进 PATH：`PATH=<repo>/frr/vtysh/.libs:$PATH`（同"换二进制要连 vtysh 一起换"的机制：vtysh 自带编译期命令表，解析不过就不转发给 bgpd） |
 | 11 | **三个测试顺序不能反** | `test_leave_rejoin.sh` 必失败 | `test_session_exclude.sh` 的 Step 2 会把 `config_group_id` 设成 1，而"配置群号非 0 就忽略 LEAVE"是既有语义，反着跑 leave_rejoin 永远等不到退群。顺序固定：`run_test.sh` → `test_leave_rejoin.sh` → `test_session_exclude.sh` |
-| 12 | **启动时刷十几条 `% Invalid value`** —— **良性噪声，不必理会**（08-18 查清，定为不修） | 看着像 link-state 那段配置整段灌失败（位置正好夹在 `distribute` 与 `midr transport-address` 之间），实际**测试照过** | **是假报错**：`neighbor <IP> activate` 该干的全干成了（可查 `show bgp neighbors <IP>` 里 `Address Family Link-State Link-State: advertised and received`），只是它在函数末尾要向 zebra 注册 LS 数据库（`bgpd.c:2762`），无 zebra 必然失败并 `return -1`，而 `-1` == `BGP_ERR_INVALID_VALUE`。失败的那步用途是"从 ISIS/OSPF 收 IGP 拓扑"，**MIDR 用不上**（我们的 LS 自己 originate）。条数 = 该节点 `activate` 条数（每条都重试都失败）。⚠ **别把它当配置问题查**（08-17 白查过一轮）；也别把真实的 activate 失败混进来——两者症状一样。根因与四条修法见 `docs/排查/cl-test启动刷Invalid-value.md` |
+| 12 | **启动时刷十几条 `% Invalid value`** —— **良性噪声，不必理会**（08-18 查清，定为不修） | 看着像 link-state 那段配置整段灌失败，实际**测试照过** | 是假报错：`activate` 该干的全干成了，只是末尾要向 zebra 注册 LS 数据库（`bgpd.c:2762`），无 zebra 必然失败且 `-1 == BGP_ERR_INVALID_VALUE`；那步用途是"从 IGP 收拓扑"，MIDR 用不上。条数 = 该节点 `activate` 条数。⚠ **别当配置问题查**（08-17 白查过一轮），也别把**真实**的 activate 失败混进来（症状一样）。全案 `docs/排查/cl-test启动刷Invalid-value.md` |
 
 | 13 | **`ip netns exec <ns> pkill -f bgpd` 会杀光所有容器里的 bgpd**（08-15 主 teardown 实撞，08-18 在 zhc 新写的两套子测试 teardown 里**复发**） | 跑完一次 netns 测试，宿主上所有 clab 容器的 bgpd 集体消失，且**毫无提示** | `ip netns exec` **只切网络命名空间、不切 PID 命名空间**，pkill 看到的是宿主整张进程表。正解 = `for pid in $(ip netns pids "$ns"); do kill -9 "$pid"; done`。三处 teardown（主 cl-test、growth-test、isolation-test）现已全部改成这个写法——**新写 teardown 时照抄，别再写 pkill** |
+| 14 | **判据说谎的三处**（08-25 已全修，留档防复发） | ① isolation Phase 2/3/4 裸 grep 全文件 → kill 前的旧行被当成实验结果，**假 PASS**；② cl-test 锚点判据按 `$5` 取列，而列序是 `Neighbor ASN State LS Group-ID Origin …`、Origin 是**第 6 列** → 锚点全 Established 也报 0；③ growth 失败时打 `threshold cap not working`，实际是目录空、与阈值无关 | ①按 `logs/.kill_marker` 卡行号；②认字段不数列号；③按 `无可用群代表` 分流提示。**共同教训**：判据要查"事实结果"且**限定在被验证的时间窗内** |
+| 15 | **等固定秒数而非收敛判据** | 启动顺序明明对了却照样失败，且失败得像"代码有 bug" | 引导的远端视图回调要 30s 才注册（裸 bgpd 不触发 `bgp_config_end`），任何小于它的 `sleep` 都必然撞空目录。一律 `until` 轮询看得见的状态；`wait_*` 的 timeout 还要盖住被等对象自己的耗时（成员 join 要 60+60s，给 120s 必差十几秒） |
+| 16 | **pm-test 两节点共用 `--vty_socket /tmp`** | B 侧 vtysh 连到 **A 的** bgpd，报 `BGP instance is already running; AS is 65001`，命令静默落到错误实例 | 同坑 1 的机制：netns 不隔离文件路径。各自独立目录，且**启动前 `mkdir -p`**（目录不存在时 bgpd 起得来但 vtysh 报 `failed to connect to any daemons`，看着像 bgpd 没起） |
 
-## 5. 与 TsingHua 10 节点 clab 老回归的关系
+## 5. 与 clab 台子的关系
 
-老 midr-join 判据是**对着 stub CL** 写的（选群=取首条、入群=默认满足、probe-done 立即触发）；合并真 CL 后语义变了（60s×2 热身 + "≥5 条好链路"，而老拓扑每群只有 3 节点 → 天然 CREATE）。**暂不原样重跑**，其判据适配已列入遗留待办；你方独有的手动通道（改组/下线/show）已由 §2.6 点测覆盖。
+12 节点 midr-join 拓扑**已作废**（08-21 拍板），clab 侧的回归基线是 **15 节点 midr-backbone**，
+跑法见 `docs/midr-backbone运行手册.md`。netns 这套的定位是**快速回归**：几个命名空间、秒级起，
+但它是星形两跳，跨"真多跳 / 真分离"的结论不能只靠它。
 
-## 6. 2026-07-18 本机实测基线（合并 commit `1cdfcde765`）
+## 6. 本机实测基线
 
-- cl-test：**PASS，newnode JOIN group 1 ✓**（群 1 五成员 RTT≈3.5ms 全探通，群 2 50ms 正确排除）
-- §2.6 点测：改组重收敛 ✓ / 往返幂等 ✓ / 旧群停探（④键修复实证）✓ / shutdown 零泄漏 ✓
-- pm-test：①rtt≈41.5ms、loss=0、bw 双侧对称 ✓；②8M 亚饱和无扰动 ✓；③12M 超饱和（结果见当日会话记录）
-- 已知小毛病（队友侧既有，不阻塞）：join 占位条目与 rid 条目同 transport 时两个探测 ctx 并存，探测响应只归属其一，另一个 `st_loss=1.0` 假失败——待反馈队友
+**当前基线（2026-08-25，代码 `d8b0cd8` + netns 改造）** —— 四套全绿：
+
+| 套件 | 结果 |
+|---|---|
+| 主 cl-test | `newnode JOIN group 1 ✓` + `4/4 anchor sessions Established ✓` |
+| growth-test | j1/j2/j3 依次 `1/1 → 2/2 → 3/3`，`Final verdict: PASS` |
+| isolation-test | 8 条判据全 PASS，且都有真样本（Phase 2 的孤岛链改前一行都执行不到） |
+| pm-test | 基线一轮双侧各 104 条 I-5、对称，`st_rtt_us≈40784`（设定 40ms） |
+
+⚠ **别拿件② 之前的记录当基线**。旧基线（07-18，commit `1cdfcde765`）是"静态会话载 (4,8) 传身份"
+的旧形态，与现在的地址规划、启动编排都不同，数字不可比。旧记录里仍有效的只有一条：
+join 占位条目与 rid 条目同 transport 时两个探测 ctx 并存、其一 `st_loss=1.0` 假失败
+（队友侧既有小毛病，不阻塞）。
