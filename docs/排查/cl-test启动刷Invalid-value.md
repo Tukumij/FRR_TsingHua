@@ -154,7 +154,7 @@ Address Family Link-State Link-State: advertised and received
 
 ## A. 行动箱 —— 本次批准后立刻做的
 
-1. **本文落盘**到 `docs/排查-cl-test启动刷Invalid-value.md`（现有版本是第 2 版，须用本第 3 版覆盖）。
+1. **本文落盘**到 `docs/排查/cl-test启动刷Invalid-value.md`（现有版本是第 2 版，须用本第 3 版覆盖）。
 2. **改写记档第 31 条**：把"疑似 bgpd.db 争用"换成本文结论 + 指针（该假设已证伪）。
 3. **手册坑 1 补机理**：`docs/midr-test运行手册.md` 坑 1 现在只有结论，补上 §1.2 第 2–4 步那条链（netns 不隔离文件系统 → zebra 靠 socket 文件通信 → 9 个 bgpd 共用宿主那一个），并把"从没连过 zebra 反而放行"这条免检通道写明——否则下一个人还得重推一遍。
 
