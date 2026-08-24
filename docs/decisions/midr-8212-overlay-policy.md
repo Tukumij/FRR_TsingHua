@@ -31,7 +31,7 @@ b1# show bgp neighbors 10.99.0.102
 - `bgp_outbound_policy_exists()`（约 :7994）
 - `bgp_inbound_policy_exists()`（约 :8008）
 
-理由：8212 防的是"没配策略就把路由泄露给外部"。MIDR overlay 会话**只载 BGP-LS 拓扑情报、
+理由：8212 防的是"没配策略就把路由泄露给外部"。MIDR overlay 会话**只载 MIDR 拓扑情报、
 不喂转发面**（建连整形 `midr_nds_ctrl_setup_overlay_peer` 已撤 FRR 自动附送的 IPv4 单播，
 见 `midr-overlay-underlay-layering.md`）、**不出本管理域**，本就不在这条规矩射程内。
 把这个既成事实写进判据，比造一个只为"骗过检查"的配置对象诚实。
@@ -79,3 +79,11 @@ OAD（一个管理域内的 eBGP）会连带改属性处理语义，副作用不
   8212 豁免判据。
 - 分家/迁 MIDR-LS 时（对接第二组轮 4/5）：⑦ 守卫的"只载 BGP-LS"签名判据要跟着改，
   但**本判据不受影响**——它只认标记这一半。
+  ⊕ **2026-08-24 已兑现，预见成立**：件②（轮 4）撤 (4,8) 换 (4,9) MIDR-LS，本判据
+  **一行未改、照常生效**。⚠ 顺带更正上文一处过时表述：正文与代码注释原写"只载 BGP-LS
+  拓扑情报"，件② 之后 overlay 载的是 **(4,9) MIDR-LS**，已改。理由本身更强了——(4,8)
+  好歹是 FRR 原生族，(4,9) 是纯 MIDR 私有族，"不喂转发面、不出本管理域"更纯粹。
+  ⊕ 这也是当初否掉 A/B（程序化建 route-map）的一笔额外红利：route-map 绑在具体 AF 上，
+  换族时得跟着改一遍；认标记则与地址族无关。⚠ 注意 8212 检查本身是 **per-AF** 的
+  （`bgp_outbound_policy_exists(peer, filter)` 的 filter 取自 `peer->filter[afi][safi]`），
+  换族后 (4,9) 同样要过这道检查，靠的正是这个与族无关的标记判据。
