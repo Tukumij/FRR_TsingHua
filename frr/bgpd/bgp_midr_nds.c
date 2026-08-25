@@ -4705,8 +4705,8 @@ static void midr_nds_remote_link_update(const struct midr_remote_link_info *link
 	local.s_addr = link->key.local_node_id;
 	remote.s_addr = link->key.remote_node_id;
 	bgp->midr_nds_info->remote_link_events++;
-	MIDR_LOG("MIDR 远端视图：link %pI4 -> %pI4 rtt=%uus loss=%uppm（本轮只观察）",
-		 &local, &remote, link->metrics.rtt_us, link->metrics.loss_ppm);
+	MIDR_LOG("MIDR 远端视图：link %pI4 -> %pI4 cost=%u（本轮只观察）",
+		 &local, &remote, link->canonical_cost);
 }
 
 static void midr_nds_remote_link_withdraw(const struct midr_link_key *key,
