@@ -14,6 +14,7 @@ containerlab/clab-midr-join/
 frr/.clangd/
 containerlab/logs-backbone/**/*.log
 containerlab/clab-midr-backbone/
+containerlab/clab-bgp-test/
 
 # Office 临时锁文件与 Windows 下载标记（不该进仓库）
 ~$*
